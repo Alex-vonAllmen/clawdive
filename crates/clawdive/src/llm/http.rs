@@ -90,6 +90,29 @@ impl JsonClient {
     }
 }
 
+impl JsonClient {
+    /// Fetches JSON with a short timeout and no retries. For optional
+    /// probes whose failure should be ignored.
+    pub fn get_quick(&self, url: &str) -> Option<Value> {
+        self.agent.get(url).timeout(Duration::from_secs(3)).call().ok()?.into_json::<Value>().ok()
+    }
+}
+
+/// The scheme, host and port of a URL: `http://localhost:11434` for
+/// `http://localhost:11434/v1`.
+pub fn origin(url: &str) -> Option<&str> {
+    let after_scheme = url.find("://")? + 3;
+    let end = url[after_scheme..].find('/').map_or(url.len(), |index| after_scheme + index);
+    (end > after_scheme).then(|| &url[..end])
+}
+
+/// The host of a URL, without scheme, port or path.
+pub fn host(url: &str) -> Option<&str> {
+    let origin = origin(url)?;
+    let host = &origin[origin.find("://")? + 3..];
+    Some(host.rsplit_once(':').map_or(host, |(name, _port)| name))
+}
+
 /// Joins an API root and a path without doubling or dropping slashes.
 pub fn join_url(base: &str, path: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
@@ -106,6 +129,18 @@ pub fn key_from_env(var: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origins_and_hosts() {
+        assert_eq!(origin("http://localhost:11434/v1"), Some("http://localhost:11434"));
+        assert_eq!(origin("https://openrouter.ai/api/v1/"), Some("https://openrouter.ai"));
+        assert_eq!(origin("http://127.0.0.1:1234"), Some("http://127.0.0.1:1234"));
+        assert_eq!(origin("localhost:11434"), None);
+        assert_eq!(host("http://localhost:11434/v1"), Some("localhost"));
+        assert_eq!(host("https://openrouter.ai/api/v1"), Some("openrouter.ai"));
+        assert_eq!(host("https://openrouter.ai.evil.example/api"), Some("openrouter.ai.evil.example"));
+        assert_eq!(host("nonsense"), None);
+    }
 
     #[test]
     fn urls_join_cleanly() {

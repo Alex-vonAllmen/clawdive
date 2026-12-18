@@ -33,12 +33,33 @@ impl Seen {
 /// Serves the given `(status, body)` replies in order, one per request, and
 /// reports each request on the returned channel.
 fn serve(replies: Vec<(u16, Value)>) -> (String, mpsc::Receiver<Seen>) {
+    serve_with_ps(replies, None)
+}
+
+/// Like [`serve`], and also answers Ollama's `GET /api/ps` with `running`
+/// (or 404 when `None`). Those probes do not use up a scripted reply and are
+/// not reported on the channel.
+fn serve_with_ps(replies: Vec<(u16, Value)>, running: Option<Value>) -> (String, mpsc::Receiver<Seen>) {
     let server = tiny_http::Server::http("127.0.0.1:0").expect("binding a local port");
     let address = format!("http://{}", server.server_addr().to_ip().expect("an IP address"));
     let (sender, receiver) = mpsc::channel();
+    let json_header = || "content-type: application/json".parse::<tiny_http::Header>().unwrap();
     thread::spawn(move || {
-        for (status, body) in replies {
-            let Ok(mut request) = server.recv() else { return };
+        let mut replies = replies.into_iter();
+        // Keep answering probes for a moment after the last scripted reply.
+        while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(20)) {
+            if request.url().starts_with("/api/ps") {
+                let (status, body) = match &running {
+                    Some(running) => (200, running.to_string()),
+                    None => (404, "{}".to_string()),
+                };
+                let response = tiny_http::Response::from_string(body)
+                    .with_status_code(status)
+                    .with_header(json_header());
+                let _ = request.respond(response);
+                continue;
+            }
+            let Some((status, body)) = replies.next() else { return };
             let mut text = String::new();
             let _ = request.as_reader().read_to_string(&mut text);
             let seen = Seen {
@@ -53,7 +74,7 @@ fn serve(replies: Vec<(u16, Value)>) -> (String, mpsc::Receiver<Seen>) {
             let _ = sender.send(seen);
             let response = tiny_http::Response::from_string(body.to_string())
                 .with_status_code(status)
-                .with_header("content-type: application/json".parse::<tiny_http::Header>().unwrap());
+                .with_header(json_header());
             let _ = request.respond(response);
         }
     });
@@ -130,6 +151,43 @@ fn local_server_needs_no_key() {
     let request = seen.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(request.path, "/v1/chat/completions");
     assert!(request.header("authorization").is_none());
+}
+
+#[test]
+fn ollama_with_a_small_context_produces_one_warning() {
+    let chat = json!({"choices": [{"message": {"content": "ready"}}]});
+    let running =
+        json!({"models": [{"name": "vision:latest", "model": "vision:latest", "context_length": 4096}]});
+    let (address, seen) = serve_with_ps(vec![(200, chat.clone()), (200, chat)], Some(running));
+    let config = ModelConfig {
+        base_url: format!("{address}/v1"),
+        model: "vision".into(),
+        ..Preset::Ollama.model_config()
+    };
+    let model = OpenAiModel::new(config).unwrap().with_client(fast_client());
+    let turns = user("hi");
+    model.complete(&Request { system: "s", turns: &turns, tools: &[] }).unwrap();
+    let notices = model.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("context of 4096 tokens"));
+    // Reported once, and the server is not asked again.
+    model.complete(&Request { system: "s", turns: &turns, tools: &[] }).unwrap();
+    assert!(model.notices().is_empty());
+    assert_eq!(seen.try_iter().count(), 2);
+}
+
+#[test]
+fn binary_doctor_fails_on_a_small_ollama_context() {
+    let chat = json!({"choices": [{"message": {"content": "ready"}}]});
+    let running = json!({"models": [{"name": "vision:latest", "context_length": 4096}]});
+    let (address, _seen) = serve_with_ps(vec![(200, chat)], Some(running));
+    let output = clawdive().args(["doctor", "--base-url", &address, "--model", "vision"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}");
+    assert!(
+        stdout.contains("FAIL  model: Ollama is running vision with a context of 4096 tokens"),
+        "stdout: {stdout}"
+    );
 }
 
 #[test]

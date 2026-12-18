@@ -442,6 +442,11 @@ fn command_doctor(settings: &Settings) -> Result<ExitCode> {
                 let turns = [Turn::User(vec![Part::Text("Reply with the single word: ready".into())])];
                 let request = Request { system: "You are a connection test.", turns: &turns, tools: &[] };
                 let reply = model.complete(&request)?;
+                // A setup problem the server itself reveals, such as a
+                // context window too small for screenshots, fails the check.
+                if let Some(notice) = model.notices().into_iter().next() {
+                    bail!("{}", notice.trim_start_matches("warning: "));
+                }
                 Ok(format!("{} replied {:?}", model.describe(), reply.text.trim()))
             }),
         );

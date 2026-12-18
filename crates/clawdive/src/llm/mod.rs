@@ -152,6 +152,12 @@ pub trait Model {
 
     /// A short description for logs, such as `anthropic:claude-opus-5-5`.
     fn describe(&self) -> String;
+
+    /// Warnings about the server's setup that the user should see, such as
+    /// a context window too small for screenshots. Each is returned once.
+    fn notices(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Builds the adapter the configuration asks for.

@@ -278,6 +278,9 @@ impl<'a> Agent<'a> {
                 }
             };
             self.totals.record(reply.usage.as_ref());
+            for notice in self.model.notices() {
+                self.ui.report(&Report::Info(notice));
+            }
             let call = CallStats { usage: reply.usage, model_time, request_bytes };
             self.ui.report(&Report::ModelText(reply.text.clone()));
             turns.push(Turn::Assistant(reply.clone()));

@@ -36,7 +36,7 @@ pub fn tool_spec() -> ToolSpec {
                 "count": {"type": "integer", "minimum": 1, "maximum": 3, "description": "click: 2 for a double click, 3 for a triple click. Default 1."},
                 "dx": {"type": "integer", "description": "scroll: lines to the right (negative: left)."},
                 "dy": {"type": "integer", "description": "scroll: lines down (negative: up)."},
-                "text": {"type": "string", "description": "type: the text to enter into the focused control. A line break in it is not a reliable way to submit; press return with the key action for that."},
+                "text": {"type": "string", "description": "type: the text to enter into the focused control. It may span several lines; send all of them in one action, separated by line breaks. To submit a form or send a message afterwards, press return with the key action."},
                 "keys": {"type": "string", "description": "key: one key or combination, such as \"return\", \"cmd+c\" or \"cmd+shift+4\"."},
                 "app": {"type": "string", "description": "open_app: application name, such as \"Safari\"."},
                 "ms": {"type": "integer", "description": "wait: milliseconds to pause."},
@@ -71,7 +71,7 @@ const JSON_FORMAT: &str = r#"Reply with exactly one JSON object and nothing afte
 - {"action": "move", "x": 0, "y": 0}
 - {"action": "drag", "x": 0, "y": 0, "to_x": 0, "to_y": 0}
 - {"action": "scroll", "x": 0, "y": 0, "dy": 5}  lines; positive dy scrolls down, positive "dx" scrolls right
-- {"action": "type", "text": "..."}  enters text into the focused control; to submit, press return with "key" rather than ending the text with a line break
+- {"action": "type", "text": "..."}  enters text into the focused control; put multi-line text in one action, with line breaks. To submit afterwards, press return with "key"
 - {"action": "key", "keys": "cmd+c"}  one key or combination, such as "return" or "cmd+shift+4"
 - {"action": "open_app", "app": "Safari"}
 - {"action": "wait", "ms": 1000}
@@ -102,6 +102,7 @@ How to work:
 - Take one action, then check the new screenshot to see what it did before choosing the next. Clicks sometimes miss and pages take time to load; "wait" is there for the second case.
 - The app that started clawdive, usually a terminal, may be in front when you begin. Keystrokes go to whichever app has focus, so bring the app you need forward with "open_app" before typing.
 - Keyboard shortcuts and "open_app" are more reliable than small click targets. Use them where they exist.
+- Every step costs the user time and money. When several lines or sentences go into the same place, enter them with one "type" action rather than one action per line.
 - macOS may show an autocorrect or completion bubble next to text you typed. Clicking the bubble accepts the suggestion. Press "escape" to dismiss it, and leave it alone if it would not change what the task asked for.
 - Finish with "done" and a summary of what you did and anything you could not do. If you are stuck after a few attempts, say so in "done" rather than repeating the same action.
 

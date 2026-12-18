@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (140 tests, 12 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (146 tests, 12 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -72,6 +72,35 @@ Settings that matter when a model misbehaves:
 - `[model.extra_body]` and `[model.extra_headers]` for anything a particular server needs.
 
 Small local models are much less reliable at this than large hosted ones. Clicking the right pixel from a screenshot is hard, and a 7B vision model will miss often.
+
+### OpenRouter
+
+One key gives you most hosted models, and OpenRouter reports the real cost of every call, which ClawDive shows.
+
+```bash
+clawdive init --preset openrouter
+```
+
+```bash
+export OPENROUTER_API_KEY="your-key-here"
+```
+
+Then set `model` in `~/.config/clawdive/config.toml` to a model that takes images and supports tool calling, using OpenRouter's id for it, such as `anthropic/claude-sonnet-5.5`. For Claude models ClawDive turns on prompt caching, so earlier screenshots are not billed at full price on every step.
+
+### Ollama
+
+Runs entirely on your Mac: nothing leaves the machine and there is no per-call cost.
+
+```bash
+clawdive init --preset ollama
+```
+
+Then set `model` to a vision model you have pulled, and check two things:
+
+- **Context length.** Ollama gives models a 4,000-token context on most machines and silently drops whatever does not fit. The instructions plus one screenshot do not fit, so the model ends up acting without seeing the screen. Set the context to 32,000 or more in the Ollama app's settings, or start the server with `OLLAMA_CONTEXT_LENGTH=32000 ollama serve`. `clawdive doctor` checks this and fails if it is too small.
+- **Tool calling.** If the model does not support tools, set `tool_mode = "json"`.
+
+The preset sends only the two most recent screenshots (`keep_images = 2`) to keep prompts small.
 
 ## Cost and latency
 
