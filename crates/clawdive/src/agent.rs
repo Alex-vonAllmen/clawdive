@@ -258,6 +258,9 @@ impl<'a> Agent<'a> {
         let mut agent_pointer: Option<ScreenPoint> = None;
 
         loop {
+            if self.desktop.stop_requested() {
+                return Outcome::Stopped { reason: "stopped by the user".into(), steps: budget.used() };
+            }
             let number = match budget.tick() {
                 Ok(number) => number,
                 Err(_) => return Outcome::StepLimit { steps: budget.used() },
@@ -399,6 +402,12 @@ impl<'a> Agent<'a> {
                         results.push(ActionResult::ok(format!("Waited {ms} ms.")));
                     }
                     _ => {
+                        if self.desktop.stop_requested() {
+                            return Outcome::Stopped {
+                                reason: "stopped by the user".into(),
+                                steps: steps_before,
+                            };
+                        }
                         // The stop gesture: the user parked the pointer in the
                         // top-left corner. Ignored if the agent put it there.
                         if self.config.agent.stop_corner {

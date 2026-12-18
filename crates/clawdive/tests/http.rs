@@ -436,3 +436,279 @@ fn binary_doctor_checks_the_model_connection() {
     assert!(stdout.contains("replied \"ready\""), "stdout: {stdout}");
     assert!(stdout.contains("all checks passed"));
 }
+
+// ---------------------------------------------------------------------------
+// Engine mode: the binary driven by a host over JSON Lines.
+// ---------------------------------------------------------------------------
+
+/// A scripted host for `clawdive engine`.
+struct EngineHost {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: mpsc::Receiver<Value>,
+    /// Every message the engine sent, in order.
+    log: Vec<Value>,
+}
+
+impl EngineHost {
+    fn start(extra_args: &[&str]) -> EngineHost {
+        let mut child = clawdive()
+            .arg("engine")
+            .args(extra_args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("starting the engine");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, lines) = mpsc::channel();
+        thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                let value =
+                    serde_json::from_str::<Value>(&line).unwrap_or_else(|_| panic!("not JSON: {line}"));
+                if sender.send(value).is_err() {
+                    return;
+                }
+            }
+        });
+        EngineHost { child, stdin, lines, log: Vec::new() }
+    }
+
+    fn send(&mut self, message: Value) {
+        use std::io::Write;
+        writeln!(self.stdin, "{message}").expect("writing to the engine");
+    }
+
+    fn recv(&mut self) -> Value {
+        let message = self.lines.recv_timeout(Duration::from_secs(30)).expect("the engine went quiet");
+        self.log.push(message.clone());
+        message
+    }
+
+    /// Runs one task, answering the engine's requests with `answer` until
+    /// the engine reports that the task finished. Returns that message.
+    fn run(&mut self, task: &str, mut answer: impl FnMut(&Value, &mut EngineHost) -> Value) -> Value {
+        self.send(json!({"type": "run", "task": task}));
+        loop {
+            let message = self.recv();
+            if message["type"] == "finished" {
+                return message;
+            }
+            if message.get("id").is_some() {
+                let mut reply = answer(&message, self);
+                reply["type"] = json!("reply");
+                reply["id"] = message["id"].clone();
+                self.send(reply);
+            }
+        }
+    }
+
+    fn of_type(&self, kind: &str) -> Vec<&Value> {
+        self.log.iter().filter(|message| message["type"] == kind).collect()
+    }
+}
+
+impl Drop for EngineHost {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A capture reply: a 640x400 image of a screen that is 1280x800 points.
+fn capture_reply() -> Value {
+    use base64::Engine;
+    let image = base64::engine::general_purpose::STANDARD.encode(clawdive::desktop::mock::png(640, 400));
+    json!({"ok": true, "image": image, "screen": {"w": 1280, "h": 800}})
+}
+
+/// Captures succeed, actions succeed, and the user says `approve`.
+fn cooperative(approve: bool) -> impl FnMut(&Value, &mut EngineHost) -> Value {
+    move |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("confirm") => json!({"approved": approve}),
+        Some("ask") => json!({"answer": "blue"}),
+        _ => json!({"ok": true}),
+    }
+}
+
+fn openai_batch(actions: Value) -> Value {
+    openai_reply(json!({"actions": actions}))
+}
+
+#[test]
+fn engine_runs_a_batch_through_the_host() {
+    let (address, _seen) = serve(vec![
+        (
+            200,
+            openai_batch(json!([
+                {"action": "click", "x": 320, "y": 200, "note": "Focus the field"},
+                {"action": "key", "keys": "cmd+a"},
+                {"action": "type", "text": "Zürich"}
+            ])),
+        ),
+        (200, openai_batch(json!([{"action": "done", "summary": "Typed it."}]))),
+    ]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+
+    let ready = host.recv();
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["protocol"], 1);
+    assert!(ready["model"].as_str().unwrap().contains("fake"));
+
+    let finished = host.run("type the city", cooperative(true));
+    assert_eq!(finished["outcome"], "done");
+    assert_eq!(finished["text"], "Typed it.");
+    assert_eq!(finished["steps"], 2);
+    assert_eq!(finished["usage"]["calls"], 2);
+    assert_eq!(finished["usage"]["input"], 4000);
+    assert!(finished["timings_ms"]["total"].as_u64().is_some());
+
+    // The host was asked to do exactly the three actions, with positions in
+    // screen points (the image is half the screen's size) and keys parsed.
+    let actions: Vec<Value> = host.of_type("perform").iter().map(|m| m["action"].clone()).collect();
+    assert_eq!(
+        actions,
+        vec![
+            json!({"action": "click", "x": 641, "y": 401, "button": "left", "count": 1}),
+            json!({"action": "key", "keys": "cmd+a", "modifiers": ["cmd"], "key": {"char": "a"}}),
+            json!({"action": "type", "text": "Zürich", "method": "paste"}),
+        ]
+    );
+    // One screenshot before the task and one after the batch.
+    assert_eq!(host.of_type("capture").len(), 2);
+    let steps: Vec<&str> = host.of_type("step").iter().map(|m| m["action"].as_str().unwrap()).collect();
+    assert_eq!(steps, vec!["click at (320, 200)", "press cmd+a", "type \"Zürich\"", "done"]);
+    assert_eq!(host.of_type("step")[0]["note"], "Focus the field");
+    let calls = host.of_type("call");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["tokens"]["cache_read"], 1500);
+    assert!(calls[0]["model_ms"].as_u64().is_some());
+
+    // The engine stays up for the next task.
+    host.send(json!({"type": "stop"}));
+    host.send(json!({"type": "bogus"}));
+    assert_eq!(host.recv()["type"], "info");
+}
+
+#[test]
+fn engine_never_asks_the_host_to_perform_a_declined_action() {
+    let (address, seen) = serve(vec![
+        (
+            200,
+            openai_batch(json!([
+                {"action": "type", "text": "Dear Sam"},
+                {"action": "key", "keys": "cmd+return", "note": "Send it"},
+                {"action": "type", "text": "after"}
+            ])),
+        ),
+        (200, openai_batch(json!([{"action": "done", "summary": "Not sent."}]))),
+    ]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished = host.run("send the mail", cooperative(false));
+    assert_eq!(finished["outcome"], "done");
+
+    // The routine first action ran; the send was put to the user, declined,
+    // and neither it nor anything after it reached the host.
+    let performed: Vec<&str> =
+        host.of_type("perform").iter().map(|m| m["action"]["action"].as_str().unwrap()).collect();
+    assert_eq!(performed, vec!["type"]);
+    assert_eq!(host.of_type("perform")[0]["action"]["text"], "Dear Sam");
+    let confirms = host.of_type("confirm");
+    assert_eq!(confirms.len(), 1);
+    assert_eq!(confirms[0]["action"], "press cmd+return");
+    assert_eq!(confirms[0]["reason"], "this shortcut sends or submits in many apps");
+    assert_eq!(confirms[0]["note"], "Send it");
+    assert_eq!(host.of_type("skipped").len(), 1);
+
+    // The model was told.
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert!(requests[1].body.to_string().contains("The user declined this action."));
+}
+
+#[test]
+fn engine_stops_between_actions_when_the_host_says_stop() {
+    let (address, _seen) = serve(vec![(
+        200,
+        openai_batch(json!([
+            {"action": "key", "keys": "cmd+a"},
+            {"action": "key", "keys": "cmd+c"},
+            {"action": "key", "keys": "cmd+v"}
+        ])),
+    )]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished = host.run("copy it", |request, host| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("perform") => {
+            // The user hits stop while the first action is running.
+            host.send(json!({"type": "stop"}));
+            json!({"ok": true})
+        }
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "stopped");
+    assert_eq!(finished["text"], "stopped by the user");
+    assert_eq!(host.of_type("perform").len(), 1);
+}
+
+#[test]
+fn engine_passes_host_failures_and_answers_back_to_the_model() {
+    let (address, seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "open_app", "app": "Nope"}]))),
+        (200, openai_batch(json!([{"action": "ask", "question": "Which colour?"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "ok"}]))),
+    ]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished = host.run("try", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("perform") => json!({"ok": false, "error": "no application named Nope"}),
+        Some("ask") => json!({"answer": "blue"}),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done");
+    assert_eq!(host.of_type("ask")[0]["question"], "Which colour?");
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert!(requests[1].body.to_string().contains("The action failed: no application named Nope"));
+    assert!(requests[2].body.to_string().contains("The user answered: blue"));
+}
+
+#[test]
+fn engine_fails_the_task_when_the_host_cannot_capture() {
+    let (address, _seen) = serve(vec![]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished =
+        host.run("anything", |_, _| json!({"ok": false, "error": "Screen Recording is not granted"}));
+    assert_eq!(finished["outcome"], "failed");
+    assert!(finished["text"].as_str().unwrap().contains("Screen Recording is not granted"));
+    assert_eq!(finished["usage"]["calls"], 0);
+}
+
+#[test]
+fn engine_reports_a_bad_configuration_as_a_fatal_line() {
+    let output = clawdive().arg("engine").stdin(std::process::Stdio::null()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let line: Value = serde_json::from_slice(&output.stdout).expect("one JSON line");
+    assert_eq!(line["type"], "fatal");
+    assert!(line["error"].as_str().unwrap().contains("no model server configured"));
+}
+
+#[test]
+fn engine_exits_when_the_host_closes_the_connection() {
+    let (address, _seen) = serve(vec![]);
+    let mut child = clawdive()
+        .args(["engine", "--base-url", &address, "--model", "fake"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}

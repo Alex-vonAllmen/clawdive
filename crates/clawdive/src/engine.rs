@@ -1,0 +1,554 @@
+//! Engine mode: the agent driven by a host application over JSON Lines.
+//!
+//! `clawdive engine` runs the same agent loop as `clawdive run`, but it has
+//! no screen, keyboard or dialogs of its own. A host, such as the Swift app,
+//! starts it as a child process and exchanges one JSON object per line over
+//! the child's standard input and output:
+//!
+//! * The host sends `run` and `stop`.
+//! * The engine asks the host to `capture` the screen, `perform` an action,
+//!   `confirm` an action with the user and `ask` the user a question. Each
+//!   such request carries an `id`, and the host answers with a `reply`
+//!   carrying the same `id`.
+//! * The engine also sends events that need no answer: `step`, `result`,
+//!   `skipped`, `call`, `info`, and `finished` when a task ends.
+//!
+//! The division of labour is what keeps the safety properties: the approval
+//! gate and the batching rules run here, in checked Rust. The engine only
+//! sends a `perform` for an action that has passed the gate, so a host that
+//! executes nothing but the `perform` requests it receives cannot act on an
+//! unapproved action. See `docs/engine-protocol.md` for every message.
+
+use crate::agent::{Agent, Outcome, RunOptions, Timings};
+use crate::config::{Config, Typing};
+use crate::desktop::keymap;
+use crate::desktop::{Desktop, Frame, RawCapture};
+use crate::llm::pricing::{Cost, Totals};
+use crate::llm::Model;
+use crate::ui::{Report, Ui};
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
+use clawdive_core::action::{Action, Button, Step};
+use clawdive_core::geometry::Size;
+use clawdive_core::keys::{Key, KeyCombo, NamedKey};
+use clawdive_core::policy::{Approved, Reason};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::io::{BufRead, Write};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+/// Version of the message format. Raised on any incompatible change.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// How long the host has to capture the screen or perform an action.
+const HOST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the user has to answer a confirmation or a question. An
+/// unanswered confirmation declines the action.
+const USER_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// What arrived from the host.
+enum Incoming {
+    Message(Value),
+    /// A line that was not a JSON object.
+    Garbage(String),
+    /// The host closed its end.
+    Closed,
+}
+
+/// The connection to the host: one writer, and a thread feeding its lines
+/// into a channel so the engine can wait with a timeout and notice `stop`
+/// while it is busy.
+struct Host {
+    output: Box<dyn Write>,
+    inbox: Receiver<Incoming>,
+    next_id: u64,
+    stop_requested: bool,
+    closed: bool,
+}
+
+impl Host {
+    fn new(input: Box<dyn BufRead + Send>, output: Box<dyn Write>) -> Host {
+        let (sender, inbox) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in input.lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let incoming = match serde_json::from_str::<Value>(&line) {
+                    Ok(value) if value.is_object() => Incoming::Message(value),
+                    _ => Incoming::Garbage(line),
+                };
+                if sender.send(incoming).is_err() {
+                    return;
+                }
+            }
+            let _ = sender.send(Incoming::Closed);
+        });
+        Host { output, inbox, next_id: 1, stop_requested: false, closed: false }
+    }
+
+    /// Writes one message. A host that has gone away is noticed on the next
+    /// read, so a failed write is not reported here.
+    fn send(&mut self, message: Value) {
+        if writeln!(self.output, "{message}").and_then(|()| self.output.flush()).is_err() {
+            self.closed = true;
+        }
+    }
+
+    /// Handles a message that is not the reply being waited for.
+    fn note(&mut self, message: &Value) {
+        match message.get("type").and_then(Value::as_str) {
+            Some("stop") => self.stop_requested = true,
+            Some("run") => self.send(json!({
+                "type": "info",
+                "text": "a task is already running; send \"stop\" first",
+            })),
+            // A reply to a request that has already timed out, or anything
+            // unknown: nothing to do.
+            _ => {}
+        }
+    }
+
+    /// Takes in whatever has arrived without waiting.
+    fn drain(&mut self) {
+        while let Ok(incoming) = self.inbox.try_recv() {
+            match incoming {
+                Incoming::Message(message) => self.note(&message),
+                Incoming::Garbage(_) => {}
+                Incoming::Closed => self.closed = true,
+            }
+        }
+    }
+
+    /// Sends a request and waits for the reply with the same id.
+    fn request(&mut self, mut message: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        message["id"] = json!(id);
+        let kind = message["type"].as_str().unwrap_or("request").to_string();
+        self.send(message);
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.closed {
+                bail!("the host closed the connection");
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.inbox.recv_timeout(remaining) {
+                Ok(Incoming::Message(reply))
+                    if reply.get("type").and_then(Value::as_str) == Some("reply")
+                        && reply.get("id").and_then(Value::as_u64) == Some(id) =>
+                {
+                    return Ok(reply);
+                }
+                Ok(Incoming::Message(other)) => self.note(&other),
+                Ok(Incoming::Garbage(_)) => {}
+                Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
+                    self.closed = true;
+                    bail!("the host closed the connection");
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    bail!("the host did not answer the \"{kind}\" request in {} s", timeout.as_secs())
+                }
+            }
+        }
+    }
+
+    /// Waits for the next message from the host. `None` when it has closed.
+    fn next(&mut self) -> Option<Value> {
+        loop {
+            match self.inbox.recv() {
+                Ok(Incoming::Message(message)) => return Some(message),
+                Ok(Incoming::Garbage(line)) => {
+                    let shown: String = line.chars().take(80).collect();
+                    self.send(
+                        json!({"type": "info", "text": format!("ignored a line that is not JSON: {shown}")}),
+                    );
+                }
+                Ok(Incoming::Closed) | Err(_) => {
+                    self.closed = true;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// The error text of a failed reply, if it failed.
+fn reply_error(reply: &Value) -> Option<String> {
+    if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+        let error = reply.get("error").and_then(Value::as_str).unwrap_or("the host reported a failure");
+        return Some(error.to_string());
+    }
+    None
+}
+
+fn button_name(button: Button) -> &'static str {
+    match button {
+        Button::Left => "left",
+        Button::Right => "right",
+        Button::Middle => "middle",
+    }
+}
+
+fn named_key(key: NamedKey) -> String {
+    match key {
+        NamedKey::Return => "return".into(),
+        NamedKey::Tab => "tab".into(),
+        NamedKey::Space => "space".into(),
+        NamedKey::Escape => "escape".into(),
+        NamedKey::Delete => "delete".into(),
+        NamedKey::ForwardDelete => "forward_delete".into(),
+        NamedKey::Up => "up".into(),
+        NamedKey::Down => "down".into(),
+        NamedKey::Left => "left".into(),
+        NamedKey::Right => "right".into(),
+        NamedKey::Home => "home".into(),
+        NamedKey::End => "end".into(),
+        NamedKey::PageUp => "page_up".into(),
+        NamedKey::PageDown => "page_down".into(),
+        NamedKey::F(n) => format!("f{n}"),
+    }
+}
+
+/// The action as the host receives it: positions already mapped to screen
+/// points, key combinations already parsed.
+pub fn wire_action(action: &Action, frame: &Frame, typing: Typing) -> Result<Value> {
+    Ok(match action {
+        Action::Click { at, button, count } => {
+            let point = frame.to_screen(*at);
+            json!({"action": "click", "x": point.x, "y": point.y, "button": button_name(*button), "count": count})
+        }
+        Action::Move { at } => {
+            let point = frame.to_screen(*at);
+            json!({"action": "move", "x": point.x, "y": point.y})
+        }
+        Action::Drag { from, to } => {
+            let (from, to) = (frame.to_screen(*from), frame.to_screen(*to));
+            json!({"action": "drag", "x": from.x, "y": from.y, "to_x": to.x, "to_y": to.y})
+        }
+        Action::Scroll { at, dx, dy } => {
+            let point = frame.to_screen(*at);
+            json!({"action": "scroll", "x": point.x, "y": point.y, "dx": dx, "dy": dy})
+        }
+        Action::Type { text } => json!({
+            "action": "type",
+            "text": text,
+            "method": match typing {
+                Typing::Paste => "paste",
+                Typing::Keys => "keys",
+            },
+        }),
+        Action::Key { keys } => {
+            let combo = KeyCombo::parse(keys).map_err(|error| anyhow!("{error}"))?;
+            let m = combo.modifiers;
+            let modifiers: Vec<&str> =
+                [(m.cmd, "cmd"), (m.shift, "shift"), (m.alt, "alt"), (m.ctrl, "ctrl"), (m.function, "fn")]
+                    .into_iter()
+                    .filter_map(|(held, name)| held.then_some(name))
+                    .collect();
+            let key = match combo.key {
+                Key::Char(character) => json!({"char": character.to_string()}),
+                // The virtual key code is the same on every Mac keyboard, so
+                // the host needs no table for named keys.
+                Key::Named(named) => json!({"named": named_key(named), "mac_key_code": keymap::named(named)}),
+            };
+            json!({"action": "key", "keys": keys, "modifiers": modifiers, "key": key})
+        }
+        Action::OpenApp { app } => json!({"action": "open_app", "app": app}),
+        Action::Wait { .. } | Action::Ask { .. } | Action::Done { .. } => {
+            bail!("this action is handled by the engine and is never sent to the host")
+        }
+    })
+}
+
+/// A desktop that lives in the host process.
+struct RemoteDesktop {
+    host: Rc<RefCell<Host>>,
+    typing: Typing,
+}
+
+impl Desktop for RemoteDesktop {
+    fn capture(&mut self) -> Result<RawCapture> {
+        let reply = self.host.borrow_mut().request(json!({"type": "capture"}), HOST_TIMEOUT)?;
+        if let Some(error) = reply_error(&reply) {
+            bail!("the host could not capture the screen: {error}");
+        }
+        let image =
+            reply.get("image").and_then(Value::as_str).context("the capture reply has no \"image\"")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image)
+            .context("the capture reply's \"image\" is not base64")?;
+        let side = |key: &str| {
+            reply
+                .pointer(&format!("/screen/{key}"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+        };
+        let (Some(w), Some(h)) = (side("w"), side("h")) else {
+            bail!("the capture reply has no \"screen\" size");
+        };
+        Ok(RawCapture { bytes, screen: Size { w, h } })
+    }
+
+    fn perform(&mut self, approved: &Approved, frame: &Frame) -> Result<()> {
+        // Only an approved action can reach this point: `Approved` cannot be
+        // built outside the gate.
+        let action = wire_action(approved.action(), frame, self.typing)?;
+        let reply =
+            self.host.borrow_mut().request(json!({"type": "perform", "action": action}), HOST_TIMEOUT)?;
+        match reply_error(&reply) {
+            Some(error) => Err(anyhow!("{error}")),
+            None => Ok(()),
+        }
+    }
+
+    fn stop_requested(&mut self) -> bool {
+        let mut host = self.host.borrow_mut();
+        host.drain();
+        host.stop_requested || host.closed
+    }
+}
+
+/// A user who is reached through the host.
+struct RemoteUi {
+    host: Rc<RefCell<Host>>,
+}
+
+impl Ui for RemoteUi {
+    fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
+        let request = json!({
+            "type": "confirm",
+            "action": step.action.describe(),
+            "reason": reason.to_string(),
+            "note": step.note,
+        });
+        // Only an explicit yes approves. A timeout, a closed connection or a
+        // malformed reply all decline.
+        match self.host.borrow_mut().request(request, USER_TIMEOUT) {
+            Ok(reply) => reply.get("approved").and_then(Value::as_bool) == Some(true),
+            Err(_) => false,
+        }
+    }
+
+    fn ask(&mut self, question: &str) -> Option<String> {
+        let reply = self
+            .host
+            .borrow_mut()
+            .request(json!({"type": "ask", "question": question}), USER_TIMEOUT)
+            .ok()?;
+        reply.get("answer").and_then(Value::as_str).map(str::to_string)
+    }
+
+    fn report(&mut self, report: &Report) {
+        let message = match report {
+            Report::Step { number, max, note, action } => {
+                json!({"type": "step", "number": number, "max": max, "action": action, "note": note})
+            }
+            Report::Result { ok, text } => json!({"type": "result", "ok": ok, "text": text}),
+            Report::Skipped { action, reason } => {
+                json!({"type": "skipped", "action": action, "reason": reason})
+            }
+            Report::Call { usage, model_time, request_bytes } => json!({
+                "type": "call",
+                "model_ms": model_time.as_millis() as u64,
+                "request_bytes": request_bytes,
+                "tokens": usage.map(|usage| json!({
+                    "input": usage.tokens.input,
+                    "cache_read": usage.tokens.cache_read,
+                    "cache_write": usage.tokens.cache_write,
+                    "output": usage.tokens.output,
+                })),
+                "cost": usage.and_then(|usage| cost_json(usage.cost)),
+            }),
+            Report::ModelText(text) => {
+                if text.trim().is_empty() {
+                    return;
+                }
+                json!({"type": "model_text", "text": text})
+            }
+            Report::Info(text) => json!({"type": "info", "text": text}),
+        };
+        self.host.borrow_mut().send(message);
+    }
+}
+
+fn cost_json(cost: Cost) -> Option<Value> {
+    let source = match cost {
+        Cost::Reported(_) => "reported",
+        Cost::Configured(_) => "configured",
+        Cost::ListPrice(_) => "list_price",
+        Cost::Unknown => return None,
+    };
+    Some(json!({"dollars": cost.dollars(), "source": source}))
+}
+
+fn finished(outcome: &Outcome, totals: &Totals, timings: &Timings) -> Value {
+    let (kind, steps, text) = match outcome {
+        Outcome::Done { summary, steps } => ("done", *steps, summary.clone()),
+        Outcome::StepLimit { steps } => {
+            ("step_limit", *steps, format!("Reached the limit of {steps} steps."))
+        }
+        Outcome::Stopped { reason, steps } => ("stopped", *steps, reason.clone()),
+        Outcome::Failed { error, steps } => ("failed", *steps, error.clone()),
+    };
+    let ms = |duration: Duration| duration.as_millis() as u64;
+    json!({
+        "type": "finished",
+        "outcome": kind,
+        "steps": steps,
+        "text": text,
+        "usage": {
+            "calls": totals.calls,
+            "input": totals.tokens.prompt(),
+            "cache_read": totals.tokens.cache_read,
+            "cache_write": totals.tokens.cache_write,
+            "output": totals.tokens.output,
+            "dollars": totals.dollars,
+            "summary": totals.summary(),
+        },
+        "timings_ms": {
+            "total": ms(timings.total),
+            "model": ms(timings.model),
+            "slowest_call": ms(timings.slowest_call),
+            "capture": ms(timings.capture),
+            "action": ms(timings.action),
+            "pauses": ms(timings.settle),
+            "user": ms(timings.user),
+        },
+    })
+}
+
+/// Serves a host until it closes its end. `input` is read on its own thread.
+pub fn serve(
+    config: &Config,
+    model: &dyn Model,
+    options: RunOptions,
+    input: Box<dyn BufRead + Send>,
+    output: Box<dyn Write>,
+) -> Result<()> {
+    let host = Rc::new(RefCell::new(Host::new(input, output)));
+    host.borrow_mut().send(json!({
+        "type": "ready",
+        "protocol": PROTOCOL_VERSION,
+        "version": env!("CARGO_PKG_VERSION"),
+        "model": model.describe(),
+        "max_steps": config.agent.max_steps,
+    }));
+
+    loop {
+        let Some(message) = host.borrow_mut().next() else { return Ok(()) };
+        match message.get("type").and_then(Value::as_str) {
+            Some("run") => {
+                let task = message.get("task").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+                if task.is_empty() {
+                    host.borrow_mut()
+                        .send(json!({"type": "info", "text": "\"run\" needs a non-empty \"task\""}));
+                    continue;
+                }
+                host.borrow_mut().stop_requested = false;
+                let mut desktop = RemoteDesktop { host: host.clone(), typing: config.agent.typing };
+                let mut ui = RemoteUi { host: host.clone() };
+                let mut agent = Agent::new(model, &mut desktop, &mut ui, config, options.clone());
+                let outcome = agent.run(&task);
+                let message = finished(&outcome, &agent.totals, &agent.timings);
+                host.borrow_mut().send(message);
+            }
+            // A stop with nothing running, or a stray reply: nothing to do.
+            Some("stop") | Some("reply") => {}
+            other => {
+                let text = format!("unknown message type {other:?}; expected \"run\" or \"stop\"");
+                host.borrow_mut().send(json!({"type": "info", "text": text}));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clawdive_core::action::ModelPoint;
+    use clawdive_core::geometry::CoordSpace;
+
+    fn frame() -> Frame {
+        Frame {
+            space: CoordSpace::ImagePixels,
+            image: Size { w: 1000, h: 500 },
+            screen: Size { w: 2000, h: 1000 },
+        }
+    }
+
+    fn wire(action: Action) -> Value {
+        wire_action(&action, &frame(), Typing::Paste).unwrap()
+    }
+
+    #[test]
+    fn pointer_actions_are_sent_in_screen_points() {
+        let at = ModelPoint { x: 100, y: 50 };
+        assert_eq!(
+            wire(Action::Click { at, button: Button::Right, count: 2 }),
+            json!({"action": "click", "x": 201, "y": 101, "button": "right", "count": 2})
+        );
+        assert_eq!(wire(Action::Move { at }), json!({"action": "move", "x": 201, "y": 101}));
+        assert_eq!(
+            wire(Action::Drag { from: at, to: ModelPoint { x: 0, y: 0 } }),
+            json!({"action": "drag", "x": 201, "y": 101, "to_x": 1, "to_y": 1})
+        );
+        assert_eq!(
+            wire(Action::Scroll { at, dx: 0, dy: -3 }),
+            json!({"action": "scroll", "x": 201, "y": 101, "dx": 0, "dy": -3})
+        );
+    }
+
+    #[test]
+    fn keys_are_sent_parsed() {
+        assert_eq!(
+            wire(Action::Key { keys: "Command+Shift+4".into() }),
+            json!({"action": "key", "keys": "Command+Shift+4", "modifiers": ["cmd", "shift"], "key": {"char": "4"}})
+        );
+        assert_eq!(
+            wire(Action::Key { keys: "ctrl+Page_Down".into() }),
+            json!({
+                "action": "key", "keys": "ctrl+Page_Down", "modifiers": ["ctrl"],
+                "key": {"named": "page_down", "mac_key_code": 0x79}
+            })
+        );
+        assert_eq!(wire(Action::Key { keys: "f5".into() })["key"]["named"], "f5");
+    }
+
+    #[test]
+    fn text_carries_the_typing_method() {
+        assert_eq!(
+            wire(Action::Type { text: "hé".into() }),
+            json!({"action": "type", "text": "hé", "method": "paste"})
+        );
+        let keys = wire_action(&Action::Type { text: "a".into() }, &frame(), Typing::Keys).unwrap();
+        assert_eq!(keys["method"], "keys");
+        assert_eq!(
+            wire(Action::OpenApp { app: "Notes".into() }),
+            json!({"action": "open_app", "app": "Notes"})
+        );
+    }
+
+    #[test]
+    fn engine_only_actions_are_never_sent() {
+        for action in [
+            Action::Wait { ms: 1 },
+            Action::Ask { question: "q".into() },
+            Action::Done { summary: "s".into() },
+        ] {
+            assert!(wire_action(&action, &frame(), Typing::Paste).is_err());
+        }
+    }
+
+    #[test]
+    fn reply_errors() {
+        assert_eq!(reply_error(&json!({"ok": true})), None);
+        assert_eq!(reply_error(&json!({})), None);
+        assert_eq!(reply_error(&json!({"ok": false, "error": "no window"})), Some("no window".into()));
+        assert!(reply_error(&json!({"ok": false})).is_some());
+    }
+}

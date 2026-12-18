@@ -76,6 +76,12 @@ pub trait Desktop {
 
     /// Brings the application with that identifier to the front.
     fn activate(&mut self, _id: &str) {}
+
+    /// Whether the user has asked, through this desktop, for the run to
+    /// stop. Checked before each model call and before each action.
+    fn stop_requested(&mut self) -> bool {
+        false
+    }
 }
 
 /// Downscales a capture to the configured limits and encodes it as JPEG.

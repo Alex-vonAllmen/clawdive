@@ -27,7 +27,7 @@ What has been confirmed, and how:
 | OpenRouter | Four models completed a short task against the live service, with the mock desktop |
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
-| Everything else | 165 tests on Linux and macOS in CI |
+| Everything else | 177 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -68,7 +68,7 @@ Three real models used it as intended in a test against the live OpenRouter serv
 
 **Why.** The fixed 0.7 s pause after every action is 18% of the time, and it is wrong in both directions: too long after a key press, too short for a page load.
 
-**Shape.** After an action, capture frames until two in a row match, up to a ceiling, then send the last one. This needs screen capture that is cheap to repeat, which means capturing in-process (ScreenCaptureKit) instead of launching `screencapture` each time. That change also cuts the 10% spent on screenshots.
+**Shape.** After an action, capture frames until two in a row match, up to a ceiling, then send the last one. This needs screen capture that is cheap to repeat, which means capturing in-process (ScreenCaptureKit) instead of launching `screencapture` each time. That change also cuts the 10% spent on screenshots. With the Swift app decided, this lives in the app, behind the engine's `capture` request.
 
 **Open questions.** How to compare frames cheaply, and what to do with screens that never settle (video, animations, a blinking cursor).
 
@@ -80,7 +80,7 @@ Three real models used it as intended in a test against the live OpenRouter serv
 
 **Open questions.**
 
-- The label lookup is an operating-system call and cannot live in the I/O-free core. The decision that uses the label can, and should be covered by the proofs.
+- The label lookup is an operating-system call, so it belongs in the Swift app, which would report the label to the engine. The decision that uses the label stays in the core and should be covered by the proofs.
 - Custom-drawn controls have no label, and labels are in the user's language. The check narrows the gap; it does not close it.
 
 ## Open
@@ -93,7 +93,7 @@ Three real models used it as intended in a test against the live OpenRouter serv
 
 ### The app: shortcut, text window, voice
 
-Not started. It needs a proper Mac app in place of a terminal command: a menu-bar process, a global shortcut, a floating text window, microphone capture and its own permission grants, plus signing so those grants survive updates. The current engine can sit underneath it unchanged.
+Not started. It is a Swift app (see the decision below): a menu-bar process, a global shortcut, a floating text window, microphone capture and its own permission grants, plus signing so those grants survive updates. It drives the engine through the protocol in [docs/engine-protocol.md](docs/engine-protocol.md).
 
 ### A separate agent pointer
 
@@ -105,23 +105,18 @@ OpenDive shows the other way: mouse events are posted straight to the target app
 - It only reaches visible windows of the app in front.
 - Apps that read the hardware pointer's position ignore such events and need the real-pointer mode.
 
-It also needs an overlay window to draw the agent's arrow, which is user-interface code and belongs with the app described above.
+It also needs an overlay window to draw the agent's arrow, which belongs in the Swift app.
 
-### Open decision: the language of the end state
+### Decided: a Rust engine with a Swift app on top
 
-ClawDive is written in Rust. The owner's view is that Rattle or Swift would suit the end state better. The facts as they stand:
+The end state is a Swift app for everything the user sees and every call into macOS, on top of the Rust engine, which keeps the approval gate, the batching rules, the model adapters and the proofs.
 
-- **Rattle cannot build a Mac program today.** Its README says it compiles only to x86-64 Linux without glibc, lists other targets as an open question, and describes itself as an unmaintained research preview that should not be used for deployment. Its purpose is verifying programs down to machine code. That purpose fits `clawdive-core` well, which is small, pure and already Rust-shaped, but a Rattle build of it could not ship inside a Mac app.
-- **Swift is the natural language for the Mac-facing half.** The shortcut, the text window, voice capture, the agent pointer's overlay, in-process screen capture and accessibility labels are all Apple frameworks that are simplest to use from Swift.
-- **Rust is where the checked and tested half lives.** The approval gate and batching rules are proved with Kani, for which Swift has no counterpart, and the model adapters are tested against live services.
+- **Why not all Swift.** The approval gate and batching rules are proved with Kani, for which Swift has no counterpart, and the model adapters are tested against live services. A rewrite would give both up.
+- **Why not Rattle.** Its README says it compiles only to x86-64 Linux, lists other targets as an open question, and describes itself as an unmaintained research preview not meant for deployment. It cannot build a Mac program today. Its purpose, verifying programs down to machine code, fits `clawdive-core` well; that is worth revisiting if Rattle gains an Apple Silicon macOS target.
 
-Options:
+**Built so far:** the interface between the two. `clawdive engine` runs the agent as a child process of a host app and exchanges JSON lines with it ([docs/engine-protocol.md](docs/engine-protocol.md)). The engine decides and gates; the host captures the screen, performs approved actions and talks to the user. It is tested with a scripted host, including that a declined action is never sent to the host.
 
-1. **Swift app on top of the Rust engine.** The app owns everything the user sees and every OS call; the engine keeps the gate, the batching rules, the model adapters and the proofs. They talk over a small interface. This keeps what is verified and tested.
-2. **All Swift.** One language and one build, at the price of the proofs and a rewrite of the tested engine. OpenDive is already an MIT-licensed Swift agent of this shape, so adding model choice there would be less work than rewriting ClawDive.
-3. **Rattle for the core, later.** Worth revisiting only if Rattle gains an Apple Silicon macOS target.
-
-Undecided.
+**Not started:** the Swift app itself.
 
 ### Streaming audio and video
 

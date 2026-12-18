@@ -38,6 +38,19 @@ enum Command {
         #[command(flatten)]
         run: RunFlags,
     },
+    /// Run as the engine behind a host app, exchanging JSON Lines on
+    /// standard input and output. The host captures the screen, performs
+    /// actions and asks the user; the engine decides and gates.
+    Engine {
+        #[command(flatten)]
+        settings: Settings,
+        /// Ask the model and gate actions, but tell the host to perform nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Save every screenshot and a step log to this directory.
+        #[arg(long)]
+        trace_dir: Option<PathBuf>,
+    },
     /// Check permissions, the screenshot pipeline and the model connection.
     Doctor {
         #[command(flatten)]
@@ -319,6 +332,29 @@ fn command_chat(settings: &Settings, flags: &RunFlags) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Serves a host app until it closes the connection. Problems found before
+/// the first message are reported to the host as a `fatal` line, since the
+/// host cannot see standard error.
+fn command_engine(settings: &Settings, dry_run: bool, trace_dir: Option<PathBuf>) -> Result<ExitCode> {
+    let setup = settings.resolve().and_then(|config| {
+        config.validate()?;
+        let model = llm::build(&config.model)?;
+        Ok((config, model))
+    });
+    let (config, model) = match setup {
+        Ok(setup) => setup,
+        Err(error) => {
+            println!("{}", serde_json::json!({"type": "fatal", "error": format!("{error:#}")}));
+            return Ok(ExitCode::from(1));
+        }
+    };
+    let options = RunOptions { dry_run, trace_dir };
+    let input = Box::new(std::io::BufReader::new(std::io::stdin()));
+    let output = Box::new(std::io::stdout());
+    clawdive::engine::serve(&config, model.as_ref(), options, input, output)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn command_init(preset: Preset, path: Option<PathBuf>, force: bool) -> Result<ExitCode> {
     let path = match path.or_else(config::default_path) {
         Some(path) => path,
@@ -466,6 +502,9 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Command::Run { task, settings, run } => command_run(settings, run, task),
         Command::Chat { settings, run } => command_chat(settings, run),
+        Command::Engine { settings, dry_run, trace_dir } => {
+            command_engine(settings, *dry_run, trace_dir.clone())
+        }
         Command::Doctor { settings } => command_doctor(settings),
         Command::Init { preset, path, force } => command_init(*preset, path.clone(), *force),
         Command::Config { settings } => command_config(settings),

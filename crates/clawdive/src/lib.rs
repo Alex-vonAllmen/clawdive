@@ -6,6 +6,7 @@
 //! * [`llm`]: the model adapters (OpenAI-compatible and Anthropic).
 //! * [`desktop`]: screenshots and input events.
 //! * [`agent`]: the loop that ties them together.
+//! * [`engine`]: the same loop driven by a host app over JSON Lines.
 //! * [`ui`]: progress, confirmations and questions.
 //!
 //! The safety gate, coordinate mapping and action parsing live in the
@@ -14,6 +15,7 @@
 pub mod agent;
 pub mod config;
 pub mod desktop;
+pub mod engine;
 pub mod llm;
 pub mod prompt;
 pub mod ui;
