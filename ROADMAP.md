@@ -10,6 +10,7 @@ A desktop agent for macOS that feels immediate and works with any model.
 - **Two ways in, both on a keyboard shortcut.** Dictate the task by voice, or type it into a small window that appears over whatever you are doing, like Spotlight.
 - **Streaming audio and video** between the Mac and the model, in place of one screenshot per request.
 - **Any model.** Hosted or local, including OpenRouter and Ollama.
+- **Two pointer modes.** A separate agent pointer that leaves the Mac's own pointer free while the agent works, and the current mode in which the agent drives the real pointer. The user picks.
 - **Safe by construction.** Consequential actions need approval, and the rules that enforce that are machine-checked.
 - **Cost in view.** Every task shows what it used and what it cost.
 
@@ -93,6 +94,34 @@ Three real models used it as intended in a test against the live OpenRouter serv
 ### The app: shortcut, text window, voice
 
 Not started. It needs a proper Mac app in place of a terminal command: a menu-bar process, a global shortcut, a floating text window, microphone capture and its own permission grants, plus signing so those grants survive updates. The current engine can sit underneath it unchanged.
+
+### A separate agent pointer
+
+Not started. Today the agent moves the Mac's real pointer, so the user cannot use the mouse while it works.
+
+OpenDive shows the other way: mouse events are posted straight to the target app's process and window, the real pointer stays where it is, and a drawn arrow shows where the agent is acting. Both modes are wanted, because the separate pointer has limits:
+
+- It relies on an undocumented event field and a private macOS function. OpenDive looks the function up at run time and turns the mode off if it is missing. An OS update can break it.
+- It only reaches visible windows of the app in front.
+- Apps that read the hardware pointer's position ignore such events and need the real-pointer mode.
+
+It also needs an overlay window to draw the agent's arrow, which is user-interface code and belongs with the app described above.
+
+### Open decision: the language of the end state
+
+ClawDive is written in Rust. The owner's view is that Rattle or Swift would suit the end state better. The facts as they stand:
+
+- **Rattle cannot build a Mac program today.** Its README says it compiles only to x86-64 Linux without glibc, lists other targets as an open question, and describes itself as an unmaintained research preview that should not be used for deployment. Its purpose is verifying programs down to machine code. That purpose fits `clawdive-core` well, which is small, pure and already Rust-shaped, but a Rattle build of it could not ship inside a Mac app.
+- **Swift is the natural language for the Mac-facing half.** The shortcut, the text window, voice capture, the agent pointer's overlay, in-process screen capture and accessibility labels are all Apple frameworks that are simplest to use from Swift.
+- **Rust is where the checked and tested half lives.** The approval gate and batching rules are proved with Kani, for which Swift has no counterpart, and the model adapters are tested against live services.
+
+Options:
+
+1. **Swift app on top of the Rust engine.** The app owns everything the user sees and every OS call; the engine keeps the gate, the batching rules, the model adapters and the proofs. They talk over a small interface. This keeps what is verified and tested.
+2. **All Swift.** One language and one build, at the price of the proofs and a rewrite of the tested engine. OpenDive is already an MIT-licensed Swift agent of this shape, so adding model choice there would be less work than rewriting ClawDive.
+3. **Rattle for the core, later.** Worth revisiting only if Rattle gains an Apple Silicon macOS target.
+
+Undecided.
 
 ### Streaming audio and video
 
