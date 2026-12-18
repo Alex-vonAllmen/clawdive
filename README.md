@@ -204,6 +204,8 @@ cargo kani -p clawdive-core
 
 ## What it does not do yet
 
+See [ROADMAP.md](ROADMAP.md) for the intended end state, what comes next and what is open.
+
 - No voice input. Tasks are typed.
 - No graphical interface. It is a command-line tool with system dialogs for approval.
 - Screenshots only. It does not read the accessibility tree, so it sees what a person sees and nothing more.
