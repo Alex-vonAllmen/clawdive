@@ -7,6 +7,7 @@
 //! with unit and property tests instead.
 
 use crate::action::{Action, Button, ModelPoint, Step};
+use crate::batch::{plan, Held, Kind, MAX_BATCH};
 use crate::budget::Budget;
 use crate::geometry::{in_stop_corner, map_point, CoordSpace, Size};
 use crate::policy::{authorize, decide, Authorization, ConfirmMode, Decision, Reason, Risk};
@@ -217,4 +218,68 @@ fn budget_tick_is_safe_for_any_state() {
     let first = budget.tick();
     assert!(first.is_ok() == (max > 0));
     assert!(budget.used() <= budget.max());
+}
+
+fn any_kind() -> Kind {
+    match kani::any::<u8>() % 5 {
+        0 => Kind::Aim,
+        1 => Kind::Pointer,
+        2 => Kind::Change,
+        3 => Kind::Pause,
+        _ => Kind::Terminal,
+    }
+}
+
+/// For every batch of up to `MAX_BATCH + 1` actions of any kinds, the part
+/// that may run obeys the batching rules:
+///
+/// * it is a prefix of the batch and never longer than `MAX_BATCH`;
+/// * no action in it is aimed at the screen after an earlier one in it could
+///   have changed the screen;
+/// * `done` or `ask` appears in it only as the sole action;
+/// * a non-empty batch always runs at least its first action;
+/// * the rest is held back for a stated reason exactly when something is.
+#[kani::proof]
+#[kani::unwind(11)]
+fn batches_never_act_on_a_stale_screen() {
+    const N: usize = MAX_BATCH + 1;
+    let mut kinds = [Kind::Pause; N];
+    for kind in kinds.iter_mut() {
+        *kind = any_kind();
+    }
+    let len: usize = kani::any();
+    kani::assume(len <= N);
+    let batch = &kinds[..len];
+
+    let planned = plan(batch);
+
+    assert!(planned.run <= len);
+    assert!(planned.run <= MAX_BATCH);
+    assert!((planned.run == len) == planned.held.is_none() || (len > 1 && batch[0] == Kind::Terminal));
+    if len > 0 {
+        assert!(planned.run >= 1);
+    }
+
+    let mut screen_changed = false;
+    for index in 0..planned.run {
+        let kind = batch[index];
+        if kind.needs_current_screen() {
+            assert!(!screen_changed);
+        }
+        if kind == Kind::Terminal {
+            assert!(index == 0 && planned.run == 1);
+        }
+        if kind.may_change_screen() {
+            screen_changed = true;
+        }
+    }
+
+    // Whatever is held back is held back for a reason that is true.
+    match planned.held {
+        Some(Held::TooMany) => assert!(planned.run == MAX_BATCH && len > MAX_BATCH),
+        Some(Held::ScreenChanged) => assert!(batch[planned.run].needs_current_screen() && screen_changed),
+        Some(Held::TerminalNotFirst) => assert!(planned.run > 0 && batch[planned.run] == Kind::Terminal),
+        Some(Held::AfterTerminal) => assert!(planned.run == 1 && batch[0] == Kind::Terminal && len > 1),
+        None => assert!(planned.run == len),
+    }
 }

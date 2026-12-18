@@ -29,7 +29,7 @@ use std::ffi::c_void;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -147,6 +147,8 @@ pub struct MacDesktop {
 /// The locale for `pbcopy` and `pbpaste`. Without a UTF-8 locale they treat
 /// text as Mac Roman and mangle everything outside ASCII.
 const PASTEBOARD_LOCALE: &str = "en_US.UTF-8";
+/// Longest wait for a launched app to come to the front.
+const APP_FRONT_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long to leave the text on the clipboard after ⌘V before putting the
 /// old contents back. The app reads the clipboard when it handles the key,
 /// which can lag behind the key event.
@@ -372,13 +374,40 @@ impl MacDesktop {
         }
     }
 
-    fn open_app(app: &str) -> Result<()> {
+    /// The bundle identifier of an installed app, looked up by name. Does
+    /// not launch the app.
+    fn bundle_id_of(app: &str) -> Option<String> {
+        let output = Command::new("/usr/bin/osascript")
+            .args(["-e", "on run argv", "-e", "id of application (item 1 of argv)", "-e", "end run", "--"])
+            .arg(app)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && super::is_bundle_id(&id)).then_some(id)
+    }
+
+    /// Opens an app and waits until it is in front, so that keystrokes sent
+    /// straight afterwards reach it. `open` returns as soon as the launch is
+    /// under way, which is too early.
+    fn open_app(&mut self, app: &str) -> Result<()> {
         // `--` is not accepted by `open`; the action parser has already
         // rejected names that start with a dash.
+        let target = Self::bundle_id_of(app);
         let output = Command::new("/usr/bin/open").arg("-a").arg(app).output().context("running `open`")?;
         if !output.status.success() {
             let message = String::from_utf8_lossy(&output.stderr);
             bail!("could not open {app:?}: {}", message.trim());
+        }
+        match target {
+            Some(target) => {
+                let deadline = Instant::now() + APP_FRONT_TIMEOUT;
+                while Instant::now() < deadline && self.frontmost().as_deref() != Some(target.as_str()) {
+                    sleep(Duration::from_millis(80));
+                }
+            }
+            // The app's identifier could not be looked up: allow a moment.
+            None => sleep(Duration::from_millis(600)),
         }
         Ok(())
     }
@@ -426,7 +455,7 @@ impl Desktop for MacDesktop {
                 let combo = KeyCombo::parse(keys).map_err(|error| anyhow!("{error}"))?;
                 self.press(&combo)
             }
-            Action::OpenApp { app } => Self::open_app(app),
+            Action::OpenApp { app } => self.open_app(app),
             // These never reach the desktop; the agent handles them.
             Action::Wait { .. } | Action::Ask { .. } | Action::Done { .. } => Ok(()),
         }

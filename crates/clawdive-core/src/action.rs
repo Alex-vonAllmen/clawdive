@@ -183,8 +183,41 @@ fn err<T>(message: impl Into<String>) -> Result<T, ParseError> {
     Err(ParseError(message.into()))
 }
 
+/// Most actions accepted in one call before the call is rejected outright.
+/// Far above what runs (see [`crate::batch::MAX_BATCH`]); this only bounds
+/// the work done on a runaway reply.
+const MAX_LISTED: usize = 32;
+
 impl Step {
-    /// Parses the flat JSON object a model sends for one step.
+    /// Parses what a model sends in one call: either `{"actions": [...]}`
+    /// with one object per action, or a single action object.
+    ///
+    /// If any action is malformed the whole call is rejected, so a plan is
+    /// never run in part because of a typo in the middle of it.
+    pub fn list_from_json(value: &Value) -> Result<Vec<Step>, ParseError> {
+        let Some(actions) = value.get("actions") else {
+            return Step::from_json(value).map(|step| vec![step]);
+        };
+        let Some(actions) = actions.as_array() else {
+            return err("\"actions\" must be an array of action objects");
+        };
+        if actions.is_empty() {
+            return err("\"actions\" must contain at least one action");
+        }
+        if actions.len() > MAX_LISTED {
+            return err(format!("too many actions in one call ({}); send a few at a time", actions.len()));
+        }
+        actions
+            .iter()
+            .enumerate()
+            .map(|(index, action)| {
+                Step::from_json(action)
+                    .map_err(|error| ParseError(format!("action {}: {}", index + 1, error.0)))
+            })
+            .collect()
+    }
+
+    /// Parses the flat JSON object a model sends for one action.
     pub fn from_json(value: &Value) -> Result<Step, ParseError> {
         let Some(object) = value.as_object() else {
             return err("expected a JSON object with an \"action\" field");
@@ -473,6 +506,41 @@ mod tests {
         assert!(error.0.contains("open_app"));
         assert!(parse(json!("click")).is_err());
         assert!(parse(json!({"x": 1})).is_err());
+    }
+
+    #[test]
+    fn lists_of_actions() {
+        let steps = Step::list_from_json(&json!({"actions": [
+            {"action": "open_app", "app": "Notes", "note": "Open it"},
+            {"action": "key", "keys": "cmd+n"},
+            {"action": "type", "text": "hi", "consequential": true}
+        ]}))
+        .unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].action, Action::OpenApp { app: "Notes".into() });
+        assert_eq!(steps[0].note.as_deref(), Some("Open it"));
+        assert!(steps[2].declared_consequential && !steps[1].declared_consequential);
+
+        // A single action object is still accepted.
+        let single = Step::list_from_json(&json!({"action": "wait", "ms": 5})).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].action, Action::Wait { ms: 5 });
+    }
+
+    #[test]
+    fn a_bad_action_rejects_the_whole_list() {
+        let error = Step::list_from_json(&json!({"actions": [
+            {"action": "key", "keys": "cmd+n"},
+            {"action": "click", "x": 1}
+        ]}))
+        .unwrap_err();
+        assert!(error.0.starts_with("action 2: "), "{}", error.0);
+
+        assert!(Step::list_from_json(&json!({"actions": []})).is_err());
+        assert!(Step::list_from_json(&json!({"actions": "click"})).is_err());
+        assert!(Step::list_from_json(&json!({"actions": [1, 2]})).is_err());
+        let many: Vec<Value> = (0..40).map(|_| json!({"action": "wait"})).collect();
+        assert!(Step::list_from_json(&json!({"actions": many})).is_err());
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::prompt;
 use crate::ui::{Report, Ui};
 use anyhow::Result;
 use clawdive_core::action::{Action, Step};
+use clawdive_core::batch::{self, Held, Kind};
 use clawdive_core::budget::Budget;
 use clawdive_core::extract;
 use clawdive_core::geometry::{in_stop_corner, CoordSpace, ScreenPoint};
@@ -285,7 +286,7 @@ impl<'a> Agent<'a> {
             self.ui.report(&Report::ModelText(reply.text.clone()));
             turns.push(Turn::Assistant(reply.clone()));
 
-            // Find the action: the first tool call, or a JSON object in the text.
+            // Find the actions: the first tool call, or a JSON object in the text.
             let arguments: Option<Value> = if native {
                 reply.tool_calls.first().map(|call| call.arguments.clone())
             } else {
@@ -306,10 +307,11 @@ impl<'a> Agent<'a> {
                     };
                 }
                 let nudge = if native {
-                    "No action was taken. Call the `computer` tool to act, or with action \"done\" to finish."
+                    "No action was taken. Call the `computer` tool with your next actions, or with the \
+                     single action \"done\" to finish."
                 } else {
-                    "No action was taken. Reply with one JSON object that has an \"action\" field; use \
-                     {\"action\": \"done\", \"summary\": \"...\"} to finish."
+                    "No action was taken. Reply with one JSON object of the form {\"actions\": [...]}; use \
+                     {\"actions\": [{\"action\": \"done\", \"summary\": \"...\"}]} to finish."
                 };
                 turns.push(feedback_turn(
                     &reply,
@@ -318,8 +320,8 @@ impl<'a> Agent<'a> {
                 continue;
             };
 
-            let step = match Step::from_json(&arguments) {
-                Ok(step) => step,
+            let steps = match Step::list_from_json(&arguments) {
+                Ok(steps) => steps,
                 Err(error) => {
                     self.report_call(number, &call);
                     strikes += 1;
@@ -346,134 +348,183 @@ impl<'a> Agent<'a> {
             strikes = 0;
             plain_text_replies = 0;
 
-            self.ui.report(&Report::Step {
-                number,
-                max: budget.max(),
-                note: step.note.clone(),
-                // The summary is printed in full when the run ends.
-                action: match &step.action {
-                    Action::Done { .. } => "done".to_string(),
-                    action => action.describe(),
-                },
-            });
-            self.trace(&format!("{number}\t{}", step.action.describe()));
-            self.report_call(number, &call);
+            // How much of the batch may run on the screenshot the model saw.
+            let kinds: Vec<Kind> = steps.iter().map(|step| step.action.kind()).collect();
+            let planned = batch::plan(&kinds);
 
-            let feedback = match &step.action {
-                Action::Done { summary } => {
-                    return Outcome::Done { summary: summary.clone(), steps: number };
+            // One line per action as it runs, and what became of each for
+            // the model. `stopped` is why the batch ended early, if it did.
+            let mut results: Vec<ActionResult> = Vec::with_capacity(steps.len());
+            let mut stopped: Option<&'static str> = None;
+            let mut screen_may_have_changed = false;
+
+            for (index, step) in steps.iter().take(planned.run).enumerate() {
+                self.ui.report(&Report::Step {
+                    number,
+                    max: budget.max(),
+                    note: step.note.clone(),
+                    // The summary is printed in full when the run ends.
+                    action: match &step.action {
+                        Action::Done { .. } => "done".to_string(),
+                        action => action.describe(),
+                    },
+                });
+                self.trace(&format!("{number}\t{}", step.action.describe()));
+                if index == 0 {
+                    self.report_call(number, &call);
                 }
-                Action::Ask { question } => {
-                    let front = self.desktop.frontmost();
-                    let asked = Instant::now();
-                    let answer = self.ui.ask(question).filter(|answer| !answer.trim().is_empty());
-                    self.timings.user += asked.elapsed();
-                    if let Some(id) = front {
-                        self.desktop.activate(&id);
+
+                match &step.action {
+                    Action::Done { summary } => {
+                        return Outcome::Done { summary: summary.clone(), steps: number };
                     }
-                    let text = match answer {
-                        Some(answer) => format!("The user answered: {answer}"),
-                        None => "The user did not answer.".to_string(),
-                    };
-                    match self.after_step(number, &mut frame, text, false) {
-                        Ok(feedback) => feedback,
-                        Err(error) => return Outcome::Failed { error: format!("{error:#}"), steps: number },
+                    Action::Ask { question } => {
+                        let front = self.desktop.frontmost();
+                        let asked = Instant::now();
+                        let answer = self.ui.ask(question).filter(|answer| !answer.trim().is_empty());
+                        self.timings.user += asked.elapsed();
+                        if let Some(id) = front {
+                            self.desktop.activate(&id);
+                        }
+                        screen_may_have_changed = true;
+                        results.push(ActionResult::ok(match answer {
+                            Some(answer) => format!("The user answered: {answer}"),
+                            None => "The user did not answer.".to_string(),
+                        }));
                     }
-                }
-                Action::Wait { ms } => {
-                    std::thread::sleep(Duration::from_millis(*ms));
-                    self.timings.settle += Duration::from_millis(*ms);
-                    match self.after_step(number, &mut frame, format!("Waited {ms} ms."), false) {
-                        Ok(feedback) => feedback,
-                        Err(error) => return Outcome::Failed { error: format!("{error:#}"), steps: number },
+                    Action::Wait { ms } => {
+                        std::thread::sleep(Duration::from_millis(*ms));
+                        self.timings.settle += Duration::from_millis(*ms);
+                        screen_may_have_changed = true;
+                        results.push(ActionResult::ok(format!("Waited {ms} ms.")));
                     }
-                }
-                _ => {
-                    // The stop gesture: the user parked the pointer in the
-                    // top-left corner. Ignored if the agent put it there.
-                    if self.config.agent.stop_corner {
-                        if let Some((x, y)) = self.desktop.pointer() {
-                            let agent_did_it = agent_pointer
-                                .is_some_and(|p| in_stop_corner(i64::from(p.x), i64::from(p.y), STOP_MARGIN));
-                            if in_stop_corner(x, y, STOP_MARGIN) && !agent_did_it {
-                                return Outcome::Stopped {
-                                    reason: "the pointer was moved to the top-left corner".into(),
-                                    steps: steps_before,
-                                };
+                    _ => {
+                        // The stop gesture: the user parked the pointer in the
+                        // top-left corner. Ignored if the agent put it there.
+                        if self.config.agent.stop_corner {
+                            if let Some((x, y)) = self.desktop.pointer() {
+                                let agent_did_it = agent_pointer.is_some_and(|p| {
+                                    in_stop_corner(i64::from(p.x), i64::from(p.y), STOP_MARGIN)
+                                });
+                                if in_stop_corner(x, y, STOP_MARGIN) && !agent_did_it {
+                                    return Outcome::Stopped {
+                                        reason: "the pointer was moved to the top-left corner".into(),
+                                        steps: steps_before,
+                                    };
+                                }
                             }
                         }
-                    }
 
-                    let desktop = &mut *self.desktop;
-                    let ui = &mut *self.ui;
-                    let mut front: Option<String> = None;
-                    let mut asked = false;
-                    let mut user_time = Duration::ZERO;
-                    let authorization = authorize(mode, step.clone(), |step, reason| {
-                        asked = true;
-                        front = desktop.frontmost();
-                        let prompted = Instant::now();
-                        let answer = ui.confirm(step, reason);
-                        user_time += prompted.elapsed();
-                        answer
-                    });
-                    self.timings.user += user_time;
+                        // Every action of a batch passes the gate on its own.
+                        let desktop = &mut *self.desktop;
+                        let ui = &mut *self.ui;
+                        let mut front: Option<String> = None;
+                        let mut asked = false;
+                        let mut user_time = Duration::ZERO;
+                        let authorization = authorize(mode, step.clone(), |step, reason| {
+                            asked = true;
+                            front = desktop.frontmost();
+                            let prompted = Instant::now();
+                            let answer = ui.confirm(step, reason);
+                            user_time += prompted.elapsed();
+                            answer
+                        });
+                        self.timings.user += user_time;
 
-                    match authorization {
-                        Authorization::Declined(_) => {
-                            self.ui
-                                .report(&Report::Result { ok: false, text: "declined by the user".into() });
-                            self.trace(&format!("{number}\tdeclined"));
-                            Feedback {
-                                text: "The user declined this action. Do not try to reach the same result \
-                                       another way; continue with the rest of the task or finish."
-                                    .into(),
-                                is_error: true,
-                                follow_up: Vec::new(),
+                        match authorization {
+                            Authorization::Declined(_) => {
+                                self.ui.report(&Report::Result {
+                                    ok: false,
+                                    text: "declined by the user".into(),
+                                });
+                                self.trace(&format!("{number}\tdeclined"));
+                                results.push(ActionResult::failed(
+                                    "The user declined this action. Do not try to reach the same result \
+                                     another way; continue with the rest of the task or finish.",
+                                ));
+                                stopped = Some("an earlier action in this call was declined");
+                                break;
                             }
-                        }
-                        Authorization::Approved(approved) => {
-                            let acting = Instant::now();
-                            if asked {
-                                // Answering the prompt may have moved focus.
-                                // Put it back only if it did: activating an
-                                // app costs a few hundred milliseconds.
-                                if let Some(id) = &front {
-                                    if self.desktop.frontmost().as_deref() != Some(id.as_str()) {
-                                        self.desktop.activate(id);
+                            Authorization::Approved(approved) => {
+                                let acting = Instant::now();
+                                if asked {
+                                    // Answering the prompt may have moved
+                                    // focus. Put it back only if it did:
+                                    // activating an app costs a few hundred
+                                    // milliseconds.
+                                    if let Some(id) = &front {
+                                        if self.desktop.frontmost().as_deref() != Some(id.as_str()) {
+                                            self.desktop.activate(id);
+                                        }
                                     }
                                 }
-                            }
-                            let (text, failed) = if self.options.dry_run {
-                                ("Dry run: the action was not executed.".to_string(), false)
-                            } else {
-                                match self.desktop.perform(&approved, &frame) {
-                                    Ok(()) => ("Done.".to_string(), false),
-                                    Err(error) => (format!("The action failed: {error:#}"), true),
-                                }
-                            };
-                            self.timings.action += acting.elapsed();
-                            if !self.options.dry_run {
-                                agent_pointer = match approved.action() {
-                                    Action::Click { at, .. }
-                                    | Action::Move { at }
-                                    | Action::Scroll { at, .. } => Some(frame.to_screen(*at)),
-                                    Action::Drag { to, .. } => Some(frame.to_screen(*to)),
-                                    _ => agent_pointer,
+                                let (text, failed) = if self.options.dry_run {
+                                    ("Dry run: the action was not executed.".to_string(), false)
+                                } else {
+                                    match self.desktop.perform(&approved, &frame) {
+                                        Ok(()) => ("Done.".to_string(), false),
+                                        Err(error) => (format!("The action failed: {error:#}"), true),
+                                    }
                                 };
-                            }
-                            self.ui.report(&Report::Result { ok: !failed, text: text.clone() });
-                            std::thread::sleep(settle);
-                            self.timings.settle += settle;
-                            match self.after_step(number, &mut frame, text, failed) {
-                                Ok(feedback) => feedback,
-                                Err(error) => {
-                                    return Outcome::Failed { error: format!("{error:#}"), steps: number }
+                                self.timings.action += acting.elapsed();
+                                if !self.options.dry_run {
+                                    agent_pointer = match approved.action() {
+                                        Action::Click { at, .. }
+                                        | Action::Move { at }
+                                        | Action::Scroll { at, .. } => Some(frame.to_screen(*at)),
+                                        Action::Drag { to, .. } => Some(frame.to_screen(*to)),
+                                        _ => agent_pointer,
+                                    };
                                 }
+                                self.ui.report(&Report::Result { ok: !failed, text: text.clone() });
+                                std::thread::sleep(settle);
+                                self.timings.settle += settle;
+                                screen_may_have_changed = true;
+                                if failed {
+                                    results.push(ActionResult::failed(text));
+                                    stopped = Some("an earlier action in this call failed");
+                                    break;
+                                }
+                                results.push(ActionResult::ok(text));
                             }
                         }
                     }
                 }
+            }
+
+            // Everything that did not run, and why.
+            let not_run = match stopped {
+                Some(reason) => Some(reason),
+                None => planned.held.map(|held| match held {
+                    Held::ScreenChanged => {
+                        "earlier actions in this call changed the screen; look at the new screenshot \
+                         and send it again if it is still needed"
+                    }
+                    Held::TerminalNotFirst => {
+                        "\"done\" and \"ask\" only run in a call of their own, after you have seen \
+                         the result of your actions"
+                    }
+                    Held::AfterTerminal => "nothing runs after \"ask\" in the same call",
+                    Held::TooMany => "a call runs at most 8 actions",
+                }),
+            };
+            if let Some(reason) = not_run {
+                for step in steps.iter().skip(results.len()) {
+                    self.ui
+                        .report(&Report::Skipped { action: step.action.describe(), reason: reason.into() });
+                    self.trace(&format!("{number}\tnot run: {}", step.action.describe()));
+                }
+            }
+
+            let text = batch_feedback(&steps, &results, not_run);
+            let is_error = results.iter().any(|result| result.failed);
+            let feedback = if screen_may_have_changed {
+                match self.after_step(number, &mut frame, text, is_error) {
+                    Ok(feedback) => feedback,
+                    Err(error) => return Outcome::Failed { error: format!("{error:#}"), steps: number },
+                }
+            } else {
+                Feedback { text, is_error, follow_up: Vec::new() }
             };
             turns.push(feedback_turn(&reply, feedback));
         }
@@ -496,6 +547,44 @@ impl<'a> Agent<'a> {
             follow_up: vec![Part::Text("The screen now:".into()), Part::Image(shot.image)],
         })
     }
+}
+
+/// What became of one action of a batch.
+struct ActionResult {
+    text: String,
+    failed: bool,
+}
+
+impl ActionResult {
+    fn ok(text: impl Into<String>) -> ActionResult {
+        ActionResult { text: text.into(), failed: false }
+    }
+
+    fn failed(text: impl Into<String>) -> ActionResult {
+        ActionResult { text: text.into(), failed: true }
+    }
+}
+
+/// The report sent to the model after a batch.
+///
+/// A single action keeps the plain one-line result. Several actions get a
+/// numbered list that says for each whether it ran, so the model never has
+/// to guess how far its plan got.
+fn batch_feedback(steps: &[Step], results: &[ActionResult], not_run: Option<&str>) -> String {
+    if steps.len() == 1 {
+        if let Some(result) = results.first() {
+            return result.text.clone();
+        }
+    }
+    let mut lines = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        let outcome = match results.get(index) {
+            Some(result) => result.text.clone(),
+            None => format!("Not run: {}.", not_run.unwrap_or("the call ended early")),
+        };
+        lines.push(format!("{}. {}: {outcome}", index + 1, step.action.describe()));
+    }
+    lines.join("\n")
 }
 
 /// Builds the turn that answers `reply`.

@@ -25,8 +25,8 @@ What has been confirmed, and how:
 | Claude on the Anthropic API | Used for all hands-on runs (Claude Opus 5.5) |
 | OpenRouter | Four models completed a short task against the live service, with the mock desktop |
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
-| Safety gate, coordinate mapping, step budget | 12 Kani proofs |
-| Everything else | 147 tests on Linux and macOS in CI |
+| Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
+| Everything else | 165 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -46,15 +46,22 @@ It cost about $0.15 at list prices. A prompt problem, since fixed, made that tas
 
 ### 1. Several actions per model call
 
-**Why.** Model replies are 64% of the time, and every action costs one. Letting the model send a short sequence ("open Notes, press ⌘N, type the text") cuts the number of calls, which cuts both time and cost.
+**Status: built, not yet measured on a real Mac.**
 
-**Shape.** The `computer` tool takes a list of actions. They run in order; the first failure skips the rest. One screenshot goes back after the batch.
+The model may now send up to eight actions in one call. They run in order on the one screenshot the model saw, under rules that are machine-checked for every possible sequence:
 
-**Open questions.**
+- every action passes the approval gate on its own;
+- an action aimed at a screen position only runs if nothing before it in the sequence could have changed the screen;
+- `done` and `ask` only run alone, so the model sees the result of its actions before reporting;
+- a failed or declined action stops the rest, and the model is told which actions ran.
 
-- Every action in a batch must still pass the approval gate on its own. The proofs in `clawdive-core` cover single actions today and need extending to batches.
-- A declined or failed action mid-batch needs a clear report to the model of what ran and what did not.
-- Clicks later in a batch are aimed at a screenshot that earlier actions may have invalidated. A limit on what may follow what (for example, no click after an action that changes the screen) may be needed.
+Three real models used it as intended in a test against the live OpenRouter service with the mock desktop: Claude Opus 5.5 sent "open the app, new note, type the text" as one call.
+
+**Still open.**
+
+- The effect on time and cost for a real task has not been measured. The Notes task that took ten calls should now take two or three.
+- Each action in a sequence is still followed by the fixed 0.7 s pause. Whether shorter gaps are safe on a real Mac is unknown, and is what item 2 replaces.
+- `open_app` now waits until the app is in front before the next action runs. That wait has not run on a real Mac.
 
 ### 2. Screen-settle detection
 

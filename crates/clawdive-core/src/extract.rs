@@ -10,8 +10,8 @@ use serde_json::Value;
 /// adversarial input such as a long run of opening braces.
 const MAX_CANDIDATES: usize = 64;
 
-/// Returns the first JSON object in `text` that has an `"action"` field, or
-/// failing that the first JSON object of any kind.
+/// Returns the first JSON object in `text` that has an `"action"` or
+/// `"actions"` field, or failing that the first JSON object of any kind.
 pub fn json_object(text: &str) -> Option<Value> {
     let trimmed = text.trim();
     if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
@@ -31,7 +31,7 @@ pub fn json_object(text: &str) -> Option<Value> {
             Some(length) => {
                 let candidate = &trimmed[start..start + length];
                 if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(candidate) {
-                    if value.get("action").is_some() {
+                    if value.get("action").is_some() || value.get("actions").is_some() {
                         return Some(value);
                     }
                     if fallback.is_none() {
@@ -114,6 +114,12 @@ mod tests {
         assert_eq!(json_object(text), Some(json!({"action": "wait"})));
         let text = r#"{"thought": "hmm"} and nothing else"#;
         assert_eq!(json_object(text), Some(json!({"thought": "hmm"})));
+    }
+
+    #[test]
+    fn finds_a_batch_in_prose() {
+        let text = r#"Plan: {"thought": "x"} then {"actions": [{"action": "wait"}, {"action": "done"}]} ok"#;
+        assert_eq!(json_object(text), Some(json!({"actions": [{"action": "wait"}, {"action": "done"}]})));
     }
 
     #[test]

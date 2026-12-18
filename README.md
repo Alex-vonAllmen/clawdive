@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (147 tests, 12 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (165 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -176,6 +176,7 @@ The safety-critical logic lives in `clawdive-core`, a crate with no I/O and no `
 | A mapped coordinate is always on the screen | Every coordinate and every image and screen size |
 | Coordinate mapping cannot overflow or panic | All inputs |
 | A run never takes more steps than its budget | All budgets |
+| In a sequence of actions, nothing is aimed at a screen that an earlier action may have changed; `done` and `ask` run only alone; at most eight run | Every sequence of up to nine actions |
 
 Kani found one real bug during development: an integer overflow in coordinate mapping at extreme sizes. It is fixed and has a regression test.
 
@@ -210,7 +211,7 @@ See [ROADMAP.md](ROADMAP.md) for the intended end state, what comes next and wha
 - No graphical interface. It is a command-line tool with system dialogs for approval.
 - Screenshots only. It does not read the accessibility tree, so it sees what a person sees and nothing more.
 - Main display only.
-- One action per model call, with a full screenshot each time, and replies are not streamed. This is much slower than a real-time agent that streams video and audio; the timing line after each run shows where the seconds go.
+- Replies are not streamed, and each model call carries a full screenshot. This is slower than a real-time agent that streams video and audio; the timing line after each run shows where the seconds go.
 
 ## How it works
 
@@ -220,7 +221,15 @@ task ──► screenshot ──► model ──► action ──► gate ──
               └────────────────────────────────┘
 ```
 
-Each step, ClawDive captures the main display, scales it down, and sends it with the conversation so far. The model answers with one action. `clawdive-core` parses it, classifies it, and asks you if needed. An approved action becomes Quartz input events; a new screenshot goes back to the model.
+Each step, ClawDive captures the main display, scales it down, and sends it with the conversation so far. The model answers with one action or a short sequence of them. `clawdive-core` parses them, decides how many may run on that one screenshot, classifies each, and asks you where needed. Approved actions become Quartz input events; one new screenshot goes back to the model.
+
+A sequence saves model calls, which is where most of the time goes. The rules that keep it safe:
+
+- Every action passes the approval gate on its own.
+- An action aimed at a screen position (a click, for instance) only runs if nothing before it in the same sequence could have changed the screen.
+- `done` and `ask` only run on their own, so the model sees the result of its actions before it reports.
+- A failed or declined action stops the rest of the sequence.
+- At most eight actions run per model call.
 
 | Crate | Contents |
 |---|---|

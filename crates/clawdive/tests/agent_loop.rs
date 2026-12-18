@@ -672,3 +672,248 @@ fn approval_time_is_counted_as_waiting_for_the_user() {
     assert!(agent.timings.user >= std::time::Duration::from_millis(30));
     assert!(agent.timings.summary(2).contains("waiting for you"));
 }
+
+fn batch(actions: Value) -> Result<AssistantTurn, LlmError> {
+    call(json!({ "actions": actions }))
+}
+
+/// The text of the tool result that answered request `request`'s last reply.
+fn last_result(model: &ScriptedModel, request: usize) -> (String, bool, usize) {
+    let turns = &model.requests.borrow()[request];
+    match turns.last().expect("a turn") {
+        Turn::ToolResults { results, follow_up } => (
+            results[0].text.clone(),
+            results[0].is_error,
+            follow_up.iter().filter(|part| matches!(part, Part::Image(_))).count(),
+        ),
+        other => panic!("expected tool results, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_batch_runs_in_order_on_one_model_call_and_one_screenshot() {
+    let model = ScriptedModel::new(vec![
+        batch(json!([
+            {"action": "open_app", "app": "Notes", "note": "Open Notes"},
+            {"action": "key", "keys": "cmd+n"},
+            {"action": "type", "text": "Zürich\ncafé"}
+        ])),
+        batch(json!([{"action": "done", "summary": "Note created."}])),
+    ]);
+    let mut config = config();
+    config.agent.confirm = Confirm::Never;
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+
+    // Three actions and the finish took two model calls, where one action
+    // per call would have taken four.
+    assert_eq!(outcome, Outcome::Done { summary: "Note created.".into(), steps: 2 });
+    assert_eq!(model.calls(), 2);
+    assert_eq!(
+        desktop.performed(),
+        vec![
+            &Action::OpenApp { app: "Notes".into() },
+            &Action::Key { keys: "cmd+n".into() },
+            &Action::Type { text: "Zürich\ncafé".into() },
+        ]
+    );
+    // One screenshot up front and one after the whole batch.
+    assert_eq!(desktop.captures(), 2);
+
+    let (text, is_error, images) = last_result(&model, 1);
+    assert!(!is_error);
+    assert_eq!(images, 1);
+    assert_eq!(text, "1. open app \"Notes\": Done.\n2. press cmd+n: Done.\n3. type \"Zürich\\ncafé\": Done.");
+    // Each action is shown to the user as it runs.
+    let shown: Vec<&str> = ui
+        .reports
+        .iter()
+        .filter_map(|report| match report {
+            Report::Step { number: 1, action, .. } => Some(action.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, vec!["open app \"Notes\"", "press cmd+n", "type \"Zürich\\ncafé\""]);
+}
+
+#[test]
+fn a_click_leads_a_batch_but_is_held_back_after_the_screen_changed() {
+    let model = ScriptedModel::new(vec![
+        // Click first, then type: fine.
+        batch(json!([
+            {"action": "click", "x": 100, "y": 100},
+            {"action": "type", "text": "hello"}
+        ])),
+        // Type first, then click: the click is aimed at a stale screenshot.
+        batch(json!([
+            {"action": "key", "keys": "tab"},
+            {"action": "click", "x": 200, "y": 200},
+            {"action": "type", "text": "never typed"}
+        ])),
+        batch(json!([{"action": "done"}])),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(matches!(outcome, Outcome::Done { steps: 3, .. }));
+    assert_eq!(
+        desktop.performed(),
+        vec![
+            &Action::Click { at: ModelPoint { x: 100, y: 100 }, button: Button::Left, count: 1 },
+            &Action::Type { text: "hello".into() },
+            &Action::Key { keys: "tab".into() },
+        ]
+    );
+    let (text, is_error, images) = last_result(&model, 2);
+    assert!(!is_error, "holding an action back is not a failure");
+    assert_eq!(images, 1);
+    assert!(
+        text.starts_with("1. press tab: Done.\n2. click at (200, 200): Not run: earlier actions"),
+        "{text}"
+    );
+    assert!(text.contains("3. type \"never typed\": Not run:"), "{text}");
+    let skipped = ui.reports.iter().filter(|report| matches!(report, Report::Skipped { .. })).count();
+    assert_eq!(skipped, 2);
+}
+
+#[test]
+fn done_in_a_batch_waits_until_the_model_has_seen_the_result() {
+    let model = ScriptedModel::new(vec![
+        batch(json!([
+            {"action": "type", "text": "hello"},
+            {"action": "done", "summary": "claimed too early"}
+        ])),
+        batch(json!([{"action": "done", "summary": "checked first"}])),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "checked first".into(), steps: 2 });
+    let (text, _, images) = last_result(&model, 1);
+    assert_eq!(images, 1);
+    assert!(
+        text.contains(
+            "2. done: claimed too early: Not run: \"done\" and \"ask\" only run in a call of their own"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn each_action_in_a_batch_passes_the_gate_and_a_decline_stops_the_rest() {
+    let script = || {
+        ScriptedModel::new(vec![
+            batch(json!([
+                {"action": "type", "text": "Dear Sam"},
+                {"action": "key", "keys": "cmd+return", "note": "Send it"},
+                {"action": "type", "text": "after sending"}
+            ])),
+            batch(json!([{"action": "done"}])),
+        ])
+    };
+
+    // Declined: the routine first action ran unasked, the send did not, and
+    // nothing after it ran either.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed(), vec![&Action::Type { text: "Dear Sam".into() }]);
+    assert_eq!(ui.confirmations, vec![("press cmd+return".to_string(), Reason::SendShortcut)]);
+    let (text, is_error, _) = last_result(&model, 1);
+    assert!(is_error);
+    assert!(text.contains("2. press cmd+return: The user declined this action."), "{text}");
+    assert!(
+        text.contains("3. type \"after sending\": Not run: an earlier action in this call was declined."),
+        "{text}"
+    );
+
+    // Approved: all three run, and only the send was asked about.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 3);
+    assert_eq!(ui.confirmations.len(), 1);
+}
+
+#[test]
+fn a_failure_stops_the_rest_of_the_batch() {
+    let model = ScriptedModel::new(vec![
+        batch(json!([
+            {"action": "open_app", "app": "Nonexistent"},
+            {"action": "key", "keys": "cmd+n"}
+        ])),
+        batch(json!([{"action": "done"}])),
+    ]);
+    let mut desktop = MockDesktop::new();
+    desktop.missing_apps = vec!["Nonexistent".into()];
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(desktop.performed().is_empty());
+    let (text, is_error, images) = last_result(&model, 1);
+    assert!(is_error);
+    assert_eq!(images, 1);
+    assert!(text.contains("1. open app \"Nonexistent\": The action failed:"), "{text}");
+    assert!(text.contains("2. press cmd+n: Not run: an earlier action in this call failed."), "{text}");
+}
+
+#[test]
+fn a_batch_runs_at_most_eight_actions() {
+    let many: Vec<Value> = (0..10).map(|n| json!({"action": "key", "keys": format!("f{}", n + 1)})).collect();
+    let model = ScriptedModel::new(vec![batch(json!(many)), batch(json!([{"action": "done"}]))]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 8);
+    let (text, _, _) = last_result(&model, 1);
+    assert!(text.contains("9. press f9: Not run: a call runs at most 8 actions."), "{text}");
+}
+
+#[test]
+fn a_malformed_action_rejects_the_whole_batch() {
+    let model = ScriptedModel::new(vec![
+        batch(json!([
+            {"action": "type", "text": "would have run"},
+            {"action": "click", "x": 5}
+        ])),
+        batch(json!([{"action": "done"}])),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(desktop.performed().is_empty(), "nothing runs from a batch with a bad action");
+    let (text, is_error, _) = last_result(&model, 1);
+    assert!(is_error);
+    assert!(text.starts_with("Invalid action: action 2: "), "{text}");
+}
+
+#[test]
+fn the_stop_gesture_works_between_actions_of_a_batch() {
+    let model = ScriptedModel::new(vec![batch(json!([
+        {"action": "key", "keys": "cmd+a"},
+        {"action": "type", "text": "never typed"}
+    ]))]);
+    let mut desktop = MockDesktop::new();
+    desktop.pointer_script = [(500, 500), (0, 0)].into();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(matches!(outcome, Outcome::Stopped { .. }), "{outcome:?}");
+    assert_eq!(desktop.performed(), vec![&Action::Key { keys: "cmd+a".into() }]);
+}
+
+#[test]
+fn json_mode_accepts_a_batch() {
+    let mut config = config();
+    config.model.tool_mode = ToolMode::Json;
+    let model = ScriptedModel::new(vec![
+        text("{\"actions\": [{\"action\": \"open_app\", \"app\": \"Notes\"}, {\"action\": \"type\", \"text\": \"hi\"}]}"),
+        text("{\"actions\": [{\"action\": \"done\", \"summary\": \"ok\"}]}"),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "ok".into(), steps: 2 });
+    assert_eq!(desktop.performed().len(), 2);
+}

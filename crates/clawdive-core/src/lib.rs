@@ -5,6 +5,7 @@
 //! mechanically:
 //!
 //! * [`action`]: what a model may ask for, parsed and validated.
+//! * [`batch`]: how much of a multi-action call may run on one screenshot.
 //! * [`policy`]: which actions need a human's approval, and the only way to
 //!   obtain an [`policy::Approved`] token that the platform layer will execute.
 //! * [`geometry`]: screenshot sizing and model-to-screen coordinate mapping.
@@ -19,6 +20,7 @@
 #![warn(missing_docs)]
 
 pub mod action;
+pub mod batch;
 pub mod budget;
 pub mod extract;
 pub mod geometry;

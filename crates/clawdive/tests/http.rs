@@ -233,7 +233,9 @@ fn anthropic_round_trip() {
     assert_eq!(request.body["model"], "claude-opus-5-5");
     assert_eq!(request.body["system"], "sys");
     assert_eq!(request.body["tools"][0]["name"], "computer");
-    assert!(request.body["tools"][0]["input_schema"]["properties"]["action"].is_object());
+    assert!(request.body["tools"][0]["input_schema"]["properties"]["actions"]["items"]["properties"]
+        ["action"]
+        .is_object());
 }
 
 #[test]

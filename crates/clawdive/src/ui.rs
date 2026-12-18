@@ -28,6 +28,13 @@ pub enum Report {
         /// What happened.
         text: String,
     },
+    /// An action the model sent that was not run.
+    Skipped {
+        /// One-line description of the action.
+        action: String,
+        /// Why it was not run.
+        reason: String,
+    },
     /// What the model call behind this step used.
     Call {
         /// Tokens and cost, if the server reported usage.
@@ -219,6 +226,7 @@ impl Ui for TerminalUi {
                     eprintln!("  model: {}", text.trim());
                 }
             }
+            Report::Skipped { action, reason } => eprintln!("  not run: {action} ({reason})"),
             Report::Call { usage, model_time, request_bytes } => {
                 let tokens = match usage {
                     Some(usage) => call_summary(usage),

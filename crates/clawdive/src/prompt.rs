@@ -6,6 +6,7 @@
 
 use crate::config::ToolMode;
 use crate::llm::ToolSpec;
+use clawdive_core::batch::MAX_BATCH;
 use clawdive_core::geometry::{CoordSpace, Size};
 use serde_json::json;
 
@@ -16,10 +17,29 @@ pub const TOOL_NAME: &str = "computer";
 pub fn tool_spec() -> ToolSpec {
     ToolSpec {
         name: TOOL_NAME.into(),
-        description: "Take one action on the user's Mac. After it runs you receive a new \
-                      screenshot. Call this once per turn."
+        description: "Take one or more actions on the user's Mac, in order. After they run you \
+                      receive one new screenshot. Call this once per turn."
             .into(),
         parameters: json!({
+            "type": "object",
+            "properties": {
+                "actions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_BATCH,
+                    "description": "The actions to take, in order. Send several when you are confident of \
+                                    the sequence; send one when you need to see its result first.",
+                    "items": action_schema()
+                }
+            },
+            "required": ["actions"]
+        }),
+    }
+}
+
+/// The JSON Schema of one action.
+fn action_schema() -> serde_json::Value {
+    json!({
             "type": "object",
             "properties": {
                 "action": {
@@ -46,8 +66,7 @@ pub fn tool_spec() -> ToolSpec {
                 "note": {"type": "string", "description": "One short sentence on what this step is for. Shown to the user."}
             },
             "required": ["action"]
-        }),
-    }
+    })
 }
 
 fn coordinates(space: CoordSpace, image: Size) -> String {
@@ -65,7 +84,7 @@ fn coordinates(space: CoordSpace, image: Size) -> String {
     }
 }
 
-const JSON_FORMAT: &str = r#"Reply with exactly one JSON object and nothing after it. Its "action" field chooses the action:
+const JSON_FORMAT: &str = r#"Reply with exactly one JSON object and nothing after it, of the form {"actions": [ ... ]}. The array holds one or more actions, run in order. Each action is an object whose "action" field chooses what to do:
 
 - {"action": "click", "x": 0, "y": 0}  optional "button": "left" | "right" | "middle", and "count": 2 or 3 for a double or triple click
 - {"action": "move", "x": 0, "y": 0}
@@ -80,8 +99,9 @@ const JSON_FORMAT: &str = r#"Reply with exactly one JSON object and nothing afte
 
 Any action may also carry "note" (one short sentence on what the step is for, shown to the user) and "consequential" (see below)."#;
 
-const NATIVE_FORMAT: &str = "Act by calling the `computer` tool, once per turn. Its `note` field is \
-shown to the user: one short sentence on what the step is for.";
+const NATIVE_FORMAT: &str = "Act by calling the `computer` tool, once per turn, with the actions to \
+take in order. Each action's `note` field is shown to the user: one short sentence on what that \
+step is for.";
 
 /// The system prompt for a run.
 pub fn system_prompt(mode: ToolMode, space: CoordSpace, image: Size) -> String {
@@ -91,7 +111,7 @@ pub fn system_prompt(mode: ToolMode, space: CoordSpace, image: Size) -> String {
     };
     let coordinates = coordinates(space, image);
     format!(
-        r#"You are operating a Mac on behalf of its user through ClawDive, a desktop agent. The user gives you a task. Each turn you see a screenshot of the main display and choose one action; after it runs you see a new screenshot.
+        r#"You are operating a Mac on behalf of its user through ClawDive, a desktop agent. The user gives you a task. Each turn you see a screenshot of the main display and choose what to do next: one action, or a short sequence of them. After they run you see a new screenshot.
 
 {format}
 
@@ -99,16 +119,21 @@ pub fn system_prompt(mode: ToolMode, space: CoordSpace, image: Size) -> String {
 
 How to work:
 
-- Take one action, then check the new screenshot to see what it did before choosing the next. Clicks sometimes miss and pages take time to load; "wait" is there for the second case.
-- The app that started clawdive, usually a terminal, may be in front when you begin. Keystrokes go to whichever app has focus, so bring the app you need forward with "open_app" before typing.
+- Every turn costs the user time and money, so send a sequence of actions in one turn whenever you are confident of it: open an app, press a shortcut and type the text, for example. Send a single action when you need to see what it does before deciding the next.
+- You chose every action in a turn from one screenshot, and that screenshot goes out of date as they run. So an action aimed at a position (click, move, drag, scroll) is only run if nothing before it in the same turn could have changed the screen. In practice: put at most one click in a turn, first, and follow it with typing and key presses. Anything held back is reported to you with the new screenshot, and you can send it again.
+- "done" and "ask" go in a turn of their own. Look at the screenshot after your last actions before you say the task is done.
+- If an action fails or the user declines it, the rest of that turn is not run.
+- "open_app" returns once the app is in front, and every action is followed by a short pause, so a sequence rarely needs "wait" between its actions. Keep "wait" for things that are slow in their own right, such as a page loading.
+- Clicks sometimes miss. Check the new screenshot before building on one.
+- The app that started ClawDive, usually a terminal, may be in front when you begin. Keystrokes go to whichever app has focus, so bring the app you need forward with "open_app" before typing.
 - Keyboard shortcuts and "open_app" are more reliable than small click targets. Use them where they exist.
-- Every step costs the user time and money. When several lines or sentences go into the same place, enter them with one "type" action rather than one action per line.
+- When several lines or sentences go into the same place, enter them with one "type" action rather than one action per line.
 - macOS may show an autocorrect or completion bubble next to text you typed. Clicking the bubble accepts the suggestion. Press "escape" to dismiss it, and leave it alone if it would not change what the task asked for.
 - Finish with "done" and a summary of what you did and anything you could not do. If you are stuck after a few attempts, say so in "done" rather than repeating the same action.
 
 Actions the user must approve:
 
-Set "consequential": true on any action that sends, posts or submits something to other people or services, deletes or overwrites data, spends money, changes system or account settings, runs a shell command, or cannot be undone. The user is asked before those run. The step before is usually fine without it: typing a draft is routine, pressing Send is consequential. If the user declines an action, do not try to reach the same result another way. Continue with the rest of the task or finish.
+Set "consequential": true on each action that sends, posts or submits something to other people or services, deletes or overwrites data, spends money, changes system or account settings, runs a shell command, or cannot be undone. The user is asked before those run. The step before is usually fine without it: typing a draft is routine, pressing Send is consequential. If the user declines an action, do not try to reach the same result another way. Continue with the rest of the task or finish.
 
 Things to leave to the user:
 
@@ -133,6 +158,7 @@ mod tests {
         assert!(prompt.contains("0 to 1000 grid"));
         assert!(!prompt.contains("1456"));
         assert!(prompt.contains("exactly one JSON object"));
+        assert!(prompt.contains(r#"{"actions": [ ... ]}"#));
     }
 
     #[test]
@@ -145,7 +171,10 @@ mod tests {
     #[test]
     fn every_action_in_the_schema_is_understood_by_the_parser() {
         let spec = tool_spec();
-        let actions = spec.parameters["properties"]["action"]["enum"].as_array().unwrap();
+        assert_eq!(spec.parameters["required"][0], "actions");
+        assert_eq!(spec.parameters["properties"]["actions"]["maxItems"], MAX_BATCH);
+        let item = &spec.parameters["properties"]["actions"]["items"];
+        let actions = item["properties"]["action"]["enum"].as_array().unwrap();
         assert_eq!(actions.len(), 10);
         for action in actions {
             let name = action.as_str().unwrap();
