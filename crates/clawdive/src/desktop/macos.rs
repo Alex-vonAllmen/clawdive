@@ -25,7 +25,7 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -383,10 +383,16 @@ impl Desktop for MacDesktop {
     }
 
     fn activate(&mut self, id: &str) {
-        if id.starts_with('-') {
+        if !super::is_bundle_id(id) {
             return;
         }
-        let _ = Command::new("/usr/bin/open").arg("-b").arg(id).status();
+        // Best effort: a failure here must not clutter the run's output.
+        let _ = Command::new("/usr/bin/open")
+            .arg("-b")
+            .arg(id)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         sleep(Duration::from_millis(350));
     }
 }

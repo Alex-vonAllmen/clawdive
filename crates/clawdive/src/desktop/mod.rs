@@ -106,13 +106,26 @@ pub fn prepare(capture: &RawCapture, config: &ScreenConfig) -> Result<Shot> {
     })
 }
 
-/// Extracts the identifier from `lsappinfo` output such as
-/// `"CFBundleIdentifier"="com.apple.Safari"`.
+/// Whether `id` looks like a bundle identifier (`com.apple.Safari`). Used
+/// before an identifier is handed to another program.
+pub(crate) fn is_bundle_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && !id.starts_with('-')
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Extracts the identifier from `lsappinfo` output.
+///
+/// The first line is `"CFBundleIdentifier"="com.apple.Safari"`. Some macOS
+/// versions print further lines after it, which must not end up in the
+/// identifier.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_bundle_id(output: &str) -> Option<String> {
-    let (_, value) = output.trim().split_once('=')?;
+    let line = output.lines().find(|line| line.contains('='))?;
+    let (_, value) = line.split_once('=')?;
     let id = value.trim().trim_matches('"');
-    (!id.is_empty() && id != "[ NULL ]").then(|| id.to_string())
+    is_bundle_id(id).then(|| id.to_string())
 }
 
 /// The desktop for this platform.
@@ -142,6 +155,28 @@ mod tests {
         );
         assert_eq!(parse_bundle_id("\"CFBundleIdentifier\"=[ NULL ]"), None);
         assert_eq!(parse_bundle_id(""), None);
+        assert_eq!(parse_bundle_id("no identifier here"), None);
+    }
+
+    #[test]
+    fn bundle_id_ignores_trailing_lines() {
+        // Seen on a real Mac: the identifier line is followed by more output.
+        let output = "\"CFBundleIdentifier\"=\"com.apple.TextEdit\"\n    bundle path=[ NULL ] \n    \
+                      executable path=[ NULL ] \n !cgsConnection !signalled type=[ NULL ]  flavor=[ NULL ]  \
+                      Version=[ NULL ]  Arch=!!none.\n";
+        assert_eq!(parse_bundle_id(output), Some("com.apple.TextEdit".into()));
+    }
+
+    #[test]
+    fn bundle_id_shape() {
+        assert!(is_bundle_id("com.apple.Terminal"));
+        assert!(is_bundle_id("com.googlecode.iterm2"));
+        assert!(is_bundle_id("org.example.my-app_2"));
+        assert!(!is_bundle_id(""));
+        assert!(!is_bundle_id("-b"));
+        assert!(!is_bundle_id("com.apple.Terminal\""));
+        assert!(!is_bundle_id("com.apple.Terminal\n  bundle path"));
+        assert!(!is_bundle_id("has space"));
     }
 
     #[test]

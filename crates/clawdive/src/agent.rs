@@ -206,7 +206,11 @@ impl Agent<'_> {
                 number,
                 max: budget.max(),
                 note: step.note.clone(),
-                action: step.action.describe(),
+                // The summary is printed in full when the run ends.
+                action: match &step.action {
+                    Action::Done { .. } => "done".to_string(),
+                    action => action.describe(),
+                },
             });
             self.trace(&format!("{number}\t{}", step.action.describe()));
 
