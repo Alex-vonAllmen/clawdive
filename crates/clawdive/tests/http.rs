@@ -73,7 +73,9 @@ fn user(text: &str) -> Vec<Turn> {
 }
 
 fn openai_reply(arguments: Value) -> Value {
-    json!({"choices": [{"finish_reason": "tool_calls", "message": {
+    json!({"usage": {"prompt_tokens": 2000, "completion_tokens": 25,
+                     "prompt_tokens_details": {"cached_tokens": 1500}},
+           "choices": [{"finish_reason": "tool_calls", "message": {
         "role": "assistant",
         "content": null,
         "tool_calls": [{"id": "call_a", "type": "function",
@@ -254,6 +256,15 @@ fn binary_runs_a_task_end_to_end_against_an_openai_compatible_server() {
     assert!(stderr.contains("[1/40] click at (100, 100)"), "stderr: {stderr}");
     assert!(stderr.contains("Open the menu"));
     assert!(stderr.contains("finished in 3 step(s)"));
+    // Each call reports its time and tokens; the run ends with totals.
+    assert_eq!(
+        stderr.matches("2,000 in (1,500 cached) · 25 out · no price known").count(),
+        3,
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("usage: 3 model calls, 6,000 in (4,500 cached), 75 out"), "stderr: {stderr}");
+    assert!(stderr.contains("cost: unknown; set prices under [model.pricing]"), "stderr: {stderr}");
+    assert!(stderr.contains("time: "), "stderr: {stderr}");
 
     let requests: Vec<Seen> = seen.try_iter().collect();
     assert_eq!(requests.len(), 3);
@@ -274,6 +285,30 @@ fn binary_runs_a_task_end_to_end_against_an_openai_compatible_server() {
         .collect();
     assert_eq!(roles, ["system", "user", "assistant", "tool", "user", "assistant", "tool", "user"]);
     assert!(trace.path().join("step-002.jpg").exists());
+}
+
+#[test]
+fn binary_prices_a_run_from_configured_prices() {
+    let (address, _seen) = serve(vec![(200, openai_reply(json!({"action": "done", "summary": "ok"})))]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[model]\nbase_url = \"{address}\"\nmodel = \"fake\"\n\n\
+             [model.pricing]\ninput = 2.0\noutput = 10.0\ncache_read = 0.2\n"
+        ),
+    )
+    .unwrap();
+    let output = clawdive().args(["run", "anything", "--config"]).arg(&path).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    // 500 * $2 + 1500 * $0.20 + 25 * $10 per million = $0.00155.
+    assert!(
+        stderr.contains("cost: $0.0015, estimated from [model.pricing]")
+            || stderr.contains("cost: $0.0016, estimated from [model.pricing]"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

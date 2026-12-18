@@ -12,6 +12,7 @@
 //!   inside the same call and marks the switch with a `fallback` block.
 
 use super::http::{join_url, key_from_env, JsonClient};
+use super::pricing::{self, CallUsage, Cost, Tokens};
 use super::{
     images_to_skip, toml_to_json, AssistantTurn, LlmError, Model, Part, Request, ToolCall, Turn,
     OMITTED_IMAGE,
@@ -100,7 +101,9 @@ impl Model for AnthropicModel {
         let body = build_body(&self.config, request);
         let url = join_url(&self.config.base_url, "v1/messages");
         let reply = self.client.post(&url, &self.headers()?, &body)?;
-        parse_reply(&reply)
+        let mut turn = parse_reply(&reply)?;
+        turn.usage = parse_usage(&reply, &self.config);
+        Ok(turn)
     }
 
     fn describe(&self) -> String {
@@ -332,7 +335,35 @@ pub fn parse_reply(reply: &Value) -> Result<AssistantTurn, LlmError> {
         ));
     }
 
-    Ok(AssistantTurn { text, tool_calls, raw: Some(Value::Array(raw)) })
+    Ok(AssistantTurn { text, tool_calls, raw: Some(Value::Array(raw)), usage: None })
+}
+
+/// Reads the `usage` object of a Messages API reply and prices it.
+///
+/// `input_tokens` excludes cached tokens here; cache reads and writes are
+/// reported, and billed, separately. The reply's own `model` field is used
+/// for the price, so a call served by a fallback model is priced as that
+/// model. Built-in list prices apply only to Anthropic's own API.
+pub fn parse_usage(reply: &Value, config: &ModelConfig) -> Option<CallUsage> {
+    let usage = reply.get("usage").filter(|usage| usage.is_object())?;
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+    let tokens = Tokens {
+        input: count("input_tokens")?,
+        cache_read: count("cache_read_input_tokens").unwrap_or(0),
+        cache_write: count("cache_creation_input_tokens").unwrap_or(0),
+        output: count("output_tokens").unwrap_or(0),
+    };
+    let cost = if let Some(pricing) = config.pricing {
+        Cost::Configured(pricing.cost(&tokens))
+    } else if is_first_party(config) {
+        let served_by = reply.get("model").and_then(Value::as_str).unwrap_or(&config.model);
+        pricing::anthropic_list_price(served_by, tokens.prompt())
+            .or_else(|| pricing::anthropic_list_price(&config.model, tokens.prompt()))
+            .map_or(Cost::Unknown, |pricing| Cost::ListPrice(pricing.cost(&tokens)))
+    } else {
+        Cost::Unknown
+    };
+    Some(CallUsage { tokens, cost })
 }
 
 #[cfg(test)]
@@ -471,6 +502,7 @@ mod tests {
                 {"type": "thinking", "thinking": "", "signature": "sig"},
                 {"type": "text", "text": "t"}
             ])),
+            usage: None,
         };
         let mut turns = sample_turns();
         turns.push(Turn::Assistant(thinking_turn));
@@ -535,6 +567,56 @@ mod tests {
         let error = json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}});
         assert!(matches!(parse_reply(&error), Err(LlmError::Protocol(m)) if m.contains("busy")));
         assert!(matches!(parse_reply(&json!({})), Err(LlmError::Protocol(_))));
+    }
+
+    fn usage_reply(model: &str) -> Value {
+        json!({"model": model, "usage": {
+            "input_tokens": 1000, "cache_read_input_tokens": 10000,
+            "cache_creation_input_tokens": 2000, "output_tokens": 500
+        }})
+    }
+
+    #[test]
+    fn usage_is_priced_at_list_prices_on_the_anthropic_api() {
+        let usage = parse_usage(&usage_reply("claude-opus-5-5"), &config()).unwrap();
+        assert_eq!(usage.tokens, Tokens { input: 1000, cache_read: 10000, cache_write: 2000, output: 500 });
+        // 1000 * $4 + 10000 * $0.20 + 2000 * $5 + 500 * $20, per million.
+        match usage.cost {
+            Cost::ListPrice(cost) => assert!((cost - 0.026).abs() < 1e-12, "{cost}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_call_served_by_a_fallback_model_is_priced_as_that_model() {
+        let usage = parse_usage(&usage_reply("claude-opus-5"), &config()).unwrap();
+        // 1000 * $5 + 10000 * $0.50 + 2000 * $6.25 + 500 * $25, per million.
+        match usage.cost {
+            Cost::ListPrice(cost) => assert!((cost - 0.035).abs() < 1e-12, "{cost}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        // An unrecognised model name falls back to the configured model.
+        let usage = parse_usage(&usage_reply("something-new"), &config()).unwrap();
+        assert!(matches!(usage.cost, Cost::ListPrice(cost) if (cost - 0.026).abs() < 1e-12));
+    }
+
+    #[test]
+    fn configured_prices_and_gateways() {
+        let mut configured = config();
+        configured.pricing =
+            Some(pricing::Pricing { input: 1.0, output: 1.0, cache_read: None, cache_write: None });
+        let usage = parse_usage(&usage_reply("claude-opus-5-5"), &configured).unwrap();
+        assert!(matches!(usage.cost, Cost::Configured(cost) if (cost - 0.0135).abs() < 1e-12));
+
+        // List prices are Anthropic's own; a gateway may charge differently.
+        let mut gateway = config();
+        gateway.base_url = "https://gateway.example.com".into();
+        assert_eq!(parse_usage(&usage_reply("claude-opus-5-5"), &gateway).unwrap().cost, Cost::Unknown);
+
+        let mut unknown_model = config();
+        unknown_model.model = "claude-next".into();
+        assert_eq!(parse_usage(&usage_reply("claude-next"), &unknown_model).unwrap().cost, Cost::Unknown);
+        assert_eq!(parse_usage(&json!({"content": []}), &config()), None);
     }
 
     #[test]

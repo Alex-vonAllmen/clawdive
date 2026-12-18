@@ -2,7 +2,8 @@
 
 use crate::config::{Config, ToolMode};
 use crate::desktop::{prepare, Desktop, Frame, Shot};
-use crate::llm::{AssistantTurn, Model, Part, Request, ToolResult, Turn};
+use crate::llm::pricing::{CallUsage, Totals};
+use crate::llm::{images_to_skip, AssistantTurn, Model, Part, Request, ToolResult, Turn};
 use crate::prompt;
 use crate::ui::{Report, Ui};
 use anyhow::Result;
@@ -13,7 +14,7 @@ use clawdive_core::geometry::{in_stop_corner, CoordSpace, ScreenPoint};
 use clawdive_core::policy::{authorize, Authorization, ConfirmMode};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Distance from the top-left corner, in points, that counts as the stop
 /// gesture.
@@ -61,6 +62,57 @@ pub enum Outcome {
     },
 }
 
+/// Where a run's wall-clock time went.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Timings {
+    /// The whole run.
+    pub total: Duration,
+    /// Waiting for model replies, including retries.
+    pub model: Duration,
+    /// The slowest single model reply.
+    pub slowest_call: Duration,
+    /// Taking, scaling and encoding screenshots.
+    pub capture: Duration,
+    /// Executing actions on the desktop.
+    pub action: Duration,
+    /// Pauses: letting the screen settle, and waits the model asked for.
+    pub settle: Duration,
+    /// Waiting for the user to approve an action or answer a question.
+    pub user: Duration,
+}
+
+fn seconds(duration: Duration) -> String {
+    let secs = duration.as_secs_f64();
+    if secs < 10.0 {
+        format!("{secs:.2}s")
+    } else {
+        format!("{secs:.1}s")
+    }
+}
+
+impl Timings {
+    /// The line shown at the end of a run.
+    pub fn summary(&self, calls: u32) -> String {
+        let mut parts = vec![if calls > 1 {
+            format!(
+                "model {} ({calls} calls, average {}, slowest {})",
+                seconds(self.model),
+                seconds(self.model / calls),
+                seconds(self.slowest_call)
+            )
+        } else {
+            format!("model {}", seconds(self.model))
+        }];
+        parts.push(format!("screenshots {}", seconds(self.capture)));
+        parts.push(format!("actions {}", seconds(self.action)));
+        parts.push(format!("pauses {}", seconds(self.settle)));
+        if !self.user.is_zero() {
+            parts.push(format!("waiting for you {}", seconds(self.user)));
+        }
+        format!("time: {} total: {}", seconds(self.total), parts.join(", "))
+    }
+}
+
 /// One run of the agent.
 pub struct Agent<'a> {
     /// The model to ask.
@@ -73,6 +125,17 @@ pub struct Agent<'a> {
     pub config: &'a Config,
     /// Per-run options.
     pub options: RunOptions,
+    /// Tokens and cost so far. Filled in by [`Agent::run`].
+    pub totals: Totals,
+    /// Where the time went. Filled in by [`Agent::run`].
+    pub timings: Timings,
+}
+
+/// What one model call used.
+struct CallStats {
+    usage: Option<CallUsage>,
+    model_time: Duration,
+    request_bytes: u64,
 }
 
 /// What to send back to the model after a step.
@@ -82,8 +145,45 @@ struct Feedback {
     follow_up: Vec<Part>,
 }
 
-impl Agent<'_> {
+/// Roughly how many bytes of screenshots a request carries. Screenshots
+/// dominate the request, and every one still in the conversation is uploaded
+/// again on each call.
+fn image_bytes(turns: &[Turn], keep_images: Option<usize>) -> u64 {
+    let skip = images_to_skip(turns, keep_images);
+    turns
+        .iter()
+        .flat_map(|turn| match turn {
+            Turn::User(parts) | Turn::ToolResults { follow_up: parts, .. } => parts.as_slice(),
+            Turn::Assistant(_) => &[],
+        })
+        .filter_map(|part| match part {
+            Part::Image(image) => Some(image.base64.len() as u64),
+            Part::Text(_) => None,
+        })
+        .skip(skip)
+        .sum()
+}
+
+impl<'a> Agent<'a> {
+    /// An agent ready to run a task.
+    pub fn new(
+        model: &'a dyn Model,
+        desktop: &'a mut dyn Desktop,
+        ui: &'a mut dyn Ui,
+        config: &'a Config,
+        options: RunOptions,
+    ) -> Agent<'a> {
+        Agent { model, desktop, ui, config, options, totals: Totals::default(), timings: Timings::default() }
+    }
+
     fn shoot(&mut self, label: &str) -> Result<Shot> {
+        let started = Instant::now();
+        let shot = self.shoot_untimed(label);
+        self.timings.capture += started.elapsed();
+        shot
+    }
+
+    fn shoot_untimed(&mut self, label: &str) -> Result<Shot> {
         let capture = self.desktop.capture()?;
         let shot = prepare(&capture, &self.config.screen)?;
         if let Some(dir) = &self.options.trace_dir {
@@ -104,8 +204,36 @@ impl Agent<'_> {
         }
     }
 
-    /// Runs `task` to completion and reports how it ended.
+    /// Runs `task` to completion and reports how it ended. Token, cost and
+    /// timing figures for the run are left in `totals` and `timings`.
     pub fn run(&mut self, task: &str) -> Outcome {
+        self.totals = Totals::default();
+        self.timings = Timings::default();
+        let started = Instant::now();
+        let outcome = self.run_steps(task);
+        self.timings.total = started.elapsed();
+        outcome
+    }
+
+    /// Shows and records what one model call used.
+    fn report_call(&mut self, number: u32, call: &CallStats) {
+        self.ui.report(&Report::Call {
+            usage: call.usage,
+            model_time: call.model_time,
+            request_bytes: call.request_bytes,
+        });
+        let tokens = match &call.usage {
+            Some(usage) => crate::llm::pricing::call_summary(usage),
+            None => "no token counts reported".to_string(),
+        };
+        self.trace(&format!(
+            "{number}\tmodel {}\t{} bytes of screenshots sent\t{tokens}",
+            seconds(call.model_time),
+            call.request_bytes
+        ));
+    }
+
+    fn run_steps(&mut self, task: &str) -> Outcome {
         let space: CoordSpace = self.config.model.coordinates.into();
         let mode: ConfirmMode = self.config.agent.confirm.into();
         let native = self.config.model.tool_mode == ToolMode::Native;
@@ -136,10 +264,21 @@ impl Agent<'_> {
             let steps_before = number - 1;
 
             let request = Request { system: &system, turns: &turns, tools: &tools };
-            let reply = match self.model.complete(&request) {
+            let request_bytes = image_bytes(&turns, self.config.model.keep_images);
+            let asked = Instant::now();
+            let result = self.model.complete(&request);
+            let model_time = asked.elapsed();
+            self.timings.model += model_time;
+            self.timings.slowest_call = self.timings.slowest_call.max(model_time);
+            let reply = match result {
                 Ok(reply) => reply,
-                Err(error) => return Outcome::Failed { error: error.to_string(), steps: steps_before },
+                Err(error) => {
+                    self.totals.record(None);
+                    return Outcome::Failed { error: error.to_string(), steps: steps_before };
+                }
             };
+            self.totals.record(reply.usage.as_ref());
+            let call = CallStats { usage: reply.usage, model_time, request_bytes };
             self.ui.report(&Report::ModelText(reply.text.clone()));
             turns.push(Turn::Assistant(reply.clone()));
 
@@ -150,6 +289,7 @@ impl Agent<'_> {
                 extract::json_object(&reply.text)
             };
             let Some(arguments) = arguments else {
+                self.report_call(number, &call);
                 plain_text_replies += 1;
                 if plain_text_replies >= 2 && !reply.text.trim().is_empty() {
                     // The model keeps answering in prose: take it as its answer.
@@ -178,6 +318,7 @@ impl Agent<'_> {
             let step = match Step::from_json(&arguments) {
                 Ok(step) => step,
                 Err(error) => {
+                    self.report_call(number, &call);
                     strikes += 1;
                     self.ui.report(&Report::Result { ok: false, text: format!("invalid action: {error}") });
                     if strikes >= MAX_STRIKES {
@@ -213,6 +354,7 @@ impl Agent<'_> {
                 },
             });
             self.trace(&format!("{number}\t{}", step.action.describe()));
+            self.report_call(number, &call);
 
             let feedback = match &step.action {
                 Action::Done { summary } => {
@@ -220,7 +362,9 @@ impl Agent<'_> {
                 }
                 Action::Ask { question } => {
                     let front = self.desktop.frontmost();
+                    let asked = Instant::now();
                     let answer = self.ui.ask(question).filter(|answer| !answer.trim().is_empty());
+                    self.timings.user += asked.elapsed();
                     if let Some(id) = front {
                         self.desktop.activate(&id);
                     }
@@ -235,6 +379,7 @@ impl Agent<'_> {
                 }
                 Action::Wait { ms } => {
                     std::thread::sleep(Duration::from_millis(*ms));
+                    self.timings.settle += Duration::from_millis(*ms);
                     match self.after_step(number, &mut frame, format!("Waited {ms} ms."), false) {
                         Ok(feedback) => feedback,
                         Err(error) => return Outcome::Failed { error: format!("{error:#}"), steps: number },
@@ -260,11 +405,16 @@ impl Agent<'_> {
                     let ui = &mut *self.ui;
                     let mut front: Option<String> = None;
                     let mut asked = false;
+                    let mut user_time = Duration::ZERO;
                     let authorization = authorize(mode, step.clone(), |step, reason| {
                         asked = true;
                         front = desktop.frontmost();
-                        ui.confirm(step, reason)
+                        let prompted = Instant::now();
+                        let answer = ui.confirm(step, reason);
+                        user_time += prompted.elapsed();
+                        answer
                     });
+                    self.timings.user += user_time;
 
                     match authorization {
                         Authorization::Declined(_) => {
@@ -280,10 +430,15 @@ impl Agent<'_> {
                             }
                         }
                         Authorization::Approved(approved) => {
+                            let acting = Instant::now();
                             if asked {
                                 // Answering the prompt may have moved focus.
+                                // Put it back only if it did: activating an
+                                // app costs a few hundred milliseconds.
                                 if let Some(id) = &front {
-                                    self.desktop.activate(id);
+                                    if self.desktop.frontmost().as_deref() != Some(id.as_str()) {
+                                        self.desktop.activate(id);
+                                    }
                                 }
                             }
                             let (text, failed) = if self.options.dry_run {
@@ -294,6 +449,7 @@ impl Agent<'_> {
                                     Err(error) => (format!("The action failed: {error:#}"), true),
                                 }
                             };
+                            self.timings.action += acting.elapsed();
                             if !self.options.dry_run {
                                 agent_pointer = match approved.action() {
                                     Action::Click { at, .. }
@@ -305,6 +461,7 @@ impl Agent<'_> {
                             }
                             self.ui.report(&Report::Result { ok: !failed, text: text.clone() });
                             std::thread::sleep(settle);
+                            self.timings.settle += settle;
                             match self.after_step(number, &mut frame, text, failed) {
                                 Ok(feedback) => feedback,
                                 Err(error) => {

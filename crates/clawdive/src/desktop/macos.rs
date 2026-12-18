@@ -8,6 +8,7 @@
 
 use super::keymap;
 use super::{Desktop, Frame, RawCapture};
+use crate::config::Typing;
 use anyhow::{anyhow, bail, Context, Result};
 use clawdive_core::action::{Action, Button};
 use clawdive_core::geometry::{ScreenPoint, Size};
@@ -25,6 +26,7 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
@@ -139,13 +141,75 @@ fn layout_map() -> HashMap<char, (u16, bool)> {
 /// The Mac this process runs on.
 pub struct MacDesktop {
     layout: HashMap<char, (u16, bool)>,
+    typing: Typing,
+}
+
+/// The locale for `pbcopy` and `pbpaste`. Without a UTF-8 locale they treat
+/// text as Mac Roman and mangle everything outside ASCII.
+const PASTEBOARD_LOCALE: &str = "en_US.UTF-8";
+/// How long to leave the text on the clipboard after ⌘V before putting the
+/// old contents back. The app reads the clipboard when it handles the key,
+/// which can lag behind the key event.
+const PASTE_GRACE: Duration = Duration::from_millis(400);
+
+/// The clipboard's contents as plain text, if it could be read.
+fn clipboard_text() -> Option<Vec<u8>> {
+    let output = Command::new("/usr/bin/pbpaste").env("LC_ALL", PASTEBOARD_LOCALE).output().ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+/// Replaces the clipboard with `bytes` as plain text.
+fn set_clipboard(bytes: &[u8]) -> Result<()> {
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .env("LC_ALL", PASTEBOARD_LOCALE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("running `pbcopy`")?;
+    // Dropping the handle at the end of this statement closes the pipe,
+    // which is what tells pbcopy the text is complete.
+    child
+        .stdin
+        .take()
+        .context("opening a pipe to `pbcopy`")?
+        .write_all(bytes)
+        .context("writing to `pbcopy`")?;
+    if !child.wait().context("waiting for `pbcopy`")?.success() {
+        bail!("`pbcopy` failed");
+    }
+    Ok(())
 }
 
 impl MacDesktop {
     /// Reads the keyboard layout. Does not check permissions; see
     /// [`accessibility_granted`] and [`screen_recording_granted`].
-    pub fn new() -> Result<MacDesktop> {
-        Ok(MacDesktop { layout: layout_map() })
+    pub fn new(typing: Typing) -> Result<MacDesktop> {
+        Ok(MacDesktop { layout: layout_map(), typing })
+    }
+
+    /// Enters text by putting it on the clipboard and pressing ⌘V, then
+    /// restores the clipboard's previous plain text.
+    ///
+    /// Pasted text arrives exactly as written: apps do not autocorrect or
+    /// autocapitalise it, and it does not depend on the keyboard layout.
+    /// Anything on the clipboard that is not plain text (an image, a copied
+    /// file) cannot be put back and is lost.
+    fn paste_text(&self, text: &str) -> Result<()> {
+        let saved = clipboard_text();
+        if set_clipboard(text.as_bytes()).is_err() {
+            // Nothing has been entered yet, so typing it instead is safe.
+            return Self::type_text(text);
+        }
+        sleep(Duration::from_millis(60));
+        let paste =
+            KeyCombo { modifiers: Modifiers { cmd: true, ..Modifiers::default() }, key: Key::Char('v') };
+        let result = self.press(&paste);
+        sleep(PASTE_GRACE);
+        if let Some(saved) = saved {
+            let _ = set_clipboard(&saved);
+        }
+        result
     }
 
     fn source() -> Result<CGEventSource> {
@@ -354,7 +418,10 @@ impl Desktop for MacDesktop {
                 Self::drag(point(frame.to_screen(*from)), point(frame.to_screen(*to)))
             }
             Action::Scroll { at, dx, dy } => Self::scroll(point(frame.to_screen(*at)), *dx, *dy),
-            Action::Type { text } => Self::type_text(text),
+            Action::Type { text } => match self.typing {
+                Typing::Paste => self.paste_text(text),
+                Typing::Keys => Self::type_text(text),
+            },
             Action::Key { keys } => {
                 let combo = KeyCombo::parse(keys).map_err(|error| anyhow!("{error}"))?;
                 self.press(&combo)

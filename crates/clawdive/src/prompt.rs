@@ -36,7 +36,7 @@ pub fn tool_spec() -> ToolSpec {
                 "count": {"type": "integer", "minimum": 1, "maximum": 3, "description": "click: 2 for a double click, 3 for a triple click. Default 1."},
                 "dx": {"type": "integer", "description": "scroll: lines to the right (negative: left)."},
                 "dy": {"type": "integer", "description": "scroll: lines down (negative: up)."},
-                "text": {"type": "string", "description": "type: the text to type into the focused control."},
+                "text": {"type": "string", "description": "type: the text to enter into the focused control. A line break in it is not a reliable way to submit; press return with the key action for that."},
                 "keys": {"type": "string", "description": "key: one key or combination, such as \"return\", \"cmd+c\" or \"cmd+shift+4\"."},
                 "app": {"type": "string", "description": "open_app: application name, such as \"Safari\"."},
                 "ms": {"type": "integer", "description": "wait: milliseconds to pause."},
@@ -71,7 +71,7 @@ const JSON_FORMAT: &str = r#"Reply with exactly one JSON object and nothing afte
 - {"action": "move", "x": 0, "y": 0}
 - {"action": "drag", "x": 0, "y": 0, "to_x": 0, "to_y": 0}
 - {"action": "scroll", "x": 0, "y": 0, "dy": 5}  lines; positive dy scrolls down, positive "dx" scrolls right
-- {"action": "type", "text": "..."}  types into the focused control
+- {"action": "type", "text": "..."}  enters text into the focused control; to submit, press return with "key" rather than ending the text with a line break
 - {"action": "key", "keys": "cmd+c"}  one key or combination, such as "return" or "cmd+shift+4"
 - {"action": "open_app", "app": "Safari"}
 - {"action": "wait", "ms": 1000}

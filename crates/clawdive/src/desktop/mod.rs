@@ -5,7 +5,7 @@ pub mod keymap;
 pub mod macos;
 pub mod mock;
 
-use crate::config::ScreenConfig;
+use crate::config::{ScreenConfig, Typing};
 use crate::llm::Image;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -128,15 +128,15 @@ pub(crate) fn parse_bundle_id(output: &str) -> Option<String> {
     is_bundle_id(id).then(|| id.to_string())
 }
 
-/// The desktop for this platform.
+/// The desktop for this platform. `typing` chooses how text is entered.
 #[cfg(target_os = "macos")]
-pub fn native() -> Result<Box<dyn Desktop>> {
-    Ok(Box::new(macos::MacDesktop::new()?))
+pub fn native(typing: Typing) -> Result<Box<dyn Desktop>> {
+    Ok(Box::new(macos::MacDesktop::new(typing)?))
 }
 
 /// The desktop for this platform.
 #[cfg(not(target_os = "macos"))]
-pub fn native() -> Result<Box<dyn Desktop>> {
+pub fn native(_typing: Typing) -> Result<Box<dyn Desktop>> {
     Err(anyhow!(
         "clawdive controls macOS only. On this platform it can run against the built-in mock \
          desktop for testing: set CLAWDIVE_MOCK_DESKTOP=1"

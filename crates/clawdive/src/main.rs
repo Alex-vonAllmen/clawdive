@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use clawdive::agent::{Agent, Outcome, RunOptions};
-use clawdive::config::{self, Config, Confirm, ConfirmUi, Coordinates, Preset, Provider, ToolMode};
+use clawdive::config::{self, Config, Confirm, ConfirmUi, Coordinates, Preset, Provider, ToolMode, Typing};
 use clawdive::desktop::{self, mock::MockDesktop, Desktop};
 use clawdive::llm::{self, Part, Request, Turn};
 use clawdive::ui::{Report, TerminalUi, Ui};
@@ -101,6 +101,9 @@ struct Settings {
     /// Where confirmation prompts appear.
     #[arg(long, value_enum)]
     confirm_ui: Option<ConfirmUi>,
+    /// How text is entered: through the clipboard, or key by key.
+    #[arg(long, value_enum)]
+    typing: Option<Typing>,
 }
 
 /// Flags for a single run.
@@ -164,6 +167,9 @@ impl Settings {
         if let Some(confirm_ui) = self.confirm_ui {
             config.agent.confirm_ui = confirm_ui;
         }
+        if let Some(typing) = self.typing {
+            config.agent.typing = typing;
+        }
         Ok(config)
     }
 }
@@ -172,11 +178,11 @@ fn use_mock_desktop() -> bool {
     std::env::var("CLAWDIVE_MOCK_DESKTOP").is_ok_and(|value| value == "1")
 }
 
-fn open_desktop() -> Result<Box<dyn Desktop>> {
+fn open_desktop(typing: Typing) -> Result<Box<dyn Desktop>> {
     if use_mock_desktop() {
         return Ok(Box::new(MockDesktop::new()));
     }
-    desktop::native()
+    desktop::native(typing)
 }
 
 /// Checks the macOS permissions a run needs and explains how to grant them.
@@ -236,7 +242,7 @@ fn print_outcome(outcome: &Outcome) {
 
 fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> Result<Outcome> {
     let model = llm::build(&config.model)?;
-    let mut desktop = open_desktop()?;
+    let mut desktop = open_desktop(config.agent.typing)?;
     let mut ui = TerminalUi { verbose: flags.verbose, dialogs: config.agent.confirm_ui == ConfirmUi::Dialog };
 
     ui.report(&Report::Info(format!("model: {}", model.describe())));
@@ -262,14 +268,20 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
         }
     }
 
-    let mut agent = Agent {
-        model: model.as_ref(),
-        desktop: desktop.as_mut(),
-        ui: &mut ui,
-        config,
-        options: RunOptions { dry_run: flags.dry_run, trace_dir: flags.trace_dir.clone() },
-    };
-    Ok(agent.run(task))
+    let options = RunOptions { dry_run: flags.dry_run, trace_dir: flags.trace_dir.clone() };
+    let mut agent = Agent::new(model.as_ref(), desktop.as_mut(), &mut ui, config, options);
+    let outcome = agent.run(task);
+    let (totals, timings) = (agent.totals, agent.timings);
+
+    print_outcome(&outcome);
+    // What the run cost and where the time went.
+    for line in totals.summary() {
+        eprintln!("{line}");
+    }
+    if totals.calls > 0 {
+        eprintln!("{}", timings.summary(totals.calls));
+    }
+    Ok(outcome)
 }
 
 fn command_run(settings: &Settings, flags: &RunFlags, task: &[String]) -> Result<ExitCode> {
@@ -277,7 +289,6 @@ fn command_run(settings: &Settings, flags: &RunFlags, task: &[String]) -> Result
     config.validate()?;
     check_permissions(!flags.dry_run)?;
     let outcome = run_task(&config, flags, &task.join(" "), true)?;
-    print_outcome(&outcome);
     Ok(exit_code(&outcome))
 }
 
@@ -303,8 +314,7 @@ fn command_chat(settings: &Settings, flags: &RunFlags) -> Result<ExitCode> {
         if task.is_empty() || matches!(task, "exit" | "quit") {
             break;
         }
-        let outcome = run_task(&config, flags, task, true)?;
-        print_outcome(&outcome);
+        run_task(&config, flags, task, true)?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -411,7 +421,7 @@ fn command_doctor(settings: &Settings) -> Result<ExitCode> {
     let screen_config = config.as_ref().map(|c| c.screen.clone()).unwrap_or_default();
     check(
         "screenshot",
-        open_desktop().and_then(|mut desktop| {
+        open_desktop(Typing::Keys).and_then(|mut desktop| {
             let capture = desktop.capture()?;
             let shot = desktop::prepare(&capture, &screen_config)?;
             Ok(format!(

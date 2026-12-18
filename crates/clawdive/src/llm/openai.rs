@@ -4,6 +4,7 @@
 //! anything else that speaks the same protocol.
 
 use super::http::{join_url, key_from_env, JsonClient};
+use super::pricing::{CallUsage, Cost, Pricing, Tokens};
 use super::{
     images_to_skip, toml_to_json, AssistantTurn, LlmError, Model, Part, Request, ToolCall, Turn,
     OMITTED_IMAGE,
@@ -55,7 +56,9 @@ impl Model for OpenAiModel {
         let body = build_body(&self.config, request);
         let url = join_url(&self.config.base_url, "chat/completions");
         let reply = self.client.post(&url, &self.headers()?, &body)?;
-        parse_reply(&reply)
+        let mut turn = parse_reply(&reply)?;
+        turn.usage = parse_usage(&reply, self.config.pricing);
+        Ok(turn)
     }
 
     fn describe(&self) -> String {
@@ -252,7 +255,35 @@ pub fn parse_reply(reply: &Value) -> Result<AssistantTurn, LlmError> {
         }
     }
 
-    Ok(AssistantTurn { text, tool_calls, raw: raw_calls.cloned() })
+    Ok(AssistantTurn { text, tool_calls, raw: raw_calls.cloned(), usage: None })
+}
+
+fn count(value: Option<&Value>) -> Option<u64> {
+    value.and_then(Value::as_u64)
+}
+
+/// Reads the `usage` object of a chat completions reply.
+///
+/// `prompt_tokens` includes tokens served from the server's cache, which
+/// `prompt_tokens_details.cached_tokens` breaks out. A `cost` field, which
+/// OpenRouter adds, is the amount actually charged and wins over any
+/// configured price.
+pub fn parse_usage(reply: &Value, pricing: Option<Pricing>) -> Option<CallUsage> {
+    let usage = reply.get("usage").filter(|usage| usage.is_object())?;
+    let prompt = count(usage.get("prompt_tokens")).or_else(|| count(usage.get("input_tokens")))?;
+    let output =
+        count(usage.get("completion_tokens")).or_else(|| count(usage.get("output_tokens"))).unwrap_or(0);
+    let cached = count(usage.pointer("/prompt_tokens_details/cached_tokens")).unwrap_or(0).min(prompt);
+    let tokens = Tokens { input: prompt - cached, cache_read: cached, cache_write: 0, output };
+    let cost = match usage.get("cost").and_then(Value::as_f64).filter(|cost| cost.is_finite() && *cost >= 0.0)
+    {
+        Some(cost) => Cost::Reported(cost),
+        None => match pricing {
+            Some(pricing) => Cost::Configured(pricing.cost(&tokens)),
+            None => Cost::Unknown,
+        },
+    };
+    Some(CallUsage { tokens, cost })
 }
 
 #[cfg(test)]
@@ -378,6 +409,46 @@ mod tests {
         }}]});
         let turn = parse_reply(&reply).unwrap();
         assert_eq!(turn.tool_calls[0].arguments, json!("not json"));
+    }
+
+    #[test]
+    fn usage_splits_cached_tokens_and_prices_them() {
+        let reply = json!({"usage": {
+            "prompt_tokens": 1000, "completion_tokens": 50,
+            "prompt_tokens_details": {"cached_tokens": 600}
+        }});
+        let pricing = Pricing { input: 2.0, output: 8.0, cache_read: Some(0.5), cache_write: None };
+        let usage = parse_usage(&reply, Some(pricing)).unwrap();
+        assert_eq!(usage.tokens, Tokens { input: 400, cache_read: 600, cache_write: 0, output: 50 });
+        // 400 * 2 + 600 * 0.5 + 50 * 8, per million.
+        match usage.cost {
+            Cost::Configured(cost) => assert!((cost - 0.0015).abs() < 1e-12, "{cost}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(parse_usage(&reply, None).unwrap().cost, Cost::Unknown);
+    }
+
+    #[test]
+    fn a_cost_reported_by_the_server_wins() {
+        let reply = json!({"usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.0123}});
+        let free = Some(Pricing::FREE);
+        assert_eq!(parse_usage(&reply, free).unwrap().cost, Cost::Reported(0.0123));
+        // A nonsensical cost is ignored rather than trusted.
+        let negative = json!({"usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": -1}});
+        assert_eq!(parse_usage(&negative, None).unwrap().cost, Cost::Unknown);
+    }
+
+    #[test]
+    fn missing_or_odd_usage() {
+        assert_eq!(parse_usage(&json!({}), None), None);
+        assert_eq!(parse_usage(&json!({"usage": null}), None), None);
+        assert_eq!(parse_usage(&json!({"usage": {"completion_tokens": 5}}), None), None);
+        // More cached than prompt tokens cannot be; the count is capped.
+        let odd = json!({"usage": {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 99}}});
+        assert_eq!(
+            parse_usage(&odd, None).unwrap().tokens,
+            Tokens { input: 0, cache_read: 10, cache_write: 0, output: 0 }
+        );
     }
 
     #[test]

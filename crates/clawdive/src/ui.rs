@@ -1,12 +1,14 @@
 //! Talking to the user: progress lines, confirmations and questions.
 
+use crate::llm::pricing::{call_summary, CallUsage};
 use clawdive_core::action::Step;
 use clawdive_core::policy::Reason;
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::Command;
+use std::time::Duration;
 
 /// Something to show the user.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Report {
     /// A step is about to run.
     Step {
@@ -25,6 +27,15 @@ pub enum Report {
         ok: bool,
         /// What happened.
         text: String,
+    },
+    /// What the model call behind this step used.
+    Call {
+        /// Tokens and cost, if the server reported usage.
+        usage: Option<CallUsage>,
+        /// How long the model took to reply.
+        model_time: Duration,
+        /// Approximate bytes of screenshots uploaded with the request.
+        request_bytes: u64,
     },
     /// Text the model wrote outside an action. Shown in verbose mode.
     ModelText(String),
@@ -207,6 +218,17 @@ impl Ui for TerminalUi {
                 if self.verbose && !text.trim().is_empty() {
                     eprintln!("  model: {}", text.trim());
                 }
+            }
+            Report::Call { usage, model_time, request_bytes } => {
+                let tokens = match usage {
+                    Some(usage) => call_summary(usage),
+                    None => "no token counts reported".to_string(),
+                };
+                eprintln!(
+                    "  model {:.1}s · {:.1} MB sent · {tokens}",
+                    model_time.as_secs_f64(),
+                    *request_bytes as f64 / 1_000_000.0
+                );
             }
             Report::Info(text) => eprintln!("{text}"),
         }

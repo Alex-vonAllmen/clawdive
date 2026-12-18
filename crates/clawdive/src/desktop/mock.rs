@@ -39,6 +39,9 @@ pub struct MockDesktop {
     pub missing_apps: Vec<String>,
     /// Identifier reported as the frontmost application.
     pub front: Option<String>,
+    /// Frontmost applications to report first, one per query, before
+    /// falling back to `front`. Lets a test move focus mid-run.
+    pub front_script: VecDeque<Option<String>>,
     /// The generated screenshot, built once per size.
     cached: Option<(Size, Vec<u8>)>,
 }
@@ -53,6 +56,7 @@ impl MockDesktop {
             pointer_script: VecDeque::new(),
             missing_apps: Vec::new(),
             front: None,
+            front_script: VecDeque::new(),
             cached: None,
         }
     }
@@ -131,7 +135,7 @@ impl Desktop for MockDesktop {
     }
 
     fn frontmost(&mut self) -> Option<String> {
-        self.front.clone()
+        self.front_script.pop_front().unwrap_or_else(|| self.front.clone())
     }
 
     fn activate(&mut self, id: &str) {

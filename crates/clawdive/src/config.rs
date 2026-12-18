@@ -1,5 +1,6 @@
 //! Configuration: defaults, presets, the config file and overrides.
 
+use crate::llm::pricing::Pricing;
 use anyhow::{bail, Context, Result};
 use clawdive_core::geometry::CoordSpace;
 use clawdive_core::policy::ConfirmMode;
@@ -82,6 +83,19 @@ pub enum ConfirmUi {
     Terminal,
 }
 
+/// How text is entered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Typing {
+    /// Through the clipboard: exact and fast, and not altered by
+    /// autocorrect. Replaces the clipboard for a moment; plain text is put
+    /// back afterwards, anything else that was on it is lost.
+    Paste,
+    /// Key by key, as a person types. Leaves the clipboard alone, but apps
+    /// may autocorrect or autocapitalise the text.
+    Keys,
+}
+
 /// Model settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -118,6 +132,10 @@ pub struct ModelConfig {
     /// Anthropic only: let the API retry a safety-declined request on a
     /// fallback model.
     pub fallbacks: bool,
+    /// Token prices, for the cost shown after a run. Not needed for Claude
+    /// models on the Anthropic API (built-in list prices) or for servers
+    /// that report cost themselves.
+    pub pricing: Option<Pricing>,
     /// Extra top-level fields merged into every request body.
     pub extra_body: BTreeMap<String, toml::Value>,
     /// Extra HTTP headers sent with every request.
@@ -140,6 +158,7 @@ impl Default for ModelConfig {
             timeout_secs: 300,
             effort: None,
             fallbacks: true,
+            pricing: None,
             extra_body: BTreeMap::new(),
             extra_headers: BTreeMap::new(),
         }
@@ -180,6 +199,8 @@ pub struct AgentConfig {
     pub confirm_ui: ConfirmUi,
     /// Stop when the user moves the pointer into the top-left corner.
     pub stop_corner: bool,
+    /// How text is entered.
+    pub typing: Typing,
 }
 
 impl Default for AgentConfig {
@@ -189,6 +210,7 @@ impl Default for AgentConfig {
             confirm: Confirm::Risky,
             confirm_ui: if cfg!(target_os = "macos") { ConfirmUi::Dialog } else { ConfirmUi::Terminal },
             stop_corner: true,
+            typing: Typing::Paste,
         }
     }
 }
@@ -247,15 +269,24 @@ impl Preset {
                 api_key_env: "OPENROUTER_API_KEY".into(),
                 ..base
             },
-            Preset::Ollama => {
-                ModelConfig { base_url: "http://localhost:11434/v1".into(), keep_images: Some(2), ..base }
-            }
-            Preset::Lmstudio => {
-                ModelConfig { base_url: "http://localhost:1234/v1".into(), keep_images: Some(2), ..base }
-            }
-            Preset::Llamacpp => {
-                ModelConfig { base_url: "http://localhost:8080/v1".into(), keep_images: Some(2), ..base }
-            }
+            Preset::Ollama => ModelConfig {
+                base_url: "http://localhost:11434/v1".into(),
+                keep_images: Some(2),
+                pricing: Some(Pricing::FREE),
+                ..base
+            },
+            Preset::Lmstudio => ModelConfig {
+                base_url: "http://localhost:1234/v1".into(),
+                keep_images: Some(2),
+                pricing: Some(Pricing::FREE),
+                ..base
+            },
+            Preset::Llamacpp => ModelConfig {
+                base_url: "http://localhost:8080/v1".into(),
+                keep_images: Some(2),
+                pricing: Some(Pricing::FREE),
+                ..base
+            },
         }
     }
 }
@@ -300,6 +331,9 @@ impl Config {
                 bail!("model.effort must be one of minimal, low, medium, high, xhigh, max");
             }
         }
+        if m.pricing.is_some_and(|pricing| !pricing.is_valid()) {
+            bail!("model.pricing values must be non-negative numbers (US dollars per million tokens)");
+        }
         if m.keep_images == Some(0) {
             bail!("model.keep_images must be at least 1; the model needs the current screenshot");
         }
@@ -331,6 +365,15 @@ impl Config {
         let max_tokens = match m.max_output_tokens {
             Some(n) => format!("max_output_tokens = {n}"),
             None => "# max_output_tokens = 4096".to_string(),
+        };
+        let pricing = match m.pricing {
+            Some(pricing) => {
+                format!("[model.pricing]\ninput = {:?}\noutput = {:?}", pricing.input, pricing.output)
+            }
+            None => {
+                "# [model.pricing]\n# input = 3.0\n# output = 15.0\n# cache_read = 0.3\n# cache_write = 3.75"
+                    .to_string()
+            }
         };
         let keep_images = match m.keep_images {
             Some(n) => format!("keep_images = {n}"),
@@ -375,6 +418,11 @@ fallbacks = true
 # [model.extra_body]       # merged into every request
 # [model.extra_headers]    # sent with every request
 
+# Token prices in US dollars per million tokens, for the cost shown after each
+# run. Claude models on the Anthropic API have built-in list prices, and
+# servers that report cost themselves (OpenRouter) need nothing here.
+{pricing}
+
 [screen]
 max_edge = {max_edge}
 max_patches = {max_patches}
@@ -390,6 +438,10 @@ confirm = "risky"
 confirm_ui = {confirm_ui:?}
 # Move the pointer into the top-left corner of the screen to stop a run.
 stop_corner = true
+# "paste" enters text through the clipboard: exact, fast and untouched by
+# autocorrect, but it replaces the clipboard for a moment (plain text is put
+# back; a copied image or file is lost). "keys" types key by key instead.
+typing = "paste"
 "#,
             base_url = m.base_url,
             api_key_env = m.api_key_env,
@@ -434,6 +486,8 @@ mod tests {
             assert_eq!(parsed.model.max_output_tokens, expected.max_output_tokens);
             assert_eq!(parsed.model.max_tokens_param, expected.max_tokens_param);
             assert_eq!(parsed.model.keep_images, expected.keep_images);
+            assert_eq!(parsed.model.pricing, expected.pricing);
+            assert_eq!(parsed.agent.typing, Typing::Paste);
         }
     }
 
@@ -460,6 +514,28 @@ mod tests {
         config.model.keep_images = None;
         config.model.base_url = "localhost:11434".into();
         assert!(config.validate().is_err(), "missing scheme");
+    }
+
+    #[test]
+    fn pricing_and_typing_parse() {
+        let parsed: Config = toml::from_str(
+            "[model.pricing]\ninput = 3.0\noutput = 15.0\ncache_read = 0.3\n\n[agent]\ntyping = \"keys\"\n",
+        )
+        .unwrap();
+        let pricing = parsed.model.pricing.unwrap();
+        assert_eq!(
+            (pricing.input, pricing.output, pricing.cache_read, pricing.cache_write),
+            (3.0, 15.0, Some(0.3), None)
+        );
+        assert_eq!(parsed.agent.typing, Typing::Keys);
+        assert_eq!(Config::default().agent.typing, Typing::Paste);
+        assert_eq!(Preset::Ollama.model_config().pricing, Some(Pricing::FREE));
+        assert_eq!(Preset::Anthropic.model_config().pricing, None);
+
+        assert!(toml::from_str::<Config>("[model.pricing]\ninput = 1.0\n").is_err(), "output is required");
+        let mut config = Config { model: Preset::Anthropic.model_config(), ..Config::default() };
+        config.model.pricing = Some(Pricing { input: -1.0, ..Pricing::FREE });
+        assert!(config.validate().is_err());
     }
 
     #[test]

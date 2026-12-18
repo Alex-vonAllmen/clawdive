@@ -6,6 +6,7 @@
 pub mod anthropic;
 pub mod http;
 pub mod openai;
+pub mod pricing;
 
 use crate::config::{ModelConfig, Provider};
 use anyhow::Result;
@@ -66,6 +67,9 @@ pub struct AssistantTurn {
     /// (Anthropic content blocks, OpenAI `tool_calls`). Adapters fall back to
     /// rebuilding the message from the fields above when this is `None`.
     pub raw: Option<Value>,
+    /// Tokens used by the call that produced this turn, and their cost, if
+    /// the server reported usage.
+    pub usage: Option<pricing::CallUsage>,
 }
 
 /// One entry in the conversation.
@@ -213,12 +217,18 @@ pub(crate) mod test_support {
                 text: "clicking".into(),
                 tool_calls: vec![call("c1")],
                 raw: None,
+                usage: None,
             }),
             Turn::ToolResults {
                 results: vec![ToolResult { call_id: "c1".into(), text: "ok".into(), is_error: false }],
                 follow_up: vec![Part::Text("screen".into()), Part::Image(image("BBB"))],
             },
-            Turn::Assistant(AssistantTurn { text: String::new(), tool_calls: vec![call("c2")], raw: None }),
+            Turn::Assistant(AssistantTurn {
+                text: String::new(),
+                tool_calls: vec![call("c2")],
+                raw: None,
+                usage: None,
+            }),
             Turn::ToolResults {
                 results: vec![ToolResult { call_id: "c2".into(), text: "declined".into(), is_error: true }],
                 follow_up: vec![Part::Image(image("CCC"))],

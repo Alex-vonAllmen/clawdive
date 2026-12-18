@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (121 tests, 12 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (140 tests, 12 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -72,6 +72,42 @@ Settings that matter when a model misbehaves:
 - `[model.extra_body]` and `[model.extra_headers]` for anything a particular server needs.
 
 Small local models are much less reliable at this than large hosted ones. Clicking the right pixel from a screenshot is hard, and a 7B vision model will miss often.
+
+## Cost and latency
+
+Every model call is timed and metered, and each run ends with totals. The figures below are illustrative:
+
+```
+[2/40] type "Groceries\nmilk"
+  Type the list.
+  model 2.4s · 0.3 MB sent · 5,320 in (1,700 cached, 1,700 written to cache) · 60 out · $0.0182
+...
+usage: 3 model calls, 15,960 in (5,100 cached, 5,100 written to cache), 180 out
+cost: $0.0526, estimated at Anthropic list prices as of 2026-11-03
+time: 11.3s total: model 7.1s (3 calls, average 2.37s, slowest 2.9s), screenshots 1.1s, actions 0.4s, pauses 2.1s
+```
+
+Reading the per-call line:
+
+- **model** is the wait for the model's full reply. Replies are not streamed, so this is the whole thinking and generation time.
+- **MB sent** is the screenshot data uploaded with that call. Every screenshot still in the conversation is uploaded again each step, so this grows through a run. `keep_images` caps it.
+- **in / out** are tokens. "cached" tokens were read from the provider's prompt cache at a fraction of the input price; "written to cache" tokens cost slightly more than normal input once, so that later steps can read them cheaply.
+
+In the time line, **pauses** are the fixed wait after each action for the screen to settle (`settle_ms`, 0.7 s by default) plus any waits the model asked for. Time you spend answering approval prompts is listed separately as "waiting for you".
+
+Where the cost figure comes from, in order of preference:
+
+1. The server's own figure, when it reports one (OpenRouter does). This is what you were charged.
+2. Prices you set under `[model.pricing]`, in US dollars per million tokens.
+3. Built-in list prices for Claude models on the Anthropic API. These are a snapshot, dated in the output, and will go stale.
+
+Anything other than the first is an estimate. Your provider's bill is the authority. The local presets set all prices to zero.
+
+## Entering text
+
+By default (`typing = "paste"`) text goes in through the clipboard: ClawDive copies it, presses ⌘V, and puts the clipboard's previous text back. The text arrives exactly as written, with no autocorrect or autocapitalisation, and it is fast.
+
+The cost is your clipboard. Plain text on it is restored. Anything else, such as a copied image or file, is lost when ClawDive types. Set `typing = "keys"` (or pass `--typing keys`) to type key by key and leave the clipboard alone; apps may then autocorrect what is typed.
 
 ## Safety
 
@@ -141,7 +177,7 @@ cargo kani -p clawdive-core
 - No graphical interface. It is a command-line tool with system dialogs for approval.
 - Screenshots only. It does not read the accessibility tree, so it sees what a person sees and nothing more.
 - Main display only.
-- One action per model call, with a full screenshot each time. This is slower than a streaming, real-time agent.
+- One action per model call, with a full screenshot each time, and replies are not streamed. This is much slower than a real-time agent that streams video and audio; the timing line after each run shows where the seconds go.
 
 ## How it works
 

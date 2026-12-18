@@ -4,6 +4,7 @@
 use clawdive::agent::{Agent, Outcome, RunOptions};
 use clawdive::config::{Config, Confirm, Coordinates, Preset, ToolMode};
 use clawdive::desktop::mock::{Event, MockDesktop};
+use clawdive::llm::pricing::{CallUsage, Cost, Tokens};
 use clawdive::llm::{AssistantTurn, LlmError, Model, Part, Request, ToolCall, Turn};
 use clawdive::ui::{Report, Ui};
 use clawdive_core::action::{Action, Button, ModelPoint, Step};
@@ -100,11 +101,12 @@ fn calls(arguments: Vec<Value>) -> Result<AssistantTurn, LlmError> {
             })
             .collect(),
         raw: None,
+        usage: None,
     })
 }
 
 fn text(text: &str) -> Result<AssistantTurn, LlmError> {
-    Ok(AssistantTurn { text: text.into(), tool_calls: Vec::new(), raw: None })
+    Ok(AssistantTurn { text: text.into(), tool_calls: Vec::new(), raw: None, usage: None })
 }
 
 fn config() -> Config {
@@ -120,8 +122,7 @@ fn run(
     ui: &mut ScriptedUi,
     options: RunOptions,
 ) -> Outcome {
-    let mut agent = Agent { model, desktop, ui, config, options };
-    agent.run("do the thing")
+    Agent::new(model, desktop, ui, config, options).run("do the thing")
 }
 
 fn image_count(turns: &[Turn]) -> usize {
@@ -202,7 +203,10 @@ fn consequential_action_runs_only_after_approval() {
     // Approved: the key press happens.
     let model = script();
     let mut desktop = MockDesktop::new();
-    desktop.front = Some("com.apple.mail".into());
+    // Mail is in front when the prompt appears; answering it leaves the
+    // terminal in front.
+    desktop.front_script =
+        [Some("com.apple.mail".to_string()), Some("com.apple.Terminal".to_string())].into();
     let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
     let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
     assert!(matches!(outcome, Outcome::Done { .. }));
@@ -213,6 +217,15 @@ fn consequential_action_runs_only_after_approval() {
     let activate = desktop.events.iter().position(|e| *e == Event::Activate("com.apple.mail".into()));
     let perform = desktop.events.iter().position(|e| matches!(e, Event::Perform { .. }));
     assert!(activate.is_some() && activate < perform);
+
+    // If the prompt did not move focus, nothing is re-activated.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    desktop.front = Some("com.apple.mail".into());
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 1);
+    assert!(!desktop.events.iter().any(|event| matches!(event, Event::Activate(_))));
 
     // Declined: nothing reaches the desktop and the model is told.
     let model = script();
@@ -540,4 +553,122 @@ fn trace_dir_gets_screenshots_and_a_step_log() {
     let log = std::fs::read_to_string(directory.path().join("steps.log")).unwrap();
     assert!(log.contains("1\tclick at (1, 1)"));
     assert!(log.contains("2\tdone"));
+}
+
+fn with_usage(turn: Result<AssistantTurn, LlmError>, usage: CallUsage) -> Result<AssistantTurn, LlmError> {
+    turn.map(|turn| AssistantTurn { usage: Some(usage), ..turn })
+}
+
+#[test]
+fn usage_cost_and_time_are_totalled_per_run() {
+    let first = CallUsage {
+        tokens: Tokens { input: 1_500, cache_read: 0, cache_write: 1_400, output: 40 },
+        cost: Cost::ListPrice(0.0138),
+    };
+    let second = CallUsage {
+        tokens: Tokens { input: 1_600, cache_read: 1_400, cache_write: 1_500, output: 30 },
+        cost: Cost::ListPrice(0.0148),
+    };
+    let model = ScriptedModel::new(vec![
+        with_usage(call(json!({"action": "click", "x": 10, "y": 10})), first),
+        with_usage(call(json!({"action": "wait", "ms": 20})), second),
+        // The third call reports no usage at all.
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let config = config();
+    let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default());
+    let outcome = agent.run("do the thing");
+    let (totals, timings) = (agent.totals, agent.timings);
+    assert!(matches!(outcome, Outcome::Done { steps: 3, .. }));
+
+    assert_eq!(totals.calls, 3);
+    assert_eq!(totals.list_priced, 2);
+    assert_eq!(totals.unmetered, 1);
+    assert_eq!(totals.tokens, Tokens { input: 3_100, cache_read: 1_400, cache_write: 2_900, output: 70 });
+    assert!((totals.dollars - 0.0286).abs() < 1e-9);
+    let lines = totals.summary();
+    assert_eq!(lines[0], "usage: 3 model calls, 7,400 in (1,400 cached, 2,900 written to cache), 70 out");
+    assert!(
+        lines[1].starts_with("cost: at least $0.0286, estimated at Anthropic list prices"),
+        "{}",
+        lines[1]
+    );
+
+    // The wait the model asked for is counted as a pause, and the parts
+    // never add up to more than the whole.
+    assert!(timings.settle >= std::time::Duration::from_millis(20));
+    assert!(timings.capture > std::time::Duration::ZERO);
+    assert!(
+        timings.model + timings.capture + timings.action + timings.settle + timings.user <= timings.total
+    );
+    assert!(timings.slowest_call <= timings.model);
+    assert!(timings.summary(totals.calls).starts_with("time: "));
+
+    // One call report per model call, each after its step line, and the
+    // screenshot payload grows as the conversation does.
+    let sizes: Vec<u64> = ui
+        .reports
+        .iter()
+        .filter_map(|report| match report {
+            Report::Call { request_bytes, .. } => Some(*request_bytes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes.len(), 3);
+    assert!(sizes[0] > 0 && sizes[0] < sizes[1] && sizes[1] < sizes[2], "{sizes:?}");
+    let usages: Vec<Option<CallUsage>> = ui
+        .reports
+        .iter()
+        .filter_map(|report| match report {
+            Report::Call { usage, .. } => Some(*usage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usages, vec![Some(first), Some(second), None]);
+}
+
+#[test]
+fn a_new_run_starts_its_totals_from_zero() {
+    let usage =
+        CallUsage { tokens: Tokens { input: 10, output: 1, ..Tokens::default() }, cost: Cost::Reported(0.5) };
+    let model = ScriptedModel::new(vec![
+        with_usage(call(json!({"action": "done"})), usage),
+        with_usage(call(json!({"action": "done"})), usage),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let config = config();
+    let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default());
+    agent.run("first");
+    agent.run("second");
+    assert_eq!(agent.totals.calls, 1);
+    assert_eq!(agent.totals.summary()[1], "cost: $0.5000, as reported by the server");
+}
+
+#[test]
+fn approval_time_is_counted_as_waiting_for_the_user() {
+    struct SlowUi;
+    impl Ui for SlowUi {
+        fn confirm(&mut self, _: &Step, _: Reason) -> bool {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            true
+        }
+        fn ask(&mut self, _: &str) -> Option<String> {
+            None
+        }
+        fn report(&mut self, _: &Report) {}
+    }
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "key", "keys": "cmd+delete"})),
+        call(json!({"action": "done"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = SlowUi;
+    let config = config();
+    let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default());
+    agent.run("delete it");
+    assert!(agent.timings.user >= std::time::Duration::from_millis(30));
+    assert!(agent.timings.summary(2).contains("waiting for you"));
 }
