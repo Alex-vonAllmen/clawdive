@@ -168,4 +168,4 @@ The tests run on Linux and macOS against a scripted model, a recording mock desk
 
 ## Licence
 
-MIT or Apache-2.0, at your option.
+MIT. See [LICENSE](LICENSE).
