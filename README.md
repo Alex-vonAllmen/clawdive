@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (146 tests, 12 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (147 tests, 12 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -54,6 +54,8 @@ macOS grants these to the app that launches ClawDive, usually your terminal, und
 - Anthropic: sign in with `ant auth login`, or set `ANTHROPIC_API_KEY`.
 - OpenAI-compatible services: set the variable named by `api_key_env` in the config (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
 - Local servers need none.
+
+Behind a corporate proxy, ClawDive follows `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. Model servers on this machine are always reached directly.
 
 ## Models
 

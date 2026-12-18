@@ -127,7 +127,9 @@ pub struct ModelConfig {
     pub keep_images: Option<usize>,
     /// Seconds to wait for one model reply.
     pub timeout_secs: u64,
-    /// Reasoning effort, where the server supports it (`low` to `max`).
+    /// Reasoning effort, where the server supports it: `none` (no
+    /// reasoning, on models that allow it), `minimal`, `low`, `medium`,
+    /// `high`, `xhigh` or `max`.
     pub effort: Option<String>,
     /// Anthropic only: let the API retry a safety-declined request on a
     /// fallback model.
@@ -327,8 +329,8 @@ impl Config {
             bail!("model.max_tokens_param must be \"max_tokens\" or \"max_completion_tokens\"");
         }
         if let Some(effort) = &m.effort {
-            if !matches!(effort.as_str(), "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
-                bail!("model.effort must be one of minimal, low, medium, high, xhigh, max");
+            if !matches!(effort.as_str(), "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
+                bail!("model.effort must be one of none, minimal, low, medium, high, xhigh, max");
             }
         }
         if m.pricing.is_some_and(|pricing| !pricing.is_valid()) {

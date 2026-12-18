@@ -13,24 +13,100 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_ERROR_BODY: usize = 2000;
 
 /// A blocking HTTP client that posts JSON and retries transient failures.
+///
+/// It follows the usual proxy environment variables (`HTTPS_PROXY`,
+/// `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`), so it works behind a corporate
+/// proxy, while requests to a model server on this machine stay direct.
 pub struct JsonClient {
-    agent: ureq::Agent,
+    direct: ureq::Agent,
+    https_proxy: Option<ureq::Agent>,
+    http_proxy: Option<ureq::Agent>,
+    no_proxy: String,
     /// First retry delay. Doubles on each further attempt.
     backoff: Duration,
+}
+
+/// The first of the named environment variables that is set and not empty.
+fn env_first(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+}
+
+/// Whether `host` should be reached directly even though a proxy is set.
+///
+/// Loopback addresses always are. Otherwise `no_proxy` is a comma-separated
+/// list in which `*` matches everything, a name matches itself and its
+/// subdomains, and `a.b.c.d/n` matches IPv4 addresses in that range.
+pub fn bypasses_proxy(host: &str, no_proxy: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let address = host.parse::<std::net::IpAddr>().ok();
+    if host == "localhost" || address.is_some_and(|ip| ip.is_loopback()) {
+        return true;
+    }
+    no_proxy.split(',').map(|entry| entry.trim().to_ascii_lowercase()).filter(|entry| !entry.is_empty()).any(
+        |entry| {
+            if entry == "*" {
+                return true;
+            }
+            if let Some((network, bits)) = entry.split_once('/') {
+                let (Ok(network), Ok(bits), Some(std::net::IpAddr::V4(ip))) =
+                    (network.parse::<std::net::Ipv4Addr>(), bits.parse::<u32>(), address)
+                else {
+                    return false;
+                };
+                if bits > 32 {
+                    return false;
+                }
+                let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+                return u32::from(ip) & mask == u32::from(network) & mask;
+            }
+            let name = entry.trim_start_matches("*.").trim_start_matches('.');
+            host == name || host.ends_with(&format!(".{name}"))
+        },
+    )
 }
 
 impl JsonClient {
     /// A client whose requests give up after `timeout`.
     pub fn new(timeout: Duration) -> Result<JsonClient, LlmError> {
-        let connector = native_tls::TlsConnector::new()
-            .map_err(|e| LlmError::Transport(format!("TLS setup failed: {e}")))?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(20))
-            .timeout(timeout)
-            .tls_connector(Arc::new(connector))
-            .user_agent(concat!("clawdive/", env!("CARGO_PKG_VERSION")))
-            .build();
-        Ok(JsonClient { agent, backoff: Duration::from_secs(1) })
+        let connector = Arc::new(
+            native_tls::TlsConnector::new()
+                .map_err(|e| LlmError::Transport(format!("TLS setup failed: {e}")))?,
+        );
+        let agent = |proxy: Option<ureq::Proxy>| {
+            let builder = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(20))
+                .timeout(timeout)
+                .tls_connector(connector.clone())
+                .user_agent(concat!("clawdive/", env!("CARGO_PKG_VERSION")));
+            match proxy {
+                Some(proxy) => builder.proxy(proxy).build(),
+                None => builder.build(),
+            }
+        };
+        // A proxy that cannot be parsed is ignored rather than fatal: the
+        // request then goes direct and fails with a clear network error.
+        let proxied = |names: &[&str]| {
+            env_first(names).and_then(|url| ureq::Proxy::new(url).ok()).map(|proxy| agent(Some(proxy)))
+        };
+        Ok(JsonClient {
+            direct: agent(None),
+            https_proxy: proxied(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]),
+            http_proxy: proxied(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]),
+            no_proxy: env_first(&["NO_PROXY", "no_proxy"]).unwrap_or_default(),
+            backoff: Duration::from_secs(1),
+        })
+    }
+
+    /// The agent to use for `url`: through a proxy if one is configured for
+    /// its scheme and its host is not exempt.
+    fn agent_for(&self, url: &str) -> &ureq::Agent {
+        let proxied = if url.starts_with("https://") { &self.https_proxy } else { &self.http_proxy };
+        match (proxied, host(url)) {
+            (Some(agent), Some(host)) if !bypasses_proxy(host, &self.no_proxy) => agent,
+            _ => &self.direct,
+        }
     }
 
     /// Shortens the retry delay. For tests.
@@ -47,7 +123,7 @@ impl JsonClient {
         let mut delay = self.backoff;
         let mut attempt = 1;
         loop {
-            let mut request = self.agent.post(url).set("content-type", "application/json");
+            let mut request = self.agent_for(url).post(url).set("content-type", "application/json");
             for (name, value) in headers {
                 request = request.set(name, value);
             }
@@ -94,7 +170,7 @@ impl JsonClient {
     /// Fetches JSON with a short timeout and no retries. For optional
     /// probes whose failure should be ignored.
     pub fn get_quick(&self, url: &str) -> Option<Value> {
-        self.agent.get(url).timeout(Duration::from_secs(3)).call().ok()?.into_json::<Value>().ok()
+        self.agent_for(url).get(url).timeout(Duration::from_secs(3)).call().ok()?.into_json::<Value>().ok()
     }
 }
 
@@ -110,6 +186,10 @@ pub fn origin(url: &str) -> Option<&str> {
 pub fn host(url: &str) -> Option<&str> {
     let origin = origin(url)?;
     let host = &origin[origin.find("://")? + 3..];
+    if host.starts_with('[') {
+        // An IPv6 literal: the address is everything up to the bracket.
+        return host.find(']').map(|end| &host[..=end]);
+    }
     Some(host.rsplit_once(':').map_or(host, |(name, _port)| name))
 }
 
@@ -131,6 +211,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proxy_exemptions() {
+        // Loopback is always direct, whatever NO_PROXY says.
+        for host in ["localhost", "127.0.0.1", "127.8.9.1", "[::1]", "::1", "LOCALHOST"] {
+            assert!(bypasses_proxy(host, ""), "{host}");
+        }
+        assert!(!bypasses_proxy("openrouter.ai", ""));
+        let list = "example.com, .internal.test ,*.corp.example,10.0.0.0/8,192.168.1.7";
+        assert!(bypasses_proxy("example.com", list));
+        assert!(bypasses_proxy("api.example.com", list));
+        assert!(!bypasses_proxy("notexample.com", list));
+        assert!(bypasses_proxy("build.internal.test", list));
+        assert!(bypasses_proxy("x.corp.example", list));
+        assert!(bypasses_proxy("10.20.30.40", list));
+        assert!(!bypasses_proxy("11.0.0.1", list));
+        assert!(bypasses_proxy("192.168.1.7", list));
+        assert!(!bypasses_proxy("192.168.1.8", list));
+        assert!(bypasses_proxy("anything.at.all", "*"));
+        assert!(!bypasses_proxy("openrouter.ai", "10.0.0.0/99,not-a-net/8,,"));
+    }
+
+    #[test]
     fn origins_and_hosts() {
         assert_eq!(origin("http://localhost:11434/v1"), Some("http://localhost:11434"));
         assert_eq!(origin("https://openrouter.ai/api/v1/"), Some("https://openrouter.ai"));
@@ -140,6 +241,8 @@ mod tests {
         assert_eq!(host("https://openrouter.ai/api/v1"), Some("openrouter.ai"));
         assert_eq!(host("https://openrouter.ai.evil.example/api"), Some("openrouter.ai.evil.example"));
         assert_eq!(host("nonsense"), None);
+        assert_eq!(host("http://[::1]:11434/v1"), Some("[::1]"));
+        assert_eq!(host("http://[::1]/v1"), Some("[::1]"));
     }
 
     #[test]
