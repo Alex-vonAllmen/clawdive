@@ -1,0 +1,29 @@
+//! Pure core of the clawdive desktop agent.
+//!
+//! Nothing in this crate touches the network, the screen or the keyboard. It
+//! holds the parts whose correctness matters most and that can be checked
+//! mechanically:
+//!
+//! * [`action`]: what a model may ask for, parsed and validated.
+//! * [`policy`]: which actions need a human's approval, and the only way to
+//!   obtain an [`policy::Approved`] token that the platform layer will execute.
+//! * [`geometry`]: screenshot sizing and model-to-screen coordinate mapping.
+//! * [`keys`]: key-combination parsing.
+//! * [`extract`]: pulling a JSON object out of free-form model text.
+//! * [`budget`]: the step counter that bounds a run.
+//!
+//! The `proofs` module (compiled only under `cargo kani`) states the safety
+//! properties as model-checking harnesses.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod action;
+pub mod budget;
+pub mod extract;
+pub mod geometry;
+pub mod keys;
+pub mod policy;
+
+#[cfg(kani)]
+mod proofs;

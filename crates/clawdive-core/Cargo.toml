@@ -1,0 +1,17 @@
+[package]
+name = "clawdive-core"
+description = "Pure, I/O-free core of the clawdive desktop agent: actions, safety policy, geometry."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

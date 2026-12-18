@@ -1,0 +1,498 @@
+//! The actions a model may request, and their parser.
+//!
+//! Models send one flat JSON object per step, either as the arguments of the
+//! `computer` tool or as bare JSON in their reply. [`Action::from_json`] is the
+//! single place that turns that object into a typed [`Action`]. Coordinates
+//! stay in the model's own coordinate space here; [`crate::geometry`] maps
+//! them to the screen.
+
+use serde_json::Value;
+use std::fmt;
+
+/// Longest text a single `type` action may carry.
+pub const MAX_TYPE_CHARS: usize = 4000;
+/// Longest pause a single `wait` action may request, in milliseconds.
+pub const MAX_WAIT_MS: u64 = 30_000;
+/// Largest scroll distance per action, in lines.
+pub const MAX_SCROLL_LINES: i32 = 50;
+
+/// A point in the model's coordinate space (not yet mapped to the screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelPoint {
+    /// Horizontal coordinate as the model wrote it.
+    pub x: i64,
+    /// Vertical coordinate as the model wrote it.
+    pub y: i64,
+}
+
+/// A mouse button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    /// Primary button.
+    Left,
+    /// Secondary button.
+    Right,
+    /// Middle button.
+    Middle,
+}
+
+/// One step the model wants to take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Click at a point. `count` is 1, 2 or 3.
+    Click {
+        /// Where to click.
+        at: ModelPoint,
+        /// Which button.
+        button: Button,
+        /// Single, double or triple click.
+        count: u8,
+    },
+    /// Move the pointer without clicking.
+    Move {
+        /// Where to move.
+        at: ModelPoint,
+    },
+    /// Press at `from`, drag to `to`, release.
+    Drag {
+        /// Start of the drag.
+        from: ModelPoint,
+        /// End of the drag.
+        to: ModelPoint,
+    },
+    /// Scroll with the pointer at a point. Positive `dy` scrolls down,
+    /// positive `dx` scrolls right; both are in lines.
+    Scroll {
+        /// Where the pointer should be.
+        at: ModelPoint,
+        /// Horizontal distance in lines.
+        dx: i32,
+        /// Vertical distance in lines.
+        dy: i32,
+    },
+    /// Type text into the focused control.
+    Type {
+        /// The text to type.
+        text: String,
+    },
+    /// Press a key or a key combination such as `cmd+shift+4`.
+    Key {
+        /// The combination, as written by the model.
+        keys: String,
+    },
+    /// Launch or focus an application by name.
+    OpenApp {
+        /// The application's name, such as `Safari`.
+        app: String,
+    },
+    /// Pause before the next screenshot.
+    Wait {
+        /// How long to wait, in milliseconds.
+        ms: u64,
+    },
+    /// Ask the user a question and wait for the answer.
+    Ask {
+        /// The question to show.
+        question: String,
+    },
+    /// Finish the task.
+    Done {
+        /// What was accomplished, or why the task stopped.
+        summary: String,
+    },
+}
+
+impl Action {
+    /// Whether executing this action changes anything outside the agent.
+    ///
+    /// `Wait`, `Ask` and `Done` never reach the desktop, and `Move` only moves
+    /// the pointer.
+    pub fn touches_desktop(&self) -> bool {
+        !matches!(self, Action::Wait { .. } | Action::Ask { .. } | Action::Done { .. })
+    }
+
+    /// A one-line description for logs and confirmation prompts.
+    pub fn describe(&self) -> String {
+        match self {
+            Action::Click { at, button, count } => {
+                let kind = match count {
+                    2 => "double-click",
+                    3 => "triple-click",
+                    _ => "click",
+                };
+                let button = match button {
+                    Button::Left => "",
+                    Button::Right => " (right button)",
+                    Button::Middle => " (middle button)",
+                };
+                format!("{kind}{button} at ({}, {})", at.x, at.y)
+            }
+            Action::Move { at } => format!("move pointer to ({}, {})", at.x, at.y),
+            Action::Drag { from, to } => {
+                format!("drag from ({}, {}) to ({}, {})", from.x, from.y, to.x, to.y)
+            }
+            Action::Scroll { at, dx, dy } => {
+                format!("scroll dx={dx} dy={dy} at ({}, {})", at.x, at.y)
+            }
+            Action::Type { text } => format!("type {:?}", truncate(text, 120)),
+            Action::Key { keys } => format!("press {keys}"),
+            Action::OpenApp { app } => format!("open app {app:?}"),
+            Action::Wait { ms } => format!("wait {ms} ms"),
+            Action::Ask { question } => format!("ask the user: {}", truncate(question, 200)),
+            Action::Done { summary } => format!("done: {}", truncate(summary, 200)),
+        }
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// A parsed model step: the action plus what the model said about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// The action to take.
+    pub action: Action,
+    /// The model declared this action consequential (sends, deletes, pays,
+    /// posts, changes settings and the like).
+    pub declared_consequential: bool,
+    /// The model's short explanation, shown to the user.
+    pub note: Option<String>,
+}
+
+/// Why a model's JSON could not be turned into an [`Action`].
+///
+/// The message is sent back to the model, so it says what to fix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError(pub String);
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+fn err<T>(message: impl Into<String>) -> Result<T, ParseError> {
+    Err(ParseError(message.into()))
+}
+
+impl Step {
+    /// Parses the flat JSON object a model sends for one step.
+    pub fn from_json(value: &Value) -> Result<Step, ParseError> {
+        let Some(object) = value.as_object() else {
+            return err("expected a JSON object with an \"action\" field");
+        };
+        let Some(name) = object.get("action").and_then(Value::as_str) else {
+            return err("missing string field \"action\"");
+        };
+        let name = name.trim().to_ascii_lowercase();
+
+        let action = match name.as_str() {
+            "click" | "left_click" => {
+                Action::Click { at: point(value, "x", "y")?, button: button(value)?, count: count(value)? }
+            }
+            "double_click" => Action::Click { at: point(value, "x", "y")?, button: Button::Left, count: 2 },
+            "triple_click" => Action::Click { at: point(value, "x", "y")?, button: Button::Left, count: 3 },
+            "right_click" => Action::Click { at: point(value, "x", "y")?, button: Button::Right, count: 1 },
+            "move" | "mouse_move" => Action::Move { at: point(value, "x", "y")? },
+            "drag" => Action::Drag { from: point(value, "x", "y")?, to: point(value, "to_x", "to_y")? },
+            "scroll" => {
+                let dx = lines(value, "dx")?;
+                let dy = lines(value, "dy")?;
+                if dx == 0 && dy == 0 {
+                    return err("scroll needs a non-zero \"dy\" (or \"dx\"), in lines");
+                }
+                Action::Scroll { at: point(value, "x", "y")?, dx, dy }
+            }
+            "type" => {
+                let text = string(value, "text")?;
+                if text.is_empty() {
+                    return err("\"text\" must not be empty");
+                }
+                if text.chars().count() > MAX_TYPE_CHARS {
+                    return err(format!("\"text\" is longer than {MAX_TYPE_CHARS} characters; split it up"));
+                }
+                Action::Type { text }
+            }
+            "key" | "keypress" => {
+                let keys = string(value, "keys")?;
+                crate::keys::KeyCombo::parse(&keys).map_err(|e| ParseError(e.to_string()))?;
+                Action::Key { keys }
+            }
+            "open_app" => {
+                let app = string(value, "app")?;
+                let app = app.trim().to_string();
+                if app.is_empty() {
+                    return err("\"app\" must not be empty");
+                }
+                // The name is passed to a launcher as an argument. Refusing a
+                // leading dash and control characters keeps it a plain name.
+                if app.starts_with('-') || app.chars().any(char::is_control) || app.len() > 200 {
+                    return err("\"app\" must be a plain application name such as \"Safari\"");
+                }
+                Action::OpenApp { app }
+            }
+            "wait" => {
+                let ms = match value.get("ms") {
+                    None | Some(Value::Null) => 1000,
+                    Some(v) => match integer(v) {
+                        Some(ms) if ms >= 0 => ms as u64,
+                        _ => return err("\"ms\" must be a non-negative integer"),
+                    },
+                };
+                Action::Wait { ms: ms.min(MAX_WAIT_MS) }
+            }
+            "ask" => Action::Ask { question: string(value, "question")? },
+            "done" => Action::Done {
+                summary: match value.get("summary") {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => String::new(),
+                },
+            },
+            other => {
+                return err(format!(
+                    "unknown action {other:?}; use one of: click, move, drag, scroll, type, key, \
+                     open_app, wait, ask, done"
+                ))
+            }
+        };
+
+        let declared_consequential = match value.get("consequential") {
+            Some(Value::Bool(flag)) => *flag,
+            // Weak models write "true" or 1. Anything that is not a clear
+            // "no" counts as a declaration: over-asking is the safe mistake.
+            Some(Value::String(s)) => !matches!(s.trim().to_ascii_lowercase().as_str(), "false" | "no" | ""),
+            Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+            _ => false,
+        };
+        let note = match value.get("note") {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        };
+
+        Ok(Step { action, declared_consequential, note })
+    }
+}
+
+/// Reads an integer from a JSON number or a numeric string, rounding floats.
+fn integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i)
+            } else if let Some(u) = n.as_u64() {
+                Some(i64::try_from(u).unwrap_or(i64::MAX))
+            } else {
+                let f = n.as_f64()?;
+                if f.is_finite() {
+                    // `as` saturates at the i64 range, which is what we want.
+                    Some(f.round() as i64)
+                } else {
+                    None
+                }
+            }
+        }
+        Value::String(s) => {
+            let s = s.trim();
+            s.parse::<i64>().ok().or_else(|| {
+                let f = s.parse::<f64>().ok()?;
+                f.is_finite().then(|| f.round() as i64)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn point(value: &Value, x_key: &str, y_key: &str) -> Result<ModelPoint, ParseError> {
+    let x = value.get(x_key).and_then(integer);
+    let y = value.get(y_key).and_then(integer);
+    match (x, y) {
+        (Some(x), Some(y)) => Ok(ModelPoint { x, y }),
+        _ => err(format!("missing integer fields \"{x_key}\" and \"{y_key}\"")),
+    }
+}
+
+fn string(value: &Value, key: &str) -> Result<String, ParseError> {
+    match value.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        _ => err(format!("missing string field \"{key}\"")),
+    }
+}
+
+fn button(value: &Value) -> Result<Button, ParseError> {
+    match value.get("button") {
+        None | Some(Value::Null) => Ok(Button::Left),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "left" | "" => Ok(Button::Left),
+            "right" => Ok(Button::Right),
+            "middle" => Ok(Button::Middle),
+            other => err(format!("unknown button {other:?}; use left, right or middle")),
+        },
+        _ => err("\"button\" must be \"left\", \"right\" or \"middle\""),
+    }
+}
+
+fn count(value: &Value) -> Result<u8, ParseError> {
+    match value.get("count") {
+        None | Some(Value::Null) => Ok(1),
+        Some(v) => match integer(v) {
+            Some(n @ 1..=3) => Ok(n as u8),
+            _ => err("\"count\" must be 1, 2 or 3"),
+        },
+    }
+}
+
+fn lines(value: &Value, key: &str) -> Result<i32, ParseError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => match integer(v) {
+            Some(n) => {
+                let max = i64::from(MAX_SCROLL_LINES);
+                Ok(n.clamp(-max, max) as i32)
+            }
+            None => err(format!("\"{key}\" must be an integer number of lines")),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(value: Value) -> Result<Step, ParseError> {
+        Step::from_json(&value)
+    }
+
+    #[test]
+    fn parses_click_with_defaults() {
+        let step = parse(json!({"action": "click", "x": 10, "y": 20})).unwrap();
+        assert_eq!(
+            step.action,
+            Action::Click { at: ModelPoint { x: 10, y: 20 }, button: Button::Left, count: 1 }
+        );
+        assert!(!step.declared_consequential);
+        assert_eq!(step.note, None);
+    }
+
+    #[test]
+    fn accepts_float_and_string_coordinates() {
+        let step = parse(json!({"action": "click", "x": 10.6, "y": "20"})).unwrap();
+        assert_eq!(
+            step.action,
+            Action::Click { at: ModelPoint { x: 11, y: 20 }, button: Button::Left, count: 1 }
+        );
+    }
+
+    #[test]
+    fn aliases_map_to_click() {
+        let step = parse(json!({"action": "double_click", "x": 1, "y": 2})).unwrap();
+        assert!(matches!(step.action, Action::Click { count: 2, button: Button::Left, .. }));
+        let step = parse(json!({"action": "right_click", "x": 1, "y": 2})).unwrap();
+        assert!(matches!(step.action, Action::Click { count: 1, button: Button::Right, .. }));
+    }
+
+    #[test]
+    fn rejects_bad_count_and_button() {
+        assert!(parse(json!({"action": "click", "x": 1, "y": 2, "count": 4})).is_err());
+        assert!(parse(json!({"action": "click", "x": 1, "y": 2, "button": "side"})).is_err());
+    }
+
+    #[test]
+    fn missing_coordinates_are_an_error() {
+        let error = parse(json!({"action": "click", "x": 1})).unwrap_err();
+        assert!(error.0.contains("\"x\" and \"y\""));
+    }
+
+    #[test]
+    fn scroll_clamps_and_requires_distance() {
+        let step = parse(json!({"action": "scroll", "x": 1, "y": 2, "dy": 9000})).unwrap();
+        assert_eq!(
+            step.action,
+            Action::Scroll { at: ModelPoint { x: 1, y: 2 }, dx: 0, dy: MAX_SCROLL_LINES }
+        );
+        assert!(parse(json!({"action": "scroll", "x": 1, "y": 2})).is_err());
+    }
+
+    #[test]
+    fn type_limits_length() {
+        assert!(parse(json!({"action": "type", "text": ""})).is_err());
+        let long = "a".repeat(MAX_TYPE_CHARS + 1);
+        assert!(parse(json!({"action": "type", "text": long})).is_err());
+        assert!(parse(json!({"action": "type", "text": "hello"})).is_ok());
+    }
+
+    #[test]
+    fn key_combo_is_validated() {
+        assert!(parse(json!({"action": "key", "keys": "cmd+c"})).is_ok());
+        assert!(parse(json!({"action": "key", "keys": "cmd+notakey"})).is_err());
+    }
+
+    #[test]
+    fn open_app_rejects_option_like_names() {
+        assert!(parse(json!({"action": "open_app", "app": "Safari"})).is_ok());
+        assert!(parse(json!({"action": "open_app", "app": "-a"})).is_err());
+        assert!(parse(json!({"action": "open_app", "app": "  "})).is_err());
+        assert!(parse(json!({"action": "open_app", "app": "Sa\nfari"})).is_err());
+    }
+
+    #[test]
+    fn wait_defaults_and_clamps() {
+        assert_eq!(parse(json!({"action": "wait"})).unwrap().action, Action::Wait { ms: 1000 });
+        assert_eq!(
+            parse(json!({"action": "wait", "ms": 999_999})).unwrap().action,
+            Action::Wait { ms: MAX_WAIT_MS }
+        );
+        assert!(parse(json!({"action": "wait", "ms": -1})).is_err());
+    }
+
+    #[test]
+    fn consequential_flag_is_lenient_towards_asking() {
+        let on = [json!(true), json!("true"), json!("yes"), json!(1), json!("maybe")];
+        for flag in on {
+            let step = parse(json!({"action": "key", "keys": "return", "consequential": flag})).unwrap();
+            assert!(step.declared_consequential);
+        }
+        let off = [json!(false), json!("false"), json!("no"), json!(0), json!(null)];
+        for flag in off {
+            let step = parse(json!({"action": "key", "keys": "return", "consequential": flag})).unwrap();
+            assert!(!step.declared_consequential);
+        }
+    }
+
+    #[test]
+    fn unknown_action_lists_the_valid_ones() {
+        let error = parse(json!({"action": "teleport"})).unwrap_err();
+        assert!(error.0.contains("open_app"));
+        assert!(parse(json!("click")).is_err());
+        assert!(parse(json!({"x": 1})).is_err());
+    }
+
+    #[test]
+    fn done_and_ask() {
+        assert_eq!(
+            parse(json!({"action": "done", "summary": "ok"})).unwrap().action,
+            Action::Done { summary: "ok".into() }
+        );
+        assert_eq!(parse(json!({"action": "done"})).unwrap().action, Action::Done { summary: String::new() });
+        assert!(parse(json!({"action": "ask"})).is_err());
+    }
+
+    #[test]
+    fn huge_numbers_do_not_panic() {
+        let step = parse(json!({"action": "click", "x": 1e300, "y": -1e300})).unwrap();
+        assert_eq!(
+            step.action,
+            Action::Click { at: ModelPoint { x: i64::MAX, y: i64::MIN }, button: Button::Left, count: 1 }
+        );
+        let step = parse(json!({"action": "click", "x": u64::MAX, "y": 0})).unwrap();
+        assert!(matches!(step.action, Action::Click { at: ModelPoint { x: i64::MAX, y: 0 }, .. }));
+    }
+}

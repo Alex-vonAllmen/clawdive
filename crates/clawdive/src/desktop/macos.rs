@@ -1,0 +1,392 @@
+//! The macOS desktop: screenshots through `screencapture`, input through
+//! Quartz events.
+//!
+//! Two permissions are needed, both granted to the app that launched clawdive
+//! (Terminal, iTerm, ...) under System Settings > Privacy & Security:
+//! Screen Recording for screenshots and Accessibility for input events.
+//! Without Accessibility, posted events are silently dropped.
+
+use super::keymap;
+use super::{Desktop, Frame, RawCapture};
+use anyhow::{anyhow, bail, Context, Result};
+use clawdive_core::action::{Action, Button};
+use clawdive_core::geometry::{ScreenPoint, Size};
+use clawdive_core::keys::{Key, KeyCombo, Modifiers};
+use clawdive_core::policy::Approved;
+use core_foundation::base::{CFRelease, TCFType};
+use core_foundation::data::{CFData, CFDataRef};
+use core_foundation::string::CFStringRef;
+use core_graphics::access::ScreenCaptureAccess;
+use core_graphics::display::CGDisplay;
+use core_graphics::event::{
+    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit,
+};
+use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use core_graphics::geometry::CGPoint;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::process::Command;
+use std::thread::sleep;
+use std::time::Duration;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+}
+
+// UCKeyTranslate and LMGetKbdType live in CoreServices; Carbon has the rest.
+#[link(name = "CoreServices", kind = "framework")]
+extern "C" {}
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut c_void;
+    fn TISGetInputSourceProperty(source: *mut c_void, key: CFStringRef) -> *const c_void;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        key_layout: *const c_void,
+        virtual_key_code: u16,
+        key_action: u16,
+        modifier_key_state: u32,
+        keyboard_type: u32,
+        key_translate_options: u32,
+        dead_key_state: *mut u32,
+        max_string_length: usize,
+        actual_string_length: *mut usize,
+        unicode_string: *mut u16,
+    ) -> i32;
+}
+
+/// `kUCKeyActionDisplay`: translate as if for display, without side effects.
+const KEY_ACTION_DISPLAY: u16 = 3;
+/// `kUCKeyTranslateNoDeadKeysMask`.
+const NO_DEAD_KEYS: u32 = 1;
+/// Shift in the modifier format `UCKeyTranslate` expects (`shiftKey >> 8`).
+const UC_SHIFT: u32 = 2;
+
+/// Whether this process may post input events.
+pub fn accessibility_granted() -> bool {
+    // SAFETY: AXIsProcessTrusted takes no arguments and only reads state.
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// Whether this process may capture the screen.
+pub fn screen_recording_granted() -> bool {
+    ScreenCaptureAccess.preflight()
+}
+
+/// Asks macOS to show its Screen Recording prompt, if it has not already.
+pub fn request_screen_recording() -> bool {
+    ScreenCaptureAccess.request()
+}
+
+/// Maps characters to key codes for the keyboard layout in use, so that a
+/// shortcut such as ⌘Z hits the right key on QWERTZ and AZERTY keyboards.
+///
+/// Returns an empty map when the layout cannot be read; callers then fall
+/// back to US ANSI positions.
+fn layout_map() -> HashMap<char, (u16, bool)> {
+    let mut map = HashMap::new();
+    // SAFETY: the TIS functions are called on the main thread (clawdive is
+    // single-threaded). The input source is released below. The layout data
+    // pointer is owned by the input source and used only before that release.
+    unsafe {
+        let source = TISCopyCurrentKeyboardLayoutInputSource();
+        if source.is_null() {
+            return map;
+        }
+        let data_ref = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) as CFDataRef;
+        if !data_ref.is_null() {
+            let data = CFData::wrap_under_get_rule(data_ref);
+            let layout = data.bytes().as_ptr() as *const c_void;
+            let keyboard_type = u32::from(LMGetKbdType());
+            for shift in [false, true] {
+                for code in 0u16..128 {
+                    let mut dead_keys: u32 = 0;
+                    let mut length: usize = 0;
+                    let mut buffer = [0u16; 4];
+                    let status = UCKeyTranslate(
+                        layout,
+                        code,
+                        KEY_ACTION_DISPLAY,
+                        if shift { UC_SHIFT } else { 0 },
+                        keyboard_type,
+                        NO_DEAD_KEYS,
+                        &mut dead_keys,
+                        buffer.len(),
+                        &mut length,
+                        buffer.as_mut_ptr(),
+                    );
+                    if status != 0 || length != 1 {
+                        continue;
+                    }
+                    let Some(character) = char::from_u32(u32::from(buffer[0])) else { continue };
+                    if character.is_control() || character == ' ' {
+                        continue;
+                    }
+                    // First hit wins: unshifted before shifted, main block
+                    // before the numeric keypad.
+                    map.entry(character).or_insert((code, shift));
+                }
+            }
+        }
+        CFRelease(source as *const c_void);
+    }
+    map
+}
+
+/// The Mac this process runs on.
+pub struct MacDesktop {
+    layout: HashMap<char, (u16, bool)>,
+}
+
+impl MacDesktop {
+    /// Reads the keyboard layout. Does not check permissions; see
+    /// [`accessibility_granted`] and [`screen_recording_granted`].
+    pub fn new() -> Result<MacDesktop> {
+        Ok(MacDesktop { layout: layout_map() })
+    }
+
+    fn source() -> Result<CGEventSource> {
+        CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+            .map_err(|()| anyhow!("could not create an event source"))
+    }
+
+    fn mouse(kind: CGEventType, at: CGPoint, button: CGMouseButton, click_state: Option<i64>) -> Result<()> {
+        let event = CGEvent::new_mouse_event(Self::source()?, kind, at, button)
+            .map_err(|()| anyhow!("could not create a mouse event"))?;
+        if let Some(state) = click_state {
+            event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, state);
+        }
+        event.set_flags(CGEventFlags::CGEventFlagNull);
+        event.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    fn move_to(at: CGPoint) -> Result<()> {
+        Self::mouse(CGEventType::MouseMoved, at, CGMouseButton::Left, None)?;
+        sleep(Duration::from_millis(40));
+        Ok(())
+    }
+
+    fn click(at: CGPoint, button: Button, count: u8) -> Result<()> {
+        let (down, up, cg_button) = match button {
+            Button::Left => (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, CGMouseButton::Left),
+            Button::Right => (CGEventType::RightMouseDown, CGEventType::RightMouseUp, CGMouseButton::Right),
+            Button::Middle => (CGEventType::OtherMouseDown, CGEventType::OtherMouseUp, CGMouseButton::Center),
+        };
+        Self::move_to(at)?;
+        for click in 1..=i64::from(count.clamp(1, 3)) {
+            Self::mouse(down, at, cg_button, Some(click))?;
+            sleep(Duration::from_millis(15));
+            Self::mouse(up, at, cg_button, Some(click))?;
+            sleep(Duration::from_millis(70));
+        }
+        Ok(())
+    }
+
+    fn drag(from: CGPoint, to: CGPoint) -> Result<()> {
+        const STEPS: u32 = 16;
+        Self::move_to(from)?;
+        Self::mouse(CGEventType::LeftMouseDown, from, CGMouseButton::Left, Some(1))?;
+        sleep(Duration::from_millis(90));
+        for step in 1..=STEPS {
+            let t = f64::from(step) / f64::from(STEPS);
+            let at = CGPoint::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            Self::mouse(CGEventType::LeftMouseDragged, at, CGMouseButton::Left, Some(1))?;
+            sleep(Duration::from_millis(12));
+        }
+        sleep(Duration::from_millis(70));
+        Self::mouse(CGEventType::LeftMouseUp, to, CGMouseButton::Left, Some(1))
+    }
+
+    fn scroll(at: CGPoint, dx: i32, dy: i32) -> Result<()> {
+        Self::move_to(at)?;
+        // Quartz: positive wheel1 scrolls up, positive wheel2 scrolls left.
+        // Actions: positive dy scrolls down, positive dx scrolls right.
+        let event = CGEvent::new_scroll_event(Self::source()?, ScrollEventUnit::LINE, 2, -dy, -dx, 0)
+            .map_err(|()| anyhow!("could not create a scroll event"))?;
+        event.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    fn key_event(code: u16, flags: CGEventFlags, down: bool, text: Option<&str>) -> Result<()> {
+        let event = CGEvent::new_keyboard_event(Self::source()?, code, down)
+            .map_err(|()| anyhow!("could not create a keyboard event"))?;
+        if let Some(text) = text {
+            event.set_string(text);
+        }
+        event.set_flags(flags);
+        event.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    fn tap(code: u16, flags: CGEventFlags) -> Result<()> {
+        Self::key_event(code, flags, true, None)?;
+        sleep(Duration::from_millis(12));
+        Self::key_event(code, flags, false, None)?;
+        sleep(Duration::from_millis(12));
+        Ok(())
+    }
+
+    /// Types text by attaching each character to a key event, which does not
+    /// depend on the keyboard layout. Line breaks and tabs go as real keys.
+    fn type_text(text: &str) -> Result<()> {
+        let none = CGEventFlags::CGEventFlagNull;
+        let mut buffer = [0u8; 4];
+        let mut previous_was_cr = false;
+        for character in text.chars() {
+            match character {
+                '\n' if previous_was_cr => {}
+                '\n' | '\r' => Self::tap(keymap::named(clawdive_core::keys::NamedKey::Return), none)?,
+                '\t' => Self::tap(keymap::named(clawdive_core::keys::NamedKey::Tab), none)?,
+                other if other.is_control() => {}
+                other => {
+                    let text = other.encode_utf8(&mut buffer);
+                    Self::key_event(0, none, true, Some(text))?;
+                    Self::key_event(0, none, false, Some(text))?;
+                    sleep(Duration::from_millis(4));
+                }
+            }
+            previous_was_cr = character == '\r';
+        }
+        Ok(())
+    }
+
+    fn flags(modifiers: Modifiers) -> CGEventFlags {
+        let mut flags = CGEventFlags::CGEventFlagNull;
+        if modifiers.cmd {
+            flags |= CGEventFlags::CGEventFlagCommand;
+        }
+        if modifiers.shift {
+            flags |= CGEventFlags::CGEventFlagShift;
+        }
+        if modifiers.alt {
+            flags |= CGEventFlags::CGEventFlagAlternate;
+        }
+        if modifiers.ctrl {
+            flags |= CGEventFlags::CGEventFlagControl;
+        }
+        if modifiers.function {
+            flags |= CGEventFlags::CGEventFlagSecondaryFn;
+        }
+        flags
+    }
+
+    fn press(&self, combo: &KeyCombo) -> Result<()> {
+        let mut flags = Self::flags(combo.modifiers);
+        match combo.key {
+            Key::Named(named) => {
+                if keymap::is_function_area(named) {
+                    flags |= CGEventFlags::CGEventFlagSecondaryFn;
+                }
+                if keymap::is_arrow(named) {
+                    flags |= CGEventFlags::CGEventFlagNumericPad;
+                }
+                Self::tap(keymap::named(named), flags)
+            }
+            Key::Char(character) => {
+                let found = self.layout.get(&character).copied().or_else(|| keymap::us_ansi(character));
+                match found {
+                    Some((code, needs_shift)) => {
+                        if needs_shift {
+                            flags |= CGEventFlags::CGEventFlagShift;
+                        }
+                        Self::tap(code, flags)
+                    }
+                    None if combo.modifiers.is_empty() => {
+                        let mut buffer = [0u8; 4];
+                        Self::type_text(character.encode_utf8(&mut buffer))
+                    }
+                    None => bail!(
+                        "the key {character:?} is not on the current keyboard layout, so it cannot \
+                         be combined with modifiers"
+                    ),
+                }
+            }
+        }
+    }
+
+    fn open_app(app: &str) -> Result<()> {
+        // `--` is not accepted by `open`; the action parser has already
+        // rejected names that start with a dash.
+        let output = Command::new("/usr/bin/open").arg("-a").arg(app).output().context("running `open`")?;
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            bail!("could not open {app:?}: {}", message.trim());
+        }
+        Ok(())
+    }
+}
+
+fn point(at: ScreenPoint) -> CGPoint {
+    CGPoint::new(f64::from(at.x), f64::from(at.y))
+}
+
+impl Desktop for MacDesktop {
+    fn capture(&mut self) -> Result<RawCapture> {
+        let bounds = CGDisplay::main().bounds();
+        let screen = Size { w: bounds.size.width.round() as u32, h: bounds.size.height.round() as u32 };
+        let directory = tempfile::tempdir().context("creating a temporary directory")?;
+        let path = directory.path().join("screen.png");
+        // -x: no sound. -m: main display only. -C: include the pointer.
+        let status = Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-m", "-C", "-t", "png"])
+            .arg(&path)
+            .status()
+            .context("running `screencapture`")?;
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        if !status.success() || bytes.is_empty() {
+            bail!(
+                "could not capture the screen. Grant Screen Recording to the app that runs clawdive \
+                 in System Settings > Privacy & Security > Screen Recording, then restart that app"
+            );
+        }
+        Ok(RawCapture { bytes, screen })
+    }
+
+    fn perform(&mut self, approved: &Approved, frame: &Frame) -> Result<()> {
+        match approved.action() {
+            Action::Click { at, button, count } => Self::click(point(frame.to_screen(*at)), *button, *count),
+            Action::Move { at } => Self::move_to(point(frame.to_screen(*at))),
+            Action::Drag { from, to } => {
+                Self::drag(point(frame.to_screen(*from)), point(frame.to_screen(*to)))
+            }
+            Action::Scroll { at, dx, dy } => Self::scroll(point(frame.to_screen(*at)), *dx, *dy),
+            Action::Type { text } => Self::type_text(text),
+            Action::Key { keys } => {
+                let combo = KeyCombo::parse(keys).map_err(|error| anyhow!("{error}"))?;
+                self.press(&combo)
+            }
+            Action::OpenApp { app } => Self::open_app(app),
+            // These never reach the desktop; the agent handles them.
+            Action::Wait { .. } | Action::Ask { .. } | Action::Done { .. } => Ok(()),
+        }
+    }
+
+    fn pointer(&mut self) -> Option<(i64, i64)> {
+        let event = CGEvent::new(Self::source().ok()?).ok()?;
+        let location = event.location();
+        Some((location.x.round() as i64, location.y.round() as i64))
+    }
+
+    fn frontmost(&mut self) -> Option<String> {
+        let front = Command::new("/usr/bin/lsappinfo").arg("front").output().ok()?;
+        let asn = String::from_utf8_lossy(&front.stdout).trim().to_string();
+        if asn.is_empty() {
+            return None;
+        }
+        let info =
+            Command::new("/usr/bin/lsappinfo").args(["info", "-only", "bundleid", &asn]).output().ok()?;
+        super::parse_bundle_id(&String::from_utf8_lossy(&info.stdout))
+    }
+
+    fn activate(&mut self, id: &str) {
+        if id.starts_with('-') {
+            return;
+        }
+        let _ = Command::new("/usr/bin/open").arg("-b").arg(id).status();
+        sleep(Duration::from_millis(350));
+    }
+}

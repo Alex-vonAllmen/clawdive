@@ -1,1 +1,171 @@
-# clawdive
+# ClawDive
+
+An open-source desktop agent for macOS. You give it a task in plain language; it looks at your screen and works the mouse and keyboard to carry it out, pausing for your approval before anything consequential. The model behind it is your choice: a hosted API or one running on your own machine.
+
+ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
+
+> **Status: untested on a real Mac.** This first version was written and tested on Linux. The agent loop, both model adapters, the safety gate and the command line are covered by 119 tests and 12 machine-checked proofs. The macOS layer (screen capture, mouse and keyboard events, dialogs) type-checks for both Apple Silicon and Intel but has never been linked or run. Expect to find bugs there. Start with `clawdive doctor` and `--dry-run`.
+
+## Quick start
+
+You need a Mac, [Rust](https://rustup.rs) 1.88 or later, and a model that accepts images.
+
+```bash
+cargo install --path crates/clawdive
+```
+
+Pick where the model runs:
+
+```bash
+clawdive init --preset anthropic
+```
+
+Other presets: `openai`, `openrouter`, `ollama`, `lmstudio`, `llamacpp`. The file lands in `~/.config/clawdive/config.toml`. Every preset except `anthropic` leaves `model` empty for you to fill in with a vision-capable model on that server.
+
+Check the setup. This reports missing permissions, takes a test screenshot and sends the model one message:
+
+```bash
+clawdive doctor
+```
+
+Try a task without letting it act:
+
+```bash
+clawdive run --dry-run "open Notes and start a note titled Groceries"
+```
+
+Then for real:
+
+```bash
+clawdive run "open Notes and start a note titled Groceries"
+```
+
+`clawdive chat` takes one task after another.
+
+### Permissions
+
+macOS grants these to the app that launches ClawDive, usually your terminal, under System Settings > Privacy & Security:
+
+- **Screen Recording**, for screenshots. Restart the terminal after granting it.
+- **Accessibility**, for mouse and keyboard events. Without it macOS silently drops them.
+
+### Credentials
+
+- Anthropic: sign in with `ant auth login`, or set `ANTHROPIC_API_KEY`.
+- OpenAI-compatible services: set the variable named by `api_key_env` in the config (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
+- Local servers need none.
+
+## Models
+
+Two protocols cover nearly everything:
+
+| `provider` | Speaks | Works with |
+|---|---|---|
+| `openai` | OpenAI-compatible `/chat/completions` | OpenAI, OpenRouter, Ollama, LM Studio, llama.cpp, vLLM, and other compatible servers |
+| `anthropic` | Anthropic Messages API | Claude models |
+
+Settings that matter when a model misbehaves:
+
+- `tool_mode = "json"` for models without tool calling. The model replies with a JSON object in plain text instead.
+- `coordinates = "normalized_1000"` for models trained to answer on a 0-1000 grid rather than in pixels.
+- `keep_images = 2` for models with small context windows. Only the newest screenshots are sent.
+- `[model.extra_body]` and `[model.extra_headers]` for anything a particular server needs.
+
+Small local models are much less reliable at this than large hosted ones. Clicking the right pixel from a screenshot is hard, and a 7B vision model will miss often.
+
+## Safety
+
+An agent that controls your mouse and keyboard can do damage. ClawDive's safeguards, and their limits:
+
+**Approval before consequential actions.** By default (`confirm = "risky"`) ClawDive asks before an action that:
+
+- the model marked as consequential (the prompt tells it to mark anything that sends, deletes, pays, changes settings or runs a command),
+- is a shortcut that deletes, sends or logs out (⌘⌫, ⌘↩, ⇧⌘Q and similar),
+- types text containing a line break, which submits in many apps,
+- types text that looks like a destructive or privileged shell command.
+
+`confirm = "always"` asks before every action. `confirm = "never"` turns approval off.
+
+**The limit of that:** approval depends on recognising a consequential action. A model that clicks a Send button without marking the click is not caught. The fixed rules catch keyboard paths, not every mouse path. Use `confirm = "always"` for anything you care about, and watch the run.
+
+**Stopping a run.** Move the pointer into the top-left corner of the screen, or press Ctrl-C in the terminal. The corner is checked before each action.
+
+**Step limit.** A run ends after `max_steps` steps (40 by default).
+
+**Prompt injection.** Web pages, emails and documents can contain text written to hijack an agent. The system prompt tells the model to treat on-screen text as data, and the approval gate limits what a hijacked model can do unnoticed. Neither is a guarantee. Do not point ClawDive at untrusted content with approval turned off.
+
+**Privacy.** Every step sends a screenshot of your main display to the model server you configured. With a hosted model, that is whatever is on your screen. Use a local model if that is not acceptable.
+
+## What is verified
+
+The safety-critical logic lives in `clawdive-core`, a crate with no I/O and no `unsafe`. Its key properties are checked with [Kani](https://model-checking.github.io/kani/), a model checker that examines every possible input rather than sampled ones:
+
+| Property | Scope |
+|---|---|
+| A consequential action executes only after the user says yes (outside `never` mode) | All modes, risks and answers |
+| In `always` mode every desktop action needs a yes | All risks and answers |
+| A no is never overridden; the gate never asks twice | All inputs |
+| The token that the desktop layer requires is issued only by the gate, after exactly one prompt when one is due | All clicks, moves, drags and scrolls |
+| A mapped coordinate is always on the screen | Every coordinate and every image and screen size |
+| Coordinate mapping cannot overflow or panic | All inputs |
+| A run never takes more steps than its budget | All budgets |
+
+Kani found one real bug during development: an integer overflow in coordinate mapping at extreme sizes. It is fixed and has a regression test.
+
+The desktop layer can only execute an `Approved` token, and only the gate can construct one, so the compiler enforces that no input event bypasses these checks.
+
+What the proofs do **not** cover:
+
+- Whether an action is *classified* as consequential. That is a heuristic (see Safety).
+- String handling: JSON extraction, key names and shell patterns are covered by unit and property tests, not proofs.
+- The macOS layer, the HTTP clients and the agent loop, which are tested but not proved.
+- The compiler. Unlike Anthropic's Rattle, nothing here is verified down to machine code; `rustc` and LLVM are trusted.
+
+Run the proofs:
+
+```bash
+cargo install --locked kani-verifier
+```
+
+```bash
+cargo kani setup
+```
+
+```bash
+cargo kani -p clawdive-core
+```
+
+## What it does not do yet
+
+- No voice input. Tasks are typed.
+- No graphical interface. It is a command-line tool with system dialogs for approval.
+- Screenshots only. It does not read the accessibility tree, so it sees what a person sees and nothing more.
+- Main display only.
+- One action per model call, with a full screenshot each time. This is slower than a streaming, real-time agent.
+
+## How it works
+
+```
+task ──► screenshot ──► model ──► action ──► gate ──► mouse / keyboard
+              ▲                                │
+              └────────────────────────────────┘
+```
+
+Each step, ClawDive captures the main display, scales it down, and sends it with the conversation so far. The model answers with one action. `clawdive-core` parses it, classifies it, and asks you if needed. An approved action becomes Quartz input events; a new screenshot goes back to the model.
+
+| Crate | Contents |
+|---|---|
+| `crates/clawdive-core` | Actions, the approval gate, coordinate mapping, key parsing, proofs. Pure. |
+| `crates/clawdive` | Model adapters, macOS desktop layer, agent loop, command line. |
+
+## Development
+
+```bash
+cargo test --all
+```
+
+The tests run on Linux and macOS against a scripted model, a recording mock desktop and a local fake model server. `CLAWDIVE_MOCK_DESKTOP=1` makes the binary itself use the mock desktop, so the whole command line can be exercised without a Mac.
+
+## Licence
+
+MIT or Apache-2.0, at your option.

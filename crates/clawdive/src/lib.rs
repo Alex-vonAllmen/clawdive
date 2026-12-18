@@ -1,0 +1,19 @@
+//! clawdive: an open-source desktop agent for macOS that works with any model.
+//!
+//! The binary is a thin command line over this library:
+//!
+//! * [`config`]: settings and presets.
+//! * [`llm`]: the model adapters (OpenAI-compatible and Anthropic).
+//! * [`desktop`]: screenshots and input events.
+//! * [`agent`]: the loop that ties them together.
+//! * [`ui`]: progress, confirmations and questions.
+//!
+//! The safety gate, coordinate mapping and action parsing live in the
+//! separate, I/O-free `clawdive-core` crate.
+
+pub mod agent;
+pub mod config;
+pub mod desktop;
+pub mod llm;
+pub mod prompt;
+pub mod ui;

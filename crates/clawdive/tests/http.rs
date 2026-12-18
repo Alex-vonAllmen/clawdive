@@ -1,0 +1,343 @@
+//! The model adapters and the `clawdive` binary against a local fake server.
+
+use clawdive::config::{ModelConfig, Preset, Provider};
+use clawdive::llm::anthropic::AnthropicModel;
+use clawdive::llm::http::JsonClient;
+use clawdive::llm::openai::OpenAiModel;
+use clawdive::llm::{LlmError, Model, Part, Request, ToolSpec, Turn};
+use serde_json::{json, Value};
+use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+/// A variable Cargo sets to the package name ("clawdive") for every test
+/// process. Using it as the "API key" avoids changing the environment of a
+/// multi-threaded test binary.
+const KEY_VARIABLE: &str = "CARGO_PKG_NAME";
+
+/// What the fake server saw in one request.
+#[derive(Debug)]
+struct Seen {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Value,
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+}
+
+/// Serves the given `(status, body)` replies in order, one per request, and
+/// reports each request on the returned channel.
+fn serve(replies: Vec<(u16, Value)>) -> (String, mpsc::Receiver<Seen>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("binding a local port");
+    let address = format!("http://{}", server.server_addr().to_ip().expect("an IP address"));
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for (status, body) in replies {
+            let Ok(mut request) = server.recv() else { return };
+            let mut text = String::new();
+            let _ = request.as_reader().read_to_string(&mut text);
+            let seen = Seen {
+                path: request.url().to_string(),
+                headers: request
+                    .headers()
+                    .iter()
+                    .map(|header| (header.field.to_string(), header.value.to_string()))
+                    .collect(),
+                body: serde_json::from_str(&text).unwrap_or(Value::Null),
+            };
+            let _ = sender.send(seen);
+            let response = tiny_http::Response::from_string(body.to_string())
+                .with_status_code(status)
+                .with_header("content-type: application/json".parse::<tiny_http::Header>().unwrap());
+            let _ = request.respond(response);
+        }
+    });
+    (address, receiver)
+}
+
+fn fast_client() -> JsonClient {
+    JsonClient::new(Duration::from_secs(10)).unwrap().with_backoff(Duration::from_millis(5))
+}
+
+fn tools() -> Vec<ToolSpec> {
+    vec![clawdive::prompt::tool_spec()]
+}
+
+fn user(text: &str) -> Vec<Turn> {
+    vec![Turn::User(vec![Part::Text(text.into())])]
+}
+
+fn openai_reply(arguments: Value) -> Value {
+    json!({"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{"id": "call_a", "type": "function",
+            "function": {"name": "computer", "arguments": arguments.to_string()}}]
+    }}]})
+}
+
+fn anthropic_reply(input: Value) -> Value {
+    json!({"type": "message", "role": "assistant", "stop_reason": "tool_use", "content": [
+        {"type": "thinking", "thinking": "", "signature": "sig"},
+        {"type": "tool_use", "id": "toolu_a", "name": "computer", "input": input}
+    ]})
+}
+
+#[test]
+fn openai_round_trip() {
+    let (address, seen) = serve(vec![(200, openai_reply(json!({"action": "click", "x": 4, "y": 5})))]);
+    let config = ModelConfig {
+        base_url: format!("{address}/v1"),
+        model: "some-model".into(),
+        api_key_env: KEY_VARIABLE.into(),
+        ..Preset::Openai.model_config()
+    };
+    let model = OpenAiModel::new(config).unwrap().with_client(fast_client());
+    let turns = user("hi");
+    let tools = tools();
+    let reply = model.complete(&Request { system: "sys", turns: &turns, tools: &tools }).unwrap();
+
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].arguments, json!({"action": "click", "x": 4, "y": 5}));
+
+    let request = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(request.path, "/v1/chat/completions");
+    assert_eq!(request.header("authorization"), Some("Bearer clawdive"));
+    assert_eq!(request.body["model"], "some-model");
+    assert_eq!(request.body["messages"][0]["role"], "system");
+    assert_eq!(request.body["tools"][0]["function"]["name"], "computer");
+}
+
+#[test]
+fn local_server_needs_no_key() {
+    let (address, seen) = serve(vec![(200, json!({"choices": [{"message": {"content": "ready"}}]}))]);
+    let config = ModelConfig {
+        base_url: format!("{address}/v1/"),
+        model: "local".into(),
+        ..Preset::Ollama.model_config()
+    };
+    let model = OpenAiModel::new(config).unwrap().with_client(fast_client());
+    let turns = user("hi");
+    let reply = model.complete(&Request { system: "sys", turns: &turns, tools: &[] }).unwrap();
+    assert_eq!(reply.text, "ready");
+    let request = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(request.path, "/v1/chat/completions");
+    assert!(request.header("authorization").is_none());
+}
+
+#[test]
+fn missing_key_is_reported_without_a_request() {
+    let config = ModelConfig {
+        base_url: "http://127.0.0.1:9/v1".into(),
+        model: "m".into(),
+        api_key_env: "CLAWDIVE_TEST_UNSET_KEY".into(),
+        ..Preset::Openai.model_config()
+    };
+    let model = OpenAiModel::new(config).unwrap().with_client(fast_client());
+    let turns = user("hi");
+    let error = model.complete(&Request { system: "s", turns: &turns, tools: &[] }).unwrap_err();
+    assert!(matches!(error, LlmError::Auth(message) if message.contains("CLAWDIVE_TEST_UNSET_KEY")));
+}
+
+#[test]
+fn anthropic_round_trip() {
+    let (address, seen) = serve(vec![(200, anthropic_reply(json!({"action": "key", "keys": "cmd+c"})))]);
+    let config = ModelConfig {
+        base_url: address,
+        api_key_env: KEY_VARIABLE.into(),
+        ..Preset::Anthropic.model_config()
+    };
+    assert_eq!(config.provider, Provider::Anthropic);
+    let model = AnthropicModel::new(config).unwrap().with_client(fast_client());
+    let turns = user("hi");
+    let tools = tools();
+    let reply = model.complete(&Request { system: "sys", turns: &turns, tools: &tools }).unwrap();
+
+    assert_eq!(reply.tool_calls[0].id, "toolu_a");
+    assert_eq!(reply.tool_calls[0].arguments, json!({"action": "key", "keys": "cmd+c"}));
+    // The thinking block is kept for the next request.
+    assert_eq!(reply.raw.as_ref().unwrap()[0]["type"], "thinking");
+
+    let request = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(request.path, "/v1/messages");
+    assert_eq!(request.header("x-api-key"), Some("clawdive"));
+    assert_eq!(request.header("anthropic-version"), Some("2026-10-21"));
+    // A non-Anthropic host gets neither the beta header nor the beta field.
+    assert!(request.header("anthropic-beta").is_none());
+    assert!(request.body.get("fallbacks").is_none());
+    assert_eq!(request.body["model"], "claude-opus-5-5");
+    assert_eq!(request.body["system"], "sys");
+    assert_eq!(request.body["tools"][0]["name"], "computer");
+    assert!(request.body["tools"][0]["input_schema"]["properties"]["action"].is_object());
+}
+
+#[test]
+fn transient_errors_are_retried() {
+    let (address, seen) = serve(vec![
+        (529, json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})),
+        (429, json!({"error": "slow down"})),
+        (200, json!({"choices": [{"message": {"content": "third time lucky"}}]})),
+    ]);
+    let config = ModelConfig { base_url: address, model: "m".into(), ..Preset::Ollama.model_config() };
+    let model = OpenAiModel::new(config).unwrap().with_client(fast_client());
+    let turns = user("hi");
+    let reply = model.complete(&Request { system: "s", turns: &turns, tools: &[] }).unwrap();
+    assert_eq!(reply.text, "third time lucky");
+    assert_eq!(seen.try_iter().count(), 3);
+}
+
+#[test]
+fn client_errors_are_not_retried() {
+    let (address, seen) = serve(vec![
+        (400, json!({"error": {"message": "bad request"}})),
+        (200, json!({"choices": [{"message": {"content": "never served"}}]})),
+    ]);
+    let config = ModelConfig { base_url: address, model: "m".into(), ..Preset::Ollama.model_config() };
+    let model = OpenAiModel::new(config).unwrap().with_client(fast_client());
+    let turns = user("hi");
+    let error = model.complete(&Request { system: "s", turns: &turns, tools: &[] }).unwrap_err();
+    match error {
+        LlmError::Http { status, body } => {
+            assert_eq!(status, 400);
+            assert!(body.contains("bad request"));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert_eq!(seen.try_iter().count(), 1);
+}
+
+#[test]
+fn unreachable_server_is_a_transport_error() {
+    // Port 9 (discard) is closed on the loopback interface.
+    let config = ModelConfig {
+        base_url: "http://127.0.0.1:9".into(),
+        model: "m".into(),
+        ..Preset::Ollama.model_config()
+    };
+    let model = OpenAiModel::new(config).unwrap().with_client(fast_client());
+    let turns = user("hi");
+    let error = model.complete(&Request { system: "s", turns: &turns, tools: &[] }).unwrap_err();
+    assert!(matches!(error, LlmError::Transport(_)), "{error:?}");
+}
+
+fn clawdive() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_clawdive"));
+    // Keep the developer's own config file and keys out of the test.
+    command.env("XDG_CONFIG_HOME", std::env::temp_dir().join("clawdive-test-no-config"));
+    command.env_remove("CLAWDIVE_CONFIG");
+    command.env("CLAWDIVE_MOCK_DESKTOP", "1");
+    command
+}
+
+#[test]
+fn binary_runs_a_task_end_to_end_against_an_openai_compatible_server() {
+    let (address, seen) = serve(vec![
+        (200, openai_reply(json!({"action": "click", "x": 100, "y": 100, "note": "Open the menu"}))),
+        (200, openai_reply(json!({"action": "type", "text": "hello"}))),
+        (200, openai_reply(json!({"action": "done", "summary": "Typed hello."}))),
+    ]);
+    let trace = tempfile::tempdir().unwrap();
+    let output = clawdive()
+        .args(["run", "type hello", "--base-url", &format!("{address}/v1"), "--model", "fake-vision"])
+        .args(["--confirm-ui", "terminal", "--trace-dir"])
+        .arg(trace.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "Typed hello.");
+    assert!(stderr.contains("[1/40] click at (100, 100)"), "stderr: {stderr}");
+    assert!(stderr.contains("Open the menu"));
+    assert!(stderr.contains("finished in 3 step(s)"));
+
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert_eq!(requests.len(), 3);
+    // First request: system prompt, then the task with a screenshot.
+    let first = &requests[0].body["messages"];
+    assert!(first[0]["content"].as_str().unwrap().contains("operating a Mac"));
+    assert!(first[1]["content"][0]["text"].as_str().unwrap().contains("Task: type hello"));
+    assert!(first[1]["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/jpeg;base64,/9j/"));
+    // Third request carries both earlier tool calls and their results.
+    let roles: Vec<&str> = requests[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool", "user", "assistant", "tool", "user"]);
+    assert!(trace.path().join("step-002.jpg").exists());
+}
+
+#[test]
+fn binary_declines_consequential_actions_without_a_terminal() {
+    let (address, _seen) = serve(vec![
+        (200, openai_reply(json!({"action": "key", "keys": "cmd+delete"}))),
+        (200, openai_reply(json!({"action": "done", "summary": "Nothing was deleted."}))),
+    ]);
+    let output = clawdive()
+        .args([
+            "run",
+            "delete the file",
+            "--base-url",
+            &address,
+            "--model",
+            "fake",
+            "--confirm-ui",
+            "terminal",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("needs approval: this shortcut deletes things"), "stderr: {stderr}");
+    assert!(stderr.contains("declined by the user"));
+}
+
+#[test]
+fn binary_reports_configuration_problems() {
+    let output = clawdive().args(["run", "anything"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no model server configured"), "stderr: {stderr}");
+
+    let output = clawdive().args(["run", "anything", "--preset", "ollama"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no model selected"));
+}
+
+#[test]
+fn binary_init_writes_a_loadable_config() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("nested").join("config.toml");
+    let output = clawdive().args(["init", "--preset", "anthropic", "--path"]).arg(&path).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    // Refuses to overwrite without --force.
+    let again = clawdive().args(["init", "--preset", "ollama", "--path"]).arg(&path).output().unwrap();
+    assert_eq!(again.status.code(), Some(1));
+
+    let shown = clawdive().args(["config", "--config"]).arg(&path).output().unwrap();
+    assert!(shown.status.success(), "{}", String::from_utf8_lossy(&shown.stderr));
+    let text = String::from_utf8_lossy(&shown.stdout);
+    assert!(text.contains("provider = \"anthropic\""));
+    assert!(text.contains("model = \"claude-opus-5-5\""));
+}
+
+#[test]
+fn binary_doctor_checks_the_model_connection() {
+    let (address, _seen) = serve(vec![(200, json!({"choices": [{"message": {"content": "ready"}}]}))]);
+    let output = clawdive().args(["doctor", "--base-url", &address, "--model", "fake"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "stdout: {stdout}");
+    assert!(stdout.contains("ok    screenshot: screen 1512x982 points"), "stdout: {stdout}");
+    assert!(stdout.contains("replied \"ready\""), "stdout: {stdout}");
+    assert!(stdout.contains("all checks passed"));
+}

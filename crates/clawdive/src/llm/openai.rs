@@ -1,0 +1,390 @@
+//! Adapter for OpenAI-compatible `/chat/completions` servers.
+//!
+//! This covers OpenAI, OpenRouter, Ollama, LM Studio, llama.cpp, vLLM and
+//! anything else that speaks the same protocol.
+
+use super::http::{join_url, key_from_env, JsonClient};
+use super::{
+    images_to_skip, toml_to_json, AssistantTurn, LlmError, Model, Part, Request, ToolCall, Turn,
+    OMITTED_IMAGE,
+};
+use crate::config::ModelConfig;
+use anyhow::Result;
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+
+/// An OpenAI-compatible model.
+pub struct OpenAiModel {
+    config: ModelConfig,
+    client: JsonClient,
+}
+
+impl OpenAiModel {
+    /// Builds the adapter. Does not contact the server.
+    pub fn new(config: ModelConfig) -> Result<OpenAiModel> {
+        let client = JsonClient::new(Duration::from_secs(config.timeout_secs))?;
+        Ok(OpenAiModel { config, client })
+    }
+
+    /// Replaces the HTTP client. For tests.
+    pub fn with_client(mut self, client: JsonClient) -> OpenAiModel {
+        self.client = client;
+        self
+    }
+
+    fn headers(&self) -> Result<Vec<(String, String)>, LlmError> {
+        let mut headers = Vec::new();
+        if !self.config.api_key_env.is_empty() {
+            let key = key_from_env(&self.config.api_key_env).ok_or_else(|| {
+                LlmError::Auth(format!(
+                    "the environment variable {} is not set; it should hold the API key for {}",
+                    self.config.api_key_env, self.config.base_url
+                ))
+            })?;
+            headers.push(("authorization".to_string(), format!("Bearer {key}")));
+        }
+        for (name, value) in &self.config.extra_headers {
+            headers.push((name.clone(), value.clone()));
+        }
+        Ok(headers)
+    }
+}
+
+impl Model for OpenAiModel {
+    fn complete(&self, request: &Request<'_>) -> Result<AssistantTurn, LlmError> {
+        let body = build_body(&self.config, request);
+        let url = join_url(&self.config.base_url, "chat/completions");
+        let reply = self.client.post(&url, &self.headers()?, &body)?;
+        parse_reply(&reply)
+    }
+
+    fn describe(&self) -> String {
+        format!("openai-compatible:{} at {}", self.config.model, self.config.base_url)
+    }
+}
+
+fn content_parts(parts: &[Part], seen_images: &mut usize, skip: usize) -> Value {
+    // Text-only content goes as a plain string, which every server accepts.
+    if parts.iter().all(|part| matches!(part, Part::Text(_))) {
+        let text: Vec<&str> = parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Text(text) => Some(text.as_str()),
+                Part::Image(_) => None,
+            })
+            .collect();
+        return Value::String(text.join("\n\n"));
+    }
+    let blocks: Vec<Value> = parts
+        .iter()
+        .map(|part| match part {
+            Part::Text(text) => json!({"type": "text", "text": text}),
+            Part::Image(image) => {
+                let ordinal = *seen_images;
+                *seen_images += 1;
+                if ordinal < skip {
+                    json!({"type": "text", "text": OMITTED_IMAGE})
+                } else {
+                    json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", image.media_type, image.base64)
+                        }
+                    })
+                }
+            }
+        })
+        .collect();
+    Value::Array(blocks)
+}
+
+fn assistant_message(turn: &AssistantTurn) -> Value {
+    let mut message = Map::new();
+    message.insert("role".into(), json!("assistant"));
+    if turn.tool_calls.is_empty() {
+        // Some servers reject an empty assistant message.
+        let text = if turn.text.is_empty() { "(no reply)" } else { turn.text.as_str() };
+        message.insert("content".into(), json!(text));
+        return Value::Object(message);
+    }
+    message.insert("content".into(), if turn.text.is_empty() { Value::Null } else { json!(turn.text) });
+    let calls = match &turn.raw {
+        // Echo the server's own tool_calls: some carry extra fields (thought
+        // signatures and the like) that must come back unchanged.
+        Some(raw @ Value::Array(_)) => raw.clone(),
+        _ => Value::Array(
+            turn.tool_calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": call.name,
+                            "arguments": call.arguments.to_string(),
+                        }
+                    })
+                })
+                .collect(),
+        ),
+    };
+    message.insert("tool_calls".into(), calls);
+    Value::Object(message)
+}
+
+/// Builds the request body. Pure, so it can be tested without a server.
+pub fn build_body(config: &ModelConfig, request: &Request<'_>) -> Value {
+    let skip = images_to_skip(request.turns, config.keep_images);
+    let mut seen_images = 0;
+    let mut messages = vec![json!({"role": "system", "content": request.system})];
+
+    for turn in request.turns {
+        match turn {
+            Turn::User(parts) => messages.push(json!({
+                "role": "user",
+                "content": content_parts(parts, &mut seen_images, skip),
+            })),
+            Turn::Assistant(assistant) => messages.push(assistant_message(assistant)),
+            Turn::ToolResults { results, follow_up } => {
+                for result in results {
+                    let text =
+                        if result.is_error { format!("Error: {}", result.text) } else { result.text.clone() };
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": result.call_id,
+                        "content": text,
+                    }));
+                }
+                // Tool messages cannot carry images on most servers, so the
+                // screenshot follows as a user message.
+                if !follow_up.is_empty() {
+                    messages.push(json!({
+                        "role": "user",
+                        "content": content_parts(follow_up, &mut seen_images, skip),
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut body = Map::new();
+    body.insert("model".into(), json!(config.model));
+    body.insert("messages".into(), Value::Array(messages));
+    if !request.tools.is_empty() {
+        let tools: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                })
+            })
+            .collect();
+        body.insert("tools".into(), Value::Array(tools));
+        body.insert("tool_choice".into(), json!("auto"));
+    }
+    if let Some(max) = config.max_output_tokens {
+        body.insert(config.max_tokens_param.clone(), json!(max));
+    }
+    if let Some(temperature) = config.temperature {
+        body.insert("temperature".into(), json!(temperature));
+    }
+    if let Some(effort) = &config.effort {
+        body.insert("reasoning_effort".into(), json!(effort));
+    }
+    for (key, value) in &config.extra_body {
+        body.insert(key.clone(), toml_to_json(value));
+    }
+    Value::Object(body)
+}
+
+/// Parses a chat completions reply.
+pub fn parse_reply(reply: &Value) -> Result<AssistantTurn, LlmError> {
+    if let Some(error) = reply.get("error").filter(|e| !e.is_null()) {
+        return Err(LlmError::Protocol(format!("server reported an error: {error}")));
+    }
+    let message = reply
+        .pointer("/choices/0/message")
+        .ok_or_else(|| LlmError::Protocol("reply has no choices[0].message".into()))?;
+
+    if let Some(refusal) = message.get("refusal").and_then(Value::as_str) {
+        if !refusal.trim().is_empty() {
+            return Err(LlmError::Refused(refusal.to_string()));
+        }
+    }
+
+    let text = match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    };
+
+    let mut tool_calls = Vec::new();
+    let raw_calls = message.get("tool_calls").filter(|calls| calls.as_array().is_some_and(|a| !a.is_empty()));
+    if let Some(Value::Array(calls)) = raw_calls {
+        for (index, call) in calls.iter().enumerate() {
+            let function = call.get("function").unwrap_or(&Value::Null);
+            let name = function.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+            let arguments = match function.get("arguments") {
+                // The protocol says a JSON string; some servers send an object.
+                Some(Value::String(text)) => serde_json::from_str::<Value>(text)
+                    .ok()
+                    .or_else(|| clawdive_core::extract::json_object(text))
+                    .unwrap_or_else(|| Value::String(text.clone())),
+                Some(other) => other.clone(),
+                None => Value::Null,
+            };
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{index}"));
+            tool_calls.push(ToolCall { id, name, arguments });
+        }
+    }
+
+    Ok(AssistantTurn { text, tool_calls, raw: raw_calls.cloned() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::sample_turns;
+    use super::super::ToolSpec;
+    use super::*;
+    use crate::config::Preset;
+
+    fn config() -> ModelConfig {
+        ModelConfig { model: "m".into(), ..Preset::Ollama.model_config() }
+    }
+
+    fn tools() -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: "computer".into(),
+            description: "d".into(),
+            parameters: json!({"type": "object"}),
+        }]
+    }
+
+    #[test]
+    fn body_shape_with_tools() {
+        let turns = sample_turns();
+        let tools = tools();
+        let mut config = config();
+        config.keep_images = None;
+        let body = build_body(&config, &Request { system: "sys", turns: &turns, tools: &tools });
+
+        assert_eq!(body["model"], "m");
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["tools"][0]["function"]["name"], "computer");
+        let messages = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "user", "assistant", "tool", "user"]);
+
+        assert_eq!(messages[1]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,AAA");
+        assert_eq!(messages[2]["content"], "clicking");
+        let call = &messages[2]["tool_calls"][0];
+        assert_eq!(call["id"], "c1");
+        assert_eq!(call["type"], "function");
+        // Arguments go back as a JSON string.
+        let arguments: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments["action"], "click");
+        assert_eq!(messages[3]["tool_call_id"], "c1");
+        assert_eq!(messages[3]["content"], "ok");
+        assert!(messages[5]["content"].is_null());
+        assert_eq!(messages[6]["content"], "Error: declined");
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn old_images_are_replaced_when_keep_images_is_set() {
+        let turns = sample_turns();
+        let mut config = config();
+        config.keep_images = Some(1);
+        let body = build_body(&config, &Request { system: "sys", turns: &turns, tools: &[] });
+        let text = body.to_string();
+        assert!(!text.contains("AAA") && !text.contains("BBB"));
+        assert!(text.contains("CCC"));
+        assert_eq!(text.matches(OMITTED_IMAGE).count(), 2);
+        assert!(body.get("tools").is_none());
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn options_and_extra_body() {
+        let mut config = config();
+        config.max_output_tokens = Some(900);
+        config.max_tokens_param = "max_completion_tokens".into();
+        config.temperature = Some(0.0);
+        config.effort = Some("low".into());
+        config.extra_body.insert("seed".into(), toml::Value::Integer(7));
+        let body = build_body(&config, &Request { system: "s", turns: &[], tools: &[] });
+        assert_eq!(body["max_completion_tokens"], 900);
+        assert_eq!(body["temperature"], 0.0);
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["seed"], 7);
+    }
+
+    #[test]
+    fn raw_tool_calls_are_echoed_verbatim() {
+        let raw = json!([{
+            "id": "c9", "type": "function",
+            "function": {"name": "computer", "arguments": "{\"action\":\"wait\"}"},
+            "extra_content": {"signature": "xyz"}
+        }]);
+        let reply =
+            json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": raw}}]});
+        let turn = parse_reply(&reply).unwrap();
+        assert_eq!(turn.tool_calls[0].arguments, json!({"action": "wait"}));
+        let turns = vec![Turn::Assistant(turn)];
+        let body = build_body(&config(), &Request { system: "s", turns: &turns, tools: &[] });
+        assert_eq!(body["messages"][1]["tool_calls"], raw);
+    }
+
+    #[test]
+    fn parses_text_reply() {
+        let reply = json!({"choices": [{"message": {"role": "assistant", "content": "hello"}}]});
+        let turn = parse_reply(&reply).unwrap();
+        assert_eq!(turn.text, "hello");
+        assert!(turn.tool_calls.is_empty());
+        assert!(turn.raw.is_none());
+    }
+
+    #[test]
+    fn parses_array_content_and_object_arguments() {
+        let reply = json!({"choices": [{"message": {
+            "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
+            "tool_calls": [{"function": {"name": "computer", "arguments": {"action": "done"}}}]
+        }}]});
+        let turn = parse_reply(&reply).unwrap();
+        assert_eq!(turn.text, "ab");
+        assert_eq!(turn.tool_calls[0].id, "call_0");
+        assert_eq!(turn.tool_calls[0].arguments, json!({"action": "done"}));
+    }
+
+    #[test]
+    fn malformed_arguments_survive_as_a_string() {
+        let reply = json!({"choices": [{"message": {
+            "tool_calls": [{"id": "x", "function": {"name": "computer", "arguments": "not json"}}]
+        }}]});
+        let turn = parse_reply(&reply).unwrap();
+        assert_eq!(turn.tool_calls[0].arguments, json!("not json"));
+    }
+
+    #[test]
+    fn errors_and_refusals() {
+        assert!(matches!(parse_reply(&json!({})), Err(LlmError::Protocol(_))));
+        assert!(matches!(parse_reply(&json!({"error": {"message": "boom"}})), Err(LlmError::Protocol(_))));
+        let refusal = json!({"choices": [{"message": {"content": null, "refusal": "no"}}]});
+        assert!(matches!(parse_reply(&refusal), Err(LlmError::Refused(_))));
+    }
+}

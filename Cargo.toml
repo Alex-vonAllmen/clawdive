@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/clawdive-core", "crates/clawdive"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+# Image decoding and encoding are far too slow unoptimised; this keeps debug
+# builds and the test suite usable.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true

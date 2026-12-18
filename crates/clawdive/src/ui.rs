@@ -1,0 +1,230 @@
+//! Talking to the user: progress lines, confirmations and questions.
+
+use clawdive_core::action::Step;
+use clawdive_core::policy::Reason;
+use std::io::{BufRead, IsTerminal, Write};
+use std::process::Command;
+
+/// Something to show the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Report {
+    /// A step is about to run.
+    Step {
+        /// 1-based step number.
+        number: u32,
+        /// The step limit.
+        max: u32,
+        /// The model's note, if it gave one.
+        note: Option<String>,
+        /// One-line description of the action.
+        action: String,
+    },
+    /// The outcome of the step.
+    Result {
+        /// Whether it worked.
+        ok: bool,
+        /// What happened.
+        text: String,
+    },
+    /// Text the model wrote outside an action. Shown in verbose mode.
+    ModelText(String),
+    /// A status line.
+    Info(String),
+}
+
+/// How the agent reaches the user.
+pub trait Ui {
+    /// Asks whether an action may run. `false` declines it.
+    fn confirm(&mut self, step: &Step, reason: Reason) -> bool;
+    /// Asks the user a question. `None` means no answer.
+    fn ask(&mut self, question: &str) -> Option<String>;
+    /// Shows progress.
+    fn report(&mut self, report: &Report);
+}
+
+/// The command-line UI: progress on stderr, prompts in the terminal or in a
+/// macOS system dialog.
+pub struct TerminalUi {
+    /// Show model text and extra detail.
+    pub verbose: bool,
+    /// Use system dialogs for prompts (macOS only).
+    pub dialogs: bool,
+}
+
+impl TerminalUi {
+    fn read_line(prompt: &str) -> Option<String> {
+        if !std::io::stdin().is_terminal() {
+            return None;
+        }
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        match std::io::stdin().lock().read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line.trim().to_string()),
+        }
+    }
+}
+
+/// How a dialog ended.
+enum Dialog {
+    /// The dialog closed with this output.
+    Closed(String),
+    /// The user pressed the cancel button or Escape.
+    Cancelled,
+    /// The dialog could not be shown.
+    Unavailable(String),
+}
+
+/// AppleScript's error number for "user cancelled".
+const USER_CANCELLED: &str = "-128";
+
+/// Runs AppleScript with `message` passed as an argument, never spliced into
+/// the script, so text chosen by a model cannot change what the script does.
+fn osascript(script_lines: &[&str], message: &str) -> Dialog {
+    let mut command = Command::new("/usr/bin/osascript");
+    for line in script_lines {
+        command.arg("-e").arg(line);
+    }
+    match command.arg("--").arg(message).output() {
+        Ok(output) if output.status.success() => {
+            Dialog::Closed(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n').to_string())
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if stderr.contains(USER_CANCELLED) {
+                Dialog::Cancelled
+            } else {
+                Dialog::Unavailable(stderr)
+            }
+        }
+        Err(error) => Dialog::Unavailable(error.to_string()),
+    }
+}
+
+/// `Some(answer)` if the dialog was shown, `None` if it could not be.
+fn dialog_confirm(message: &str) -> Option<bool> {
+    let dialog = osascript(
+        &[
+            "on run argv",
+            // Bring the dialog in front of the app the agent is driving.
+            "try",
+            "activate",
+            "end try",
+            "display dialog (item 1 of argv) with title \"ClawDive\" buttons {\"Deny\", \"Allow\"} \
+             default button \"Deny\" cancel button \"Deny\" with icon caution giving up after 300",
+            "end run",
+        ],
+        message,
+    );
+    match dialog {
+        // Only an explicit Allow approves. A timeout reports "gave up:true"
+        // with an empty button, which declines.
+        Dialog::Closed(text) => Some(text.contains("button returned:Allow")),
+        Dialog::Cancelled => Some(false),
+        Dialog::Unavailable(error) => {
+            eprintln!("  could not show a dialog ({error}); asking here instead");
+            None
+        }
+    }
+}
+
+/// `Some(answer)` if the dialog was shown, `None` if it could not be.
+fn dialog_ask(question: &str) -> Option<Option<String>> {
+    let dialog = osascript(
+        &[
+            "on run argv",
+            "try",
+            "activate",
+            "end try",
+            "display dialog (item 1 of argv) with title \"ClawDive\" default answer \"\" \
+             buttons {\"Skip\", \"OK\"} default button \"OK\" cancel button \"Skip\"",
+            "end run",
+        ],
+        question,
+    );
+    match dialog {
+        Dialog::Closed(text) => Some(parse_dialog_answer(&text)),
+        Dialog::Cancelled => Some(None),
+        Dialog::Unavailable(error) => {
+            eprintln!("  could not show a dialog ({error}); asking here instead");
+            None
+        }
+    }
+}
+
+/// Extracts the answer from `button returned:OK, text returned:<answer>`.
+fn parse_dialog_answer(reply: &str) -> Option<String> {
+    let (_, answer) = reply.split_once("text returned:")?;
+    Some(answer.to_string())
+}
+
+impl Ui for TerminalUi {
+    fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
+        let action = step.action.describe();
+        let note = step.note.as_deref().map(|note| format!("\n\nThe model says: {note}")).unwrap_or_default();
+        if self.dialogs && cfg!(target_os = "macos") {
+            let message = format!("Allow this action?\n\n{action}\n\nAsked because {reason}.{note}");
+            if let Some(answer) = dialog_confirm(&message) {
+                return answer;
+            }
+        }
+        eprintln!("  needs approval: {reason}");
+        match Self::read_line("  allow? [y/N] ") {
+            Some(answer) => matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"),
+            None => {
+                eprintln!("  no terminal to ask on; declining");
+                false
+            }
+        }
+    }
+
+    fn ask(&mut self, question: &str) -> Option<String> {
+        if self.dialogs && cfg!(target_os = "macos") {
+            if let Some(answer) = dialog_ask(question) {
+                return answer;
+            }
+        }
+        eprintln!("  the model asks: {question}");
+        Self::read_line("  answer (empty to skip): ").filter(|answer| !answer.is_empty())
+    }
+
+    fn report(&mut self, report: &Report) {
+        match report {
+            Report::Step { number, max, note, action } => {
+                eprintln!("[{number}/{max}] {action}");
+                if let Some(note) = note {
+                    eprintln!("  {note}");
+                }
+            }
+            Report::Result { ok: true, text } => {
+                if self.verbose {
+                    eprintln!("  ok: {text}");
+                }
+            }
+            Report::Result { ok: false, text } => eprintln!("  failed: {text}"),
+            Report::ModelText(text) => {
+                if self.verbose && !text.trim().is_empty() {
+                    eprintln!("  model: {}", text.trim());
+                }
+            }
+            Report::Info(text) => eprintln!("{text}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_answers() {
+        assert_eq!(parse_dialog_answer("button returned:OK, text returned:hello"), Some("hello".into()));
+        assert_eq!(parse_dialog_answer("button returned:OK, text returned:"), Some(String::new()));
+        assert_eq!(
+            parse_dialog_answer("button returned:OK, text returned:a, text returned:b"),
+            Some("a, text returned:b".into())
+        );
+        assert_eq!(parse_dialog_answer("button returned:Skip"), None);
+    }
+}

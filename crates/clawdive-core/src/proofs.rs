@@ -1,0 +1,220 @@
+//! Kani proof harnesses. Run with `cargo kani -p clawdive-core`.
+//!
+//! Each harness states a property over *all* inputs in its stated range and
+//! the model checker either proves it or returns a counterexample. They cover
+//! the gate, the token, coordinate mapping and the step budget. They do not
+//! cover string handling (JSON, key names, shell patterns), which is tested
+//! with unit and property tests instead.
+
+use crate::action::{Action, Button, ModelPoint, Step};
+use crate::budget::Budget;
+use crate::geometry::{in_stop_corner, map_point, CoordSpace, Size};
+use crate::policy::{authorize, decide, Authorization, ConfirmMode, Decision, Reason, Risk};
+
+fn any_mode() -> ConfirmMode {
+    match kani::any::<u8>() % 3 {
+        0 => ConfirmMode::Always,
+        1 => ConfirmMode::Risky,
+        _ => ConfirmMode::Never,
+    }
+}
+
+fn any_reason() -> Reason {
+    match kani::any::<u8>() % 7 {
+        0 => Reason::DeclaredByModel,
+        1 => Reason::DeleteShortcut,
+        2 => Reason::SendShortcut,
+        3 => Reason::SessionShortcut,
+        4 => Reason::ShellCommand,
+        5 => Reason::LineBreak,
+        _ => Reason::EveryAction,
+    }
+}
+
+fn any_risk() -> Risk {
+    if kani::any() {
+        Risk::Routine
+    } else {
+        Risk::Consequential(any_reason())
+    }
+}
+
+fn any_answer() -> Option<bool> {
+    if kani::any() {
+        None
+    } else {
+        Some(kani::any())
+    }
+}
+
+/// Outside `Never` mode, a consequential desktop action executes only after
+/// the user said yes.
+#[kani::proof]
+fn consequential_needs_a_yes() {
+    let mode = any_mode();
+    let risk = any_risk();
+    let answer = any_answer();
+    let decision = decide(mode, risk, true, answer);
+    if decision == Decision::Execute && mode != ConfirmMode::Never && matches!(risk, Risk::Consequential(_)) {
+        assert!(answer == Some(true));
+    }
+}
+
+/// In `Always` mode, every desktop action executes only after a yes.
+#[kani::proof]
+fn always_mode_needs_a_yes_for_everything() {
+    let risk = any_risk();
+    let answer = any_answer();
+    if decide(ConfirmMode::Always, risk, true, answer) == Decision::Execute {
+        assert!(answer == Some(true));
+    }
+}
+
+/// A no is final: no mode, risk or reason turns `Some(false)` into `Execute`
+/// for an action the gate would have asked about.
+#[kani::proof]
+fn a_no_is_never_overridden() {
+    let mode = any_mode();
+    let risk = any_risk();
+    if matches!(decide(mode, risk, true, None), Decision::Ask(_)) {
+        assert!(decide(mode, risk, true, Some(false)) == Decision::Decline);
+        assert!(decide(mode, risk, true, Some(true)) == Decision::Execute);
+    }
+}
+
+/// The gate never declines on its own, and never asks twice.
+#[kani::proof]
+fn gate_is_well_formed() {
+    let mode = any_mode();
+    let risk = any_risk();
+    let touches: bool = kani::any();
+    assert!(decide(mode, risk, touches, None) != Decision::Decline);
+    let answer: bool = kani::any();
+    assert!(!matches!(decide(mode, risk, touches, Some(answer)), Decision::Ask(_)));
+    if !touches {
+        assert!(decide(mode, risk, touches, any_answer()) == Decision::Execute);
+    }
+}
+
+/// Checks `authorize` end to end for one action: the user is asked exactly
+/// when the mode and the model's declaration require it, a token is issued
+/// only after a yes, and a no never yields a token.
+///
+/// The action's variant is fixed by the caller, so the model checker does
+/// not explore the string-parsing code that only key and text actions reach.
+fn check_token(action: Action) {
+    let mode = any_mode();
+    let declared: bool = kani::any();
+    let reply: bool = kani::any();
+    let step = Step { action, declared_consequential: declared, note: None };
+
+    let mut asked: u8 = 0;
+    let result = authorize(mode, step, |_, _| {
+        asked += 1;
+        reply
+    });
+
+    assert!(asked <= 1);
+    let must_ask = match mode {
+        ConfirmMode::Always => true,
+        ConfirmMode::Risky => declared,
+        ConfirmMode::Never => false,
+    };
+    assert!((asked == 1) == must_ask);
+    match result {
+        Authorization::Approved(_) => assert!(!must_ask || reply),
+        Authorization::Declined(_) => assert!(must_ask && !reply),
+    }
+}
+
+fn any_point() -> ModelPoint {
+    ModelPoint { x: kani::any(), y: kani::any() }
+}
+
+/// The token rule for every click.
+#[kani::proof]
+fn token_requires_approval_for_clicks() {
+    let button = match kani::any::<u8>() % 3 {
+        0 => Button::Left,
+        1 => Button::Right,
+        _ => Button::Middle,
+    };
+    let count: u8 = kani::any();
+    kani::assume((1..=3).contains(&count));
+    check_token(Action::Click { at: any_point(), button, count });
+}
+
+/// The token rule for every pointer move.
+#[kani::proof]
+fn token_requires_approval_for_moves() {
+    check_token(Action::Move { at: any_point() });
+}
+
+/// The token rule for every drag.
+#[kani::proof]
+fn token_requires_approval_for_drags() {
+    check_token(Action::Drag { from: any_point(), to: any_point() });
+}
+
+/// The token rule for every scroll.
+#[kani::proof]
+fn token_requires_approval_for_scrolls() {
+    check_token(Action::Scroll { at: any_point(), dx: kani::any(), dy: kani::any() });
+}
+
+/// Whatever coordinates a model writes, and whatever the image and screen
+/// sizes, the mapped point is on the screen.
+#[kani::proof]
+fn mapped_point_is_on_screen() {
+    let point = ModelPoint { x: kani::any(), y: kani::any() };
+    let image = Size { w: kani::any(), h: kani::any() };
+    let screen = Size { w: kani::any(), h: kani::any() };
+    kani::assume(screen.w >= 1 && screen.h >= 1);
+    let space = if kani::any() { CoordSpace::ImagePixels } else { CoordSpace::Normalized1000 };
+
+    let mapped = map_point(space, point, image, screen);
+    assert!(mapped.x < screen.w);
+    assert!(mapped.y < screen.h);
+}
+
+/// Mapping never panics or overflows, even for degenerate sizes.
+#[kani::proof]
+fn mapping_is_total() {
+    let point = ModelPoint { x: kani::any(), y: kani::any() };
+    let image = Size { w: kani::any(), h: kani::any() };
+    let screen = Size { w: kani::any(), h: kani::any() };
+    let space = if kani::any() { CoordSpace::ImagePixels } else { CoordSpace::Normalized1000 };
+    let _ = map_point(space, point, image, screen);
+    let _ = in_stop_corner(kani::any(), kani::any(), kani::any());
+}
+
+/// A budget of `max` steps yields exactly `max` ticks, numbered 1..=max.
+#[kani::proof]
+#[kani::unwind(10)]
+fn budget_is_never_exceeded() {
+    let max: u32 = kani::any();
+    kani::assume(max <= 8);
+    let mut budget = Budget::new(max);
+    let mut granted: u32 = 0;
+    for _ in 0..9u32 {
+        match budget.tick() {
+            Ok(step) => {
+                granted += 1;
+                assert!(step == granted);
+            }
+            Err(_) => assert!(budget.used() == max),
+        }
+        assert!(budget.used() <= budget.max());
+    }
+    assert!(granted == max);
+}
+
+/// The counter itself cannot overflow or exceed its maximum for any `max`.
+#[kani::proof]
+fn budget_tick_is_safe_for_any_state() {
+    let max: u32 = kani::any();
+    let mut budget = Budget::new(max);
+    let first = budget.tick();
+    assert!(first.is_ok() == (max > 0));
+    assert!(budget.used() <= budget.max());
+}

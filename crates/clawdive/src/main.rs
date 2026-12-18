@@ -1,0 +1,465 @@
+//! The `clawdive` command line.
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use clawdive::agent::{Agent, Outcome, RunOptions};
+use clawdive::config::{self, Config, Confirm, ConfirmUi, Coordinates, Preset, Provider, ToolMode};
+use clawdive::desktop::{self, mock::MockDesktop, Desktop};
+use clawdive::llm::{self, Part, Request, Turn};
+use clawdive::ui::{Report, TerminalUi, Ui};
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(name = "clawdive", version, about = "A desktop agent for macOS that works with any model.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Carry out one task.
+    Run {
+        /// The task, in plain language.
+        #[arg(required = true)]
+        task: Vec<String>,
+        #[command(flatten)]
+        settings: Settings,
+        #[command(flatten)]
+        run: RunFlags,
+    },
+    /// Carry out tasks one after another, read from the terminal.
+    Chat {
+        #[command(flatten)]
+        settings: Settings,
+        #[command(flatten)]
+        run: RunFlags,
+    },
+    /// Check permissions, the screenshot pipeline and the model connection.
+    Doctor {
+        #[command(flatten)]
+        settings: Settings,
+    },
+    /// Write a config file for a preset.
+    Init {
+        /// Which service to configure.
+        #[arg(long, value_enum)]
+        preset: Preset,
+        /// Where to write it. Defaults to ~/.config/clawdive/config.toml.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Overwrite an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the configuration after applying the file and flags.
+    Config {
+        #[command(flatten)]
+        settings: Settings,
+    },
+}
+
+/// Flags that choose and adjust the configuration.
+#[derive(Args, Default)]
+struct Settings {
+    /// Config file to read instead of ~/.config/clawdive/config.toml.
+    #[arg(long, env = "CLAWDIVE_CONFIG")]
+    config: Option<PathBuf>,
+    /// Start from a preset's model settings instead of the file's.
+    #[arg(long, value_enum)]
+    preset: Option<Preset>,
+    /// Wire protocol of the model server.
+    #[arg(long, value_enum)]
+    provider: Option<Provider>,
+    /// API root of the model server.
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Model identifier.
+    #[arg(long)]
+    model: Option<String>,
+    /// Environment variable that holds the API key.
+    #[arg(long)]
+    api_key_env: Option<String>,
+    /// How the model is asked for actions.
+    #[arg(long, value_enum)]
+    tool_mode: Option<ToolMode>,
+    /// Coordinate system the model answers in.
+    #[arg(long, value_enum)]
+    coordinates: Option<Coordinates>,
+    /// Send only this many most-recent screenshots.
+    #[arg(long)]
+    keep_images: Option<usize>,
+    /// Most steps in one run.
+    #[arg(long)]
+    max_steps: Option<u32>,
+    /// When to ask before acting.
+    #[arg(long, value_enum)]
+    confirm: Option<Confirm>,
+    /// Where confirmation prompts appear.
+    #[arg(long, value_enum)]
+    confirm_ui: Option<ConfirmUi>,
+}
+
+/// Flags for a single run.
+#[derive(Args, Default)]
+struct RunFlags {
+    /// Ask the model and show its actions, but do not execute them.
+    #[arg(long)]
+    dry_run: bool,
+    /// Seconds to wait before starting, to switch to another app.
+    #[arg(long, default_value_t = 0)]
+    delay: u64,
+    /// Save every screenshot and a step log to this directory.
+    #[arg(long)]
+    trace_dir: Option<PathBuf>,
+    /// Show the model's text and step results.
+    #[arg(short, long)]
+    verbose: bool,
+}
+
+impl Settings {
+    /// Builds the configuration: defaults, then the file, then flags.
+    fn resolve(&self) -> Result<Config> {
+        let mut config = match &self.config {
+            Some(path) => Config::load(path)?,
+            None => match config::default_path() {
+                Some(path) if path.exists() => Config::load(&path)?,
+                _ => Config::default(),
+            },
+        };
+        if let Some(preset) = self.preset {
+            config.model = preset.model_config();
+        }
+        let m = &mut config.model;
+        if let Some(provider) = self.provider {
+            m.provider = provider;
+        }
+        if let Some(base_url) = &self.base_url {
+            m.base_url = base_url.clone();
+        }
+        if let Some(model) = &self.model {
+            m.model = model.clone();
+        }
+        if let Some(variable) = &self.api_key_env {
+            m.api_key_env = variable.clone();
+        }
+        if let Some(tool_mode) = self.tool_mode {
+            m.tool_mode = tool_mode;
+        }
+        if let Some(coordinates) = self.coordinates {
+            m.coordinates = coordinates;
+        }
+        if let Some(keep) = self.keep_images {
+            m.keep_images = Some(keep);
+        }
+        if let Some(max_steps) = self.max_steps {
+            config.agent.max_steps = max_steps;
+        }
+        if let Some(confirm) = self.confirm {
+            config.agent.confirm = confirm;
+        }
+        if let Some(confirm_ui) = self.confirm_ui {
+            config.agent.confirm_ui = confirm_ui;
+        }
+        Ok(config)
+    }
+}
+
+fn use_mock_desktop() -> bool {
+    std::env::var("CLAWDIVE_MOCK_DESKTOP").is_ok_and(|value| value == "1")
+}
+
+fn open_desktop() -> Result<Box<dyn Desktop>> {
+    if use_mock_desktop() {
+        return Ok(Box::new(MockDesktop::new()));
+    }
+    desktop::native()
+}
+
+/// Checks the macOS permissions a run needs and explains how to grant them.
+#[cfg(target_os = "macos")]
+fn check_permissions(needs_input: bool) -> Result<()> {
+    use clawdive::desktop::macos;
+    if use_mock_desktop() {
+        return Ok(());
+    }
+    if !macos::screen_recording_granted() {
+        macos::request_screen_recording();
+        bail!(
+            "Screen Recording is not granted. Enable it for the app that runs clawdive (your \
+             terminal) in System Settings > Privacy & Security > Screen Recording, then restart \
+             that app"
+        );
+    }
+    if needs_input && !macos::accessibility_granted() {
+        bail!(
+            "Accessibility is not granted, so mouse and keyboard events would be ignored. Enable it \
+             for the app that runs clawdive (your terminal) in System Settings > Privacy & Security > \
+             Accessibility. Use --dry-run to try clawdive without it"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn check_permissions(_needs_input: bool) -> Result<()> {
+    Ok(())
+}
+
+fn exit_code(outcome: &Outcome) -> ExitCode {
+    match outcome {
+        Outcome::Done { .. } => ExitCode::SUCCESS,
+        Outcome::Failed { .. } => ExitCode::from(1),
+        Outcome::StepLimit { .. } => ExitCode::from(2),
+        Outcome::Stopped { .. } => ExitCode::from(130),
+    }
+}
+
+fn print_outcome(outcome: &Outcome) {
+    match outcome {
+        Outcome::Done { summary, steps } => {
+            eprintln!("finished in {steps} step(s)");
+            if !summary.is_empty() {
+                println!("{summary}");
+            }
+        }
+        Outcome::StepLimit { steps } => {
+            eprintln!("stopped: reached the limit of {steps} steps (raise it with --max-steps)");
+        }
+        Outcome::Stopped { reason, steps } => eprintln!("stopped after {steps} step(s): {reason}"),
+        Outcome::Failed { error, steps } => eprintln!("failed after {steps} step(s): {error}"),
+    }
+}
+
+fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> Result<Outcome> {
+    let model = llm::build(&config.model)?;
+    let mut desktop = open_desktop()?;
+    let mut ui = TerminalUi { verbose: flags.verbose, dialogs: config.agent.confirm_ui == ConfirmUi::Dialog };
+
+    ui.report(&Report::Info(format!("model: {}", model.describe())));
+    if flags.dry_run {
+        ui.report(&Report::Info("dry run: actions are shown but not executed".into()));
+    }
+    if config.agent.confirm == Confirm::Never {
+        ui.report(&Report::Info("confirmation is off: every action runs without asking".into()));
+    }
+    if config.agent.stop_corner && !use_mock_desktop() {
+        ui.report(&Report::Info(
+            "to stop: move the pointer into the top-left corner, or press Ctrl-C here".into(),
+        ));
+    }
+    if countdown {
+        for remaining in (1..=flags.delay).rev() {
+            eprint!("\rstarting in {remaining}s ");
+            let _ = std::io::stderr().flush();
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if flags.delay > 0 {
+            eprintln!("\rstarting now      ");
+        }
+    }
+
+    let mut agent = Agent {
+        model: model.as_ref(),
+        desktop: desktop.as_mut(),
+        ui: &mut ui,
+        config,
+        options: RunOptions { dry_run: flags.dry_run, trace_dir: flags.trace_dir.clone() },
+    };
+    Ok(agent.run(task))
+}
+
+fn command_run(settings: &Settings, flags: &RunFlags, task: &[String]) -> Result<ExitCode> {
+    let config = settings.resolve()?;
+    config.validate()?;
+    check_permissions(!flags.dry_run)?;
+    let outcome = run_task(&config, flags, &task.join(" "), true)?;
+    print_outcome(&outcome);
+    Ok(exit_code(&outcome))
+}
+
+fn command_chat(settings: &Settings, flags: &RunFlags) -> Result<ExitCode> {
+    let config = settings.resolve()?;
+    config.validate()?;
+    check_permissions(!flags.dry_run)?;
+    let interactive = std::io::stdin().is_terminal();
+    if interactive {
+        eprintln!("Type a task and press Return. An empty line or \"exit\" quits.");
+    }
+    let stdin = std::io::stdin();
+    loop {
+        if interactive {
+            eprint!("task> ");
+            let _ = std::io::stderr().flush();
+        }
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).context("reading the task")? == 0 {
+            break;
+        }
+        let task = line.trim();
+        if task.is_empty() || matches!(task, "exit" | "quit") {
+            break;
+        }
+        let outcome = run_task(&config, flags, task, true)?;
+        print_outcome(&outcome);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn command_init(preset: Preset, path: Option<PathBuf>, force: bool) -> Result<ExitCode> {
+    let path = match path.or_else(config::default_path) {
+        Some(path) => path,
+        None => bail!("cannot tell where the config file goes: HOME is not set. Pass --path"),
+    };
+    if path.exists() && !force {
+        bail!("{} already exists. Pass --force to overwrite it", path.display());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    std::fs::write(&path, Config::template(preset)).with_context(|| format!("writing {}", path.display()))?;
+    println!("wrote {}", path.display());
+    let model = preset.model_config();
+    if model.model.is_empty() {
+        println!("next: open it and set `model` to a vision-capable model on that server");
+    }
+    if !model.api_key_env.is_empty() {
+        println!("next: export {} with your API key", model.api_key_env);
+    }
+    println!("then: clawdive doctor");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn command_config(settings: &Settings) -> Result<ExitCode> {
+    let config = settings.resolve()?;
+    print!("{}", toml::to_string_pretty(&config).context("serialising the configuration")?);
+    if let Err(error) = config.validate() {
+        eprintln!("\nnot usable yet: {error}");
+        return Ok(ExitCode::from(1));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Runs each check, prints a line per check, and fails if any failed.
+fn command_doctor(settings: &Settings) -> Result<ExitCode> {
+    let mut failures = 0u32;
+    let mut check = |name: &str, result: Result<String>| match result {
+        Ok(detail) => println!("ok    {name}: {detail}"),
+        Err(error) => {
+            failures += 1;
+            println!("FAIL  {name}: {error:#}");
+        }
+    };
+
+    check(
+        "platform",
+        if cfg!(target_os = "macos") {
+            Ok("macOS".into())
+        } else if use_mock_desktop() {
+            Ok("not macOS; using the mock desktop".into())
+        } else {
+            Err(anyhow::anyhow!("clawdive controls macOS only"))
+        },
+    );
+
+    let config = settings.resolve();
+    let config = match config {
+        Ok(config) => {
+            check(
+                "config",
+                config.validate().map(|()| format!("{} ({})", config.model.model, config.model.base_url)),
+            );
+            Some(config)
+        }
+        Err(error) => {
+            check("config", Err(error));
+            None
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    if !use_mock_desktop() {
+        use clawdive::desktop::macos;
+        check(
+            "screen recording",
+            if macos::screen_recording_granted() {
+                Ok("granted".into())
+            } else {
+                macos::request_screen_recording();
+                Err(anyhow::anyhow!(
+                    "not granted. Enable your terminal in System Settings > Privacy & Security > \
+                     Screen Recording, then restart it"
+                ))
+            },
+        );
+        check(
+            "accessibility",
+            if macos::accessibility_granted() {
+                Ok("granted".into())
+            } else {
+                Err(anyhow::anyhow!(
+                    "not granted. Enable your terminal in System Settings > Privacy & Security > \
+                     Accessibility"
+                ))
+            },
+        );
+    }
+
+    let screen_config = config.as_ref().map(|c| c.screen.clone()).unwrap_or_default();
+    check(
+        "screenshot",
+        open_desktop().and_then(|mut desktop| {
+            let capture = desktop.capture()?;
+            let shot = desktop::prepare(&capture, &screen_config)?;
+            Ok(format!(
+                "screen {}x{} points, sent as {}x{} JPEG ({} KB)",
+                shot.screen.w,
+                shot.screen.h,
+                shot.image.size.w,
+                shot.image.size.h,
+                shot.jpeg.len() / 1024
+            ))
+        }),
+    );
+
+    if let Some(config) = config.as_ref().filter(|c| c.validate().is_ok()) {
+        check(
+            "model",
+            llm::build(&config.model).and_then(|model| {
+                let turns = [Turn::User(vec![Part::Text("Reply with the single word: ready".into())])];
+                let request = Request { system: "You are a connection test.", turns: &turns, tools: &[] };
+                let reply = model.complete(&request)?;
+                Ok(format!("{} replied {:?}", model.describe(), reply.text.trim()))
+            }),
+        );
+    }
+
+    if failures == 0 {
+        println!("\nall checks passed");
+        Ok(ExitCode::SUCCESS)
+    } else {
+        println!("\n{failures} check(s) failed");
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match &cli.command {
+        Command::Run { task, settings, run } => command_run(settings, run, task),
+        Command::Chat { settings, run } => command_chat(settings, run),
+        Command::Doctor { settings } => command_doctor(settings),
+        Command::Init { preset, path, force } => command_init(*preset, path.clone(), *force),
+        Command::Config { settings } => command_config(settings),
+    };
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::from(1)
+        }
+    }
+}
