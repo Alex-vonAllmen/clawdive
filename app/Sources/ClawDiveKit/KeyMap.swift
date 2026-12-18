@@ -56,13 +56,13 @@ public enum KeyMap {
             for shift in [false, true] {
                 for code in UInt16(0)..<128 {
                     var deadKeyState: UInt32 = 0
-                    var length: UniCharCount = 0
+                    var length: Int = 0
                     var characters = [UniChar](repeating: 0, count: 4)
                     // 2 is Shift in the modifier format UCKeyTranslate takes.
                     let modifierState: UInt32 = shift ? 2 : 0
                     let status = UCKeyTranslate(
                         layout, code, UInt16(kUCKeyActionDisplay), modifierState, keyboardType,
-                        noDeadKeys, &deadKeyState, UniCharCount(characters.count), &length, &characters)
+                        noDeadKeys, &deadKeyState, characters.count, &length, &characters)
                     guard status == noErr, length == 1, let scalar = Unicode.Scalar(characters[0]) else { continue }
                     let character = Character(scalar)
                     if scalar.properties.generalCategory == .control || character == " " {

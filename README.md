@@ -57,6 +57,27 @@ macOS grants these to the app that launches ClawDive, usually your terminal, und
 
 Behind a corporate proxy, ClawDive follows `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. Model servers on this machine are always reached directly.
 
+## The Mac app (preview)
+
+There is also a menu-bar app that puts a task window on a keyboard shortcut, in place of the terminal. It runs the same engine underneath. It has been compiled and unit-tested in CI, and nothing more: treat it as untried.
+
+Build it (this also builds the engine and puts it inside the app):
+
+```bash
+scripts/build-app.sh
+```
+
+```bash
+open build/ClawDive.app
+```
+
+- **Shortcut.** Control-Option-Space opens the task window from any app. Type a task and press Return. Escape closes the window.
+- **Stopping.** Press Escape twice quickly, or choose Stop Task in the ClawDive menu.
+- **Permissions.** Grant Screen Recording and Accessibility to ClawDive itself, not to your terminal, then quit and reopen it. The menu's Check Permissions shows what is granted. Each rebuild changes the app's signature, and macOS then asks again, unless you sign with a stable identity (see the comment at the top of `scripts/build-app.sh`).
+- **API key.** An app started from Finder does not see variables set in a shell. Put the key in `~/.config/clawdive/env` as a `NAME=value` line, for example `ANTHROPIC_API_KEY=...`, and keep that file private (`chmod 600`). The rest of the configuration is the same `~/.config/clawdive/config.toml` the command line uses.
+
+Approval prompts are native Allow/Deny dialogs, and pasted text restores everything that was on the clipboard, including images and files.
+
 ## Models
 
 Two protocols cover nearly everything:
@@ -208,7 +229,7 @@ cargo kani -p clawdive-core
 See [ROADMAP.md](ROADMAP.md) for the intended end state, what comes next and what is open.
 
 - No voice input. Tasks are typed.
-- No graphical interface. It is a command-line tool with system dialogs for approval.
+- The graphical app is a first preview that has not been run on a Mac (see above). The command-line tool is the tested path.
 - Screenshots only. It does not read the accessibility tree, so it sees what a person sees and nothing more.
 - Main display only.
 - Replies are not streamed, and each model call carries a full screenshot. This is slower than a real-time agent that streams video and audio; the timing line after each run shows where the seconds go.

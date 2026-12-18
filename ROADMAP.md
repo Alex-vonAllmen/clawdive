@@ -93,7 +93,13 @@ Three real models used it as intended in a test against the live OpenRouter serv
 
 ### The app: shortcut, text window, voice
 
-Not started. It is a Swift app (see the decision below): a menu-bar process, a global shortcut, a floating text window, microphone capture and its own permission grants, plus signing so those grants survive updates. It drives the engine through the protocol in [docs/engine-protocol.md](docs/engine-protocol.md).
+A first version exists (see the decision below) with the shortcut and the text window. Still open:
+
+- It has not been run on a Mac.
+- Voice input is not started.
+- API keys are read from a plain file, `~/.config/clawdive/env`. They belong in the Keychain.
+- The app is signed ad hoc, so macOS asks for its permissions again after every rebuild. A stable signing identity and a notarised release would fix that.
+- There is no settings window; configuration is the same file the command line uses.
 
 ### A separate agent pointer
 
@@ -116,7 +122,7 @@ The end state is a Swift app for everything the user sees and every call into ma
 
 **Built so far:** the interface between the two. `clawdive engine` runs the agent as a child process of a host app and exchanges JSON lines with it ([docs/engine-protocol.md](docs/engine-protocol.md)). The engine decides and gates; the host captures the screen, performs approved actions and talks to the user. It is tested with a scripted host, including that a declined action is never sent to the host.
 
-**Not started:** the Swift app itself.
+**A first version of the Swift app** (`app/`): a menu-bar item, Control-Option-Space for a Spotlight-style task window, a status line that is left out of screenshots, native approval dialogs, in-process screen capture and input, and Escape twice to stop. It compiles and passes its unit tests on a macOS runner in CI. It has not been run on a Mac, so everything visual is untried.
 
 ### Streaming audio and video
 
