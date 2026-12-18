@@ -1,0 +1,378 @@
+import AppKit
+import Carbon.HIToolbox
+import ClawDiveKit
+
+/// The menu-bar app: owns the windows and relays between the user, the Mac
+/// and the Rust engine.
+///
+/// The engine decides what happens. This class acts on the desktop only when
+/// the engine sends a `perform` request, which it does only for an action
+/// that has passed its approval gate.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private let stateItem = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
+    private let stopItem = NSMenuItem(title: "Stop Task", action: #selector(stopTask), keyEquivalent: "")
+    private let composer = Composer()
+    private let overlay = StatusOverlay()
+    private var hotKey: HotKey?
+    private var escapeMonitor: Any?
+    private var lastEscape = Date.distantPast
+
+    private var engine: EngineProcess?
+    private var input: InputDriver?
+    /// Input events wait between one another, so they run off the main thread.
+    private let inputQueue = DispatchQueue(label: "clawdive.input")
+    private var taskRunning = false
+    private var engineReady = false
+
+    // MARK: Launch
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMenu()
+        input = InputDriver(layout: KeyMap.currentLayout())
+        composer.onSubmit = { [weak self] task in self?.start(task) }
+
+        // Control-Option-Space opens the task window from anywhere.
+        hotKey = HotKey(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+            self?.toggleComposer()
+        }
+        if hotKey == nil {
+            setState("The shortcut ⌃⌥Space is taken; use the menu")
+        }
+
+        // Escape twice in quick succession stops a running task.
+        escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.noteKeyDown(event)
+        }
+
+        checkPermissions()
+        startEngine()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        engine?.terminate()
+    }
+
+    private func buildMenu() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.title = "ClawDive"
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        stateItem.isEnabled = false
+        menu.addItem(stateItem)
+        menu.addItem(.separator())
+        let newTask = NSMenuItem(title: "New Task…  ⌃⌥Space", action: #selector(showComposer), keyEquivalent: "")
+        newTask.target = self
+        menu.addItem(newTask)
+        stopItem.target = self
+        stopItem.isEnabled = false
+        menu.addItem(stopItem)
+        menu.addItem(.separator())
+        let permissions = NSMenuItem(title: "Check Permissions…", action: #selector(showPermissions), keyEquivalent: "")
+        permissions.target = self
+        menu.addItem(permissions)
+        menu.addItem(NSMenuItem(title: "Quit ClawDive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        statusItem.menu = menu
+    }
+
+    private func setState(_ text: String) {
+        stateItem.title = text
+    }
+
+    // MARK: Permissions
+
+    private func checkPermissions() {
+        if !ScreenCapture.isPermitted {
+            ScreenCapture.requestPermission()
+        }
+        if !InputDriver.isTrusted {
+            // Shows the system prompt that leads to the Accessibility list.
+            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+    }
+
+    @objc private func showPermissions() {
+        let screen = ScreenCapture.isPermitted ? "granted" : "NOT granted"
+        let accessibility = InputDriver.isTrusted ? "granted" : "NOT granted"
+        let alert = NSAlert()
+        alert.messageText = "Permissions"
+        alert.informativeText = """
+            Screen Recording: \(screen)
+            Accessibility: \(accessibility)
+
+            Both are granted to ClawDive in System Settings › Privacy & Security. \
+            Quit and reopen ClawDive after changing them.
+            """
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Open Privacy Settings")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertSecondButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: Engine
+
+    /// Where the engine binary is: beside this executable in the app bundle,
+    /// then `CLAWDIVE_ENGINE`, then where `cargo install` puts it.
+    private func engineURL() -> URL? {
+        let manager = FileManager.default
+        var candidates: [URL] = []
+        if let bundled = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("clawdive-engine") {
+            candidates.append(bundled)
+        }
+        if let override = ProcessInfo.processInfo.environment["CLAWDIVE_ENGINE"], !override.isEmpty {
+            candidates.append(URL(fileURLWithPath: override))
+        }
+        candidates.append(manager.homeDirectoryForCurrentUser.appendingPathComponent(".cargo/bin/clawdive"))
+        return candidates.first { manager.isExecutableFile(atPath: $0.path) }
+    }
+
+    /// The environment for the engine: this app's own, plus `KEY=value`
+    /// lines from `~/.config/clawdive/env`. An app started from Finder does
+    /// not see variables set in a shell, so API keys can be put there.
+    private func engineEnvironment() -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/clawdive/env")
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return environment }
+        for line in text.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), let equals = trimmed.firstIndex(of: "=") else { continue }
+            var name = String(trimmed[..<equals]).trimmingCharacters(in: .whitespaces)
+            if name.hasPrefix("export ") {
+                name = String(name.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+            }
+            var value = String(trimmed[trimmed.index(after: equals)...]).trimmingCharacters(in: .whitespaces)
+            if value.count >= 2, let first = value.first, first == value.last, first == "\"" || first == "'" {
+                value = String(value.dropFirst().dropLast())
+            }
+            if !name.isEmpty {
+                environment[name] = value
+            }
+        }
+        return environment
+    }
+
+    private func startEngine() {
+        guard let url = engineURL() else {
+            setState("Engine not found")
+            report(problem: "The ClawDive engine was not found.",
+                   detail: "Install it with `cargo install`, or set CLAWDIVE_ENGINE to its path.")
+            return
+        }
+        let engine = EngineProcess(executable: url, arguments: ["engine"], environment: engineEnvironment())
+        engine.onMessage = { [weak self] message in self?.handle(message) }
+        engine.onExit = { [weak self] status in
+            guard let self else { return }
+            self.engineReady = false
+            self.finishTask()
+            if self.stateItem.title.hasPrefix("Engine problem") { return }
+            self.setState("Engine stopped (status \(status))")
+        }
+        do {
+            try engine.start()
+            self.engine = engine
+        } catch {
+            setState("Engine could not start")
+            report(problem: "The ClawDive engine could not be started.", detail: error.localizedDescription)
+        }
+    }
+
+    private func handle(_ message: JSONObject) {
+        guard let engine, let type = message["type"] as? String else { return }
+        switch type {
+        case "ready":
+            guard (message["protocol"] as? NSNumber)?.intValue == Wire.protocolVersion else {
+                setState("Engine problem: version mismatch")
+                report(problem: "The engine speaks a different protocol version.",
+                       detail: "Rebuild the app and the engine from the same source.")
+                engine.terminate()
+                return
+            }
+            engineReady = true
+            setState("Ready · \(message["model"] as? String ?? "model unknown")")
+
+        case "fatal":
+            let error = message["error"] as? String ?? "unknown error"
+            setState("Engine problem: see alert")
+            report(problem: "The engine could not start.", detail: error)
+
+        case "capture":
+            Task {
+                do {
+                    let capture = try await ScreenCapture.captureMainDisplay()
+                    engine.reply(to: message, [
+                        "ok": true,
+                        "image": capture.jpeg.base64EncodedString(),
+                        "screen": ["w": capture.screenWidth, "h": capture.screenHeight],
+                    ])
+                } catch {
+                    engine.reply(to: message, ["ok": false, "error": "screen capture failed: \(error.localizedDescription)"])
+                }
+            }
+
+        case "perform":
+            // The one place this app acts on the desktop.
+            guard let object = message["action"] as? JSONObject, let action = DesktopAction(object), let input else {
+                engine.reply(to: message, ["ok": false, "error": "the app does not understand this action"])
+                return
+            }
+            inputQueue.async {
+                do {
+                    try input.perform(action)
+                    engine.reply(to: message, ["ok": true])
+                } catch {
+                    engine.reply(to: message, ["ok": false, "error": error.localizedDescription])
+                }
+            }
+
+        case "confirm":
+            engine.reply(to: message, ["approved": confirm(message)])
+
+        case "ask":
+            let answer = ask(message["question"] as? String ?? "")
+            engine.reply(to: message, ["answer": answer ?? NSNull()])
+
+        case "step":
+            let number = (message["number"] as? NSNumber)?.intValue ?? 0
+            let action = message["action"] as? String ?? ""
+            overlay.show("\(number) · \(action)")
+
+        case "result":
+            if message["ok"] as? Bool == false {
+                overlay.show("Failed: \(message["text"] as? String ?? "")")
+            }
+
+        case "info":
+            overlay.show(message["text"] as? String ?? "", for: 8)
+
+        case "finished":
+            finishTask()
+            let text = message["text"] as? String ?? ""
+            let outcome = message["outcome"] as? String ?? ""
+            let prefix = outcome == "done" ? "Done" : outcome == "stopped" ? "Stopped" : "Did not finish"
+            overlay.show(text.isEmpty ? prefix : "\(prefix): \(text)", for: 12)
+            if let usage = message["usage"] as? JSONObject, let lines = usage["summary"] as? [String], let last = lines.last {
+                setState(last)
+            }
+
+        default:
+            // Event types added later are ignored, as the protocol asks.
+            break
+        }
+    }
+
+    // MARK: Tasks
+
+    @objc private func showComposer() {
+        composer.show()
+    }
+
+    private func toggleComposer() {
+        if composer.isVisible {
+            composer.hide()
+        } else {
+            composer.show()
+        }
+    }
+
+    private func start(_ task: String) {
+        guard let engine, engineReady else {
+            overlay.show("The engine is not running", for: 5)
+            return
+        }
+        guard !taskRunning else {
+            overlay.show("A task is already running. Press Esc twice to stop it.", for: 5)
+            return
+        }
+        taskRunning = true
+        stopItem.isEnabled = true
+        overlay.show("Starting…")
+        engine.send(["type": "run", "task": task])
+    }
+
+    private func finishTask() {
+        taskRunning = false
+        stopItem.isEnabled = false
+    }
+
+    @objc private func stopTask() {
+        guard taskRunning else { return }
+        overlay.show("Stopping…")
+        engine?.send(["type": "stop"])
+    }
+
+    private func noteKeyDown(_ event: NSEvent) {
+        guard taskRunning, event.keyCode == UInt16(kVK_Escape) else { return }
+        // Ignore Escape presses the agent itself made.
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == InputDriver.eventTag { return }
+        let now = Date()
+        if now.timeIntervalSince(lastEscape) < 0.6 {
+            stopTask()
+        }
+        lastEscape = now
+    }
+
+    // MARK: Talking to the user
+
+    /// Shows a modal alert in front of everything, then gives focus back to
+    /// the app that had it, so the agent's next action lands where it should.
+    private func runModal(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        let previous = NSWorkspace.shared.frontmostApplication
+        overlay.hide()
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if let previous, previous.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previous.activate(options: [])
+            // Let the switch happen before the engine sends the next action.
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        }
+        return response
+    }
+
+    /// Asks whether an action may run. Only a click on Allow approves; the
+    /// default button, Return and Escape all decline.
+    private func confirm(_ request: JSONObject) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Allow this action?"
+        var text = request["action"] as? String ?? ""
+        if let reason = request["reason"] as? String {
+            text += "\n\nAsked because \(reason)."
+        }
+        if let note = request["note"] as? String, !note.isEmpty {
+            text += "\n\nThe model says: \(note)"
+        }
+        alert.informativeText = text
+        alert.addButton(withTitle: "Deny")
+        alert.addButton(withTitle: "Allow")
+        return runModal(alert) == .alertSecondButtonReturn
+    }
+
+    private func ask(_ question: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = "ClawDive asks"
+        alert.informativeText = question
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        alert.accessoryView = field
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Skip")
+        alert.window.initialFirstResponder = field
+        guard runModal(alert) == .alertFirstButtonReturn else { return nil }
+        let answer = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return answer.isEmpty ? nil : answer
+    }
+
+    private func report(problem: String, detail: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = problem
+        alert.informativeText = detail
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+}

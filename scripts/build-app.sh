@@ -1,0 +1,43 @@
+#!/bin/bash
+# Builds ClawDive.app: the Swift app with the Rust engine inside it.
+#
+# macOS ties the Screen Recording and Accessibility grants to the app's
+# signature. With the default ad-hoc signature they must be granted again
+# after every rebuild. To keep them, sign with a stable identity:
+#   CLAWDIVE_SIGN_IDENTITY="Apple Development: you@example.com (TEAMID)" scripts/build-app.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+cargo build --release -p clawdive
+(cd app && swift build -c release)
+
+APP=build/ClawDive.app
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS"
+cp app/.build/release/ClawDive "$APP/Contents/MacOS/ClawDive"
+# Not named "clawdive": the default macOS file system ignores case, so it
+# would collide with the app's own executable.
+cp target/release/clawdive "$APP/Contents/MacOS/clawdive-engine"
+
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>dev.clawdive.app</string>
+    <key>CFBundleName</key><string>ClawDive</string>
+    <key>CFBundleDisplayName</key><string>ClawDive</string>
+    <key>CFBundleExecutable</key><string>ClawDive</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+
+codesign --force --sign "${CLAWDIVE_SIGN_IDENTITY:--}" "$APP/Contents/MacOS/clawdive-engine"
+codesign --force --sign "${CLAWDIVE_SIGN_IDENTITY:--}" "$APP"
+echo "built $APP"

@@ -27,6 +27,21 @@ jobs:
       - run: cargo test --all
       - run: cargo build --release
 
+  app:
+    name: Swift app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the app package
+        run: swift build
+        working-directory: app
+      - name: Test the app package
+        run: swift test
+        working-directory: app
+      - name: Assemble ClawDive.app
+        run: scripts/build-app.sh
+
   proofs:
     name: Kani proofs
     runs-on: ubuntu-latest
