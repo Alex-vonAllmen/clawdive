@@ -7,7 +7,7 @@
 //! Without Accessibility, posted events are silently dropped.
 
 use super::keymap;
-use super::{Desktop, Frame, RawCapture};
+use super::{Area, Desktop, Frame, RawCapture, Window};
 use crate::config::Typing;
 use anyhow::{anyhow, bail, Context, Result};
 use clawdive_core::action::{Action, Button};
@@ -17,6 +17,8 @@ use clawdive_core::keys::{Key, KeyCombo, Modifiers};
 use clawdive_core::policy::Approved;
 use core_foundation::base::{CFRelease, CFType, CFTypeRef, TCFType};
 use core_foundation::data::{CFData, CFDataRef};
+use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::access::ScreenCaptureAccess;
 use core_graphics::display::CGDisplay;
@@ -24,7 +26,11 @@ use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-use core_graphics::geometry::CGPoint;
+use core_graphics::geometry::{CGPoint, CGRect};
+use core_graphics::window::{
+    copy_window_info, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
+    kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowOwnerName,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Write;
@@ -84,6 +90,68 @@ fn ax_text(element: &CFType, name: &'static str) -> Option<String> {
     let text = ax_attribute(element, name)?.downcast::<CFString>()?.to_string();
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The windows on the screen, front to back, as the window server lists
+/// them. `None` if it gives no list.
+///
+/// No window is said to cover what is behind it: `screencapture` shows
+/// whatever is on the screen, and nothing here can vouch that a window in
+/// front of a private one is not see-through.
+fn window_list() -> Option<Vec<Window>> {
+    let list = copy_window_info(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID,
+    )?;
+    let mut windows = Vec::new();
+    for item in list.iter() {
+        let entry = *item;
+        if entry.is_null() {
+            continue;
+        }
+        // SAFETY: the list holds one dictionary per window, and each stays
+        // alive for as long as `list` does.
+        let entry: CFDictionary = unsafe { CFDictionary::wrap_under_get_rule(entry as CFDictionaryRef) };
+        let value = |key: CFStringRef| -> Option<CFType> {
+            let found = entry.find(key as *const c_void)?;
+            // SAFETY: a value held by a live dictionary is a live object.
+            Some(unsafe { CFType::wrap_under_get_rule(*found) })
+        };
+        // SAFETY: the keys are constants of the CoreGraphics framework.
+        let (owner, bounds, layer, alpha) = unsafe {
+            (value(kCGWindowOwnerName), value(kCGWindowBounds), value(kCGWindowLayer), value(kCGWindowAlpha))
+        };
+        // A window that is fully transparent shows nothing.
+        if alpha.and_then(|alpha| alpha.downcast::<CFNumber>()).and_then(|alpha| alpha.to_f64()) == Some(0.0)
+        {
+            continue;
+        }
+        let Some(app) = owner.and_then(|owner| owner.downcast::<CFString>()).map(|owner| owner.to_string())
+        else {
+            continue;
+        };
+        let Some(rect) = bounds
+            .and_then(|bounds| bounds.downcast::<CFDictionary>())
+            .and_then(|bounds| CGRect::from_dict_representation(&bounds))
+        else {
+            continue;
+        };
+        let layer = layer.and_then(|layer| layer.downcast::<CFNumber>()).and_then(|layer| layer.to_i64());
+        // Grown to whole points, so that nothing shows at an edge.
+        let (left, top) = (rect.origin.x.floor(), rect.origin.y.floor());
+        let (right, bottom) =
+            ((rect.origin.x + rect.size.width).ceil(), (rect.origin.y + rect.size.height).ceil());
+        if !(left.is_finite() && top.is_finite() && right > left && bottom > top) {
+            continue;
+        }
+        windows.push(Window {
+            app,
+            area: Area { x: left as i64, y: top as i64, w: (right - left) as u32, h: (bottom - top) as u32 },
+            covers: false,
+            ordinary: layer == Some(0),
+        });
+    }
+    Some(windows)
 }
 
 /// What an accessibility element says about itself.
@@ -576,6 +644,10 @@ impl Desktop for MacDesktop {
         ax_control_at(at)
     }
 
+    fn windows(&mut self) -> Option<Vec<Window>> {
+        window_list()
+    }
+
     fn pointer(&mut self) -> Option<(i64, i64)> {
         let event = CGEvent::new(Self::source().ok()?).ok()?;
         let location = event.location();
@@ -605,5 +677,30 @@ impl Desktop for MacDesktop {
             .stderr(Stdio::null())
             .status();
         sleep(Duration::from_millis(350));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // These two run the calls into macOS for real. They cannot check the
+    // answers, which depend on what is on the screen, only that an answer
+    // comes back.
+
+    #[test]
+    fn the_window_server_gives_a_list_of_windows() {
+        let windows = window_list();
+        assert!(windows.is_some(), "no window list");
+        for window in windows.unwrap() {
+            assert!(window.area.w > 0 && window.area.h > 0, "{window:?}");
+        }
+    }
+
+    #[test]
+    fn asking_what_is_under_the_pointer_comes_back_with_or_without_permission() {
+        // Without the Accessibility permission the answer is `None`.
+        let control = ax_control_at(ScreenPoint { x: 20, y: 20 });
+        assert!(control.is_none_or(|control| control.label.chars().count() < 10_000));
     }
 }

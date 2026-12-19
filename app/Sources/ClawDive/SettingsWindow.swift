@@ -19,6 +19,8 @@ final class SettingsModel: ObservableObject {
     @Published var savedTools: [ToolInfo] = []
     /// The user's own patterns as typed, one per line.
     @Published var patternsText = ""
+    /// The apps kept out of screenshots as typed, one per line.
+    @Published var privateAppsText = ""
     /// A new API key. Never read back from the file, only written to it.
     @Published var apiKey = ""
     @Published var message = ""
@@ -54,8 +56,15 @@ final class SettingsModel: ObservableObject {
             .filter { !$0.isEmpty }
     }
 
+    private var typedPrivateApps: [String] {
+        privateAppsText.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
     var changed: Bool {
         draft != saved || tools != savedTools || !apiKey.isEmpty || typedPatterns != saved.patterns
+            || typedPrivateApps != saved.privateApps
     }
 
     private func note(_ text: String, failed: Bool = false) {
@@ -87,6 +96,7 @@ final class SettingsModel: ObservableObject {
                 self.tools = tools
                 self.savedTools = tools
                 self.patternsText = snapshot.patterns.joined(separator: "\n")
+                self.privateAppsText = snapshot.privateApps.joined(separator: "\n")
                 self.apiKey = ""
                 if let problem = snapshot.problem {
                     self.note("These settings cannot be used yet: \(problem)", failed: true)
@@ -148,6 +158,7 @@ final class SettingsModel: ObservableObject {
         draft = saved
         tools = savedTools
         patternsText = saved.patterns.joined(separator: "\n")
+        privateAppsText = saved.privateApps.joined(separator: "\n")
         apiKey = ""
         note("")
     }
@@ -161,6 +172,7 @@ final class SettingsModel: ObservableObject {
         }
         stopRecording()
         draft.patterns = typedPatterns
+        draft.privateApps = typedPrivateApps
         let (draft, saved, tools, savedTools, apiKey, envFile) =
             (self.draft, self.saved, self.tools, self.savedTools, self.apiKey, self.envFile)
         busy = true
@@ -464,7 +476,20 @@ struct SettingsView: View {
                 Toggle("Blank secrets in what command-line tools print", isOn: $model.draft.redact)
                 hint("Before a tool's output is sent to the model, keys and tokens, private keys, passwords written "
                     + "as a name and a value, one-time codes and card numbers are replaced with a note. This goes "
-                    + "by shape: a secret written in a sentence is not caught, and screenshots are sent as they are.")
+                    + "by shape: a secret written in a sentence is not caught.")
+            }
+            Section("Apps kept out of screenshots, one per line") {
+                TextEditor(text: $model.privateAppsText)
+                    .frame(height: 110)
+                hint("By the name the app has in the Dock. Their windows are left out of every screenshot, and "
+                    + "ClawDive does not click into them, type into them or open them. Add a messenger or "
+                    + "anything else you keep private. Notification banners are not covered.")
+            }
+            Section {
+                Toggle("Black out secrets that show on the screen", isOn: $model.draft.redactScreen)
+                hint("The text in each screenshot is read on this Mac, and lines that hold a key, token, password "
+                    + "or card number are blacked out before the screenshot is sent. It goes by shape and reading "
+                    + "text from an image misreads now and then, so it cannot catch everything.")
             }
             Section("Also blank whatever matches these patterns, one per line") {
                 TextEditor(text: $model.patternsText)

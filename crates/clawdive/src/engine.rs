@@ -23,7 +23,7 @@ use crate::agent::{Agent, Outcome, RunOptions, Timings};
 use crate::approval::{notify_finished, ApprovalUi};
 use crate::config::{Config, Typing};
 use crate::desktop::keymap;
-use crate::desktop::{Desktop, Frame, RawCapture};
+use crate::desktop::{Area, Desktop, Frame, RawCapture, TextLine, Window};
 use crate::llm::pricing::{Cost, Totals};
 use crate::llm::Model;
 use crate::ui::{PendingConfirm, Report, Ui};
@@ -76,6 +76,10 @@ struct Host {
 /// before a click, so a slow answer is given up on: the click is then
 /// judged as it was before this check existed.
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the host gets to list the windows on the screen, or to read
+/// the text in its last capture. Both happen with every screenshot.
+const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Host {
     fn new(input: Box<dyn BufRead + Send>, output: Box<dyn Write>) -> Host {
@@ -289,11 +293,47 @@ pub fn wire_action(action: &Action, frame: &Frame, typing: Typing) -> Result<Val
 struct RemoteDesktop {
     host: Rc<RefCell<Host>>,
     typing: Typing,
+    /// The apps whose windows the host is asked to leave out of captures.
+    keep_out: Vec<String>,
+}
+
+/// An area as the host writes it: `x`, `y`, `w` and `h` in screen units.
+fn wire_area(value: &Value) -> Option<Area> {
+    let whole = |key: &str| value.get(key).and_then(Value::as_f64).filter(|n| n.is_finite());
+    let (x, y, w, h) = (whole("x")?, whole("y")?, whole("w")?, whole("h")?);
+    if w < 0.0 || h < 0.0 {
+        return None;
+    }
+    // Grown to whole units, so that nothing shows at an edge.
+    let (left, top) = (x.floor(), y.floor());
+    let (right, bottom) = ((x + w).ceil(), (y + h).ceil());
+    Some(Area { x: left as i64, y: top as i64, w: (right - left) as u32, h: (bottom - top) as u32 })
+}
+
+impl RemoteDesktop {
+    /// Sends an optional request, if the host said it answers it, and
+    /// returns the list its reply carries under `key`.
+    fn optional_list(&mut self, request: &str, key: &str) -> Option<Vec<Value>> {
+        let mut host = self.host.borrow_mut();
+        host.drain();
+        if !host.can.iter().any(|name| name == request) {
+            return None;
+        }
+        let reply = host.request(json!({"type": request}), LIST_TIMEOUT).ok()?;
+        if reply_error(&reply).is_some() {
+            return None;
+        }
+        reply.get(key).and_then(Value::as_array).cloned()
+    }
 }
 
 impl Desktop for RemoteDesktop {
     fn capture(&mut self) -> Result<RawCapture> {
-        let reply = self.host.borrow_mut().request(json!({"type": "capture"}), HOST_TIMEOUT)?;
+        let mut request = json!({"type": "capture"});
+        if !self.keep_out.is_empty() {
+            request["without_apps"] = json!(self.keep_out);
+        }
+        let reply = self.host.borrow_mut().request(request, HOST_TIMEOUT)?;
         if let Some(error) = reply_error(&reply) {
             bail!("the host could not capture the screen: {error}");
         }
@@ -324,6 +364,52 @@ impl Desktop for RemoteDesktop {
             Some(error) => Err(anyhow!("{error}")),
             None => Ok(()),
         }
+    }
+
+    fn keep_out(&mut self, apps: &[String]) {
+        self.keep_out = apps.to_vec();
+    }
+
+    fn windows(&mut self) -> Option<Vec<Window>> {
+        // A window the host describes badly makes the whole list unusable:
+        // leaving it out could leave a private window unblanked.
+        self.optional_list("windows", "windows")?
+            .iter()
+            .map(|window| {
+                Some(Window {
+                    app: window.get("app").and_then(Value::as_str)?.to_string(),
+                    area: wire_area(window)?,
+                    covers: window.get("covers").and_then(Value::as_bool).unwrap_or(false),
+                    ordinary: window.get("layer").and_then(Value::as_i64) == Some(0),
+                })
+            })
+            .collect()
+    }
+
+    fn read_text(&mut self) -> Result<Option<Vec<TextLine>>> {
+        {
+            let mut host = self.host.borrow_mut();
+            host.drain();
+            if !host.can.iter().any(|name| name == "read_text") {
+                return Ok(None);
+            }
+        }
+        // The host said it can read. If it does not manage to, the capture
+        // has not been checked, and the caller does not send it.
+        let lines = self
+            .optional_list("read_text", "lines")
+            .context("the host could not read the text in its capture")?;
+        lines
+            .iter()
+            .map(|line| {
+                Some(TextLine {
+                    text: line.get("text").and_then(Value::as_str)?.to_string(),
+                    area: wire_area(line)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Some)
+            .context("the host described a line of text without its place on the screen")
     }
 
     fn control_at(&mut self, at: ScreenPoint) -> Option<Control> {
@@ -544,7 +630,8 @@ pub fn serve(
                     continue;
                 }
                 host.borrow_mut().stop_requested = false;
-                let mut desktop = RemoteDesktop { host: host.clone(), typing: config.agent.typing };
+                let mut desktop =
+                    RemoteDesktop { host: host.clone(), typing: config.agent.typing, keep_out: Vec::new() };
                 let mut screen = RemoteUi { host: host.clone() };
                 // Every approval prompt goes through the approval interface,
                 // which delivers it to the host, the user's phone or both,

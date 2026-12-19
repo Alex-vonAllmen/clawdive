@@ -109,6 +109,10 @@ public struct SettingsSnapshot: Equatable {
 
     public var redact = true
     public var patterns: [String] = []
+    /// Apps whose windows are kept out of screenshots.
+    public var privateApps: [String] = []
+    /// Black out text on the screen that looks like a secret.
+    public var redactScreen = true
 
     public init() {}
 
@@ -155,6 +159,8 @@ public struct SettingsSnapshot: Equatable {
         let privacy = section("privacy")
         redact = (privacy["redact"] as? NSNumber)?.boolValue ?? redact
         patterns = privacy["patterns"] as? [String] ?? []
+        privateApps = privacy["private_apps"] as? [String] ?? []
+        redactScreen = (privacy["redact_screen"] as? NSNumber)?.boolValue ?? redactScreen
     }
 
     /// The preset with this name.
@@ -197,6 +203,8 @@ public struct SettingsSnapshot: Equatable {
         if timeoutSecs != old.timeoutSecs { set["approval.timeout_secs"] = timeoutSecs }
         if redact != old.redact { set["privacy.redact"] = redact }
         if patterns != old.patterns { set["privacy.patterns"] = patterns }
+        if privateApps != old.privateApps { set["privacy.private_apps"] = privateApps }
+        if redactScreen != old.redactScreen { set["privacy.redact_screen"] = redactScreen }
 
         if !set.isEmpty {
             guard let json = Wire.encode(set) else { return nil }

@@ -1,3 +1,5 @@
+import AppKit
+import CoreText
 import XCTest
 @testable import ClawDiveKit
 
@@ -203,7 +205,7 @@ final class SettingsTests: XCTestCase {
                     "app": {"shortcut": "ctrl+alt+c"},
                     "agent": {"confirm": "risky", "typing": "paste"},
                     "approval": {"ask": "screen", "timeout_secs": 300, "ntfy": {"server": "https://ntfy.sh", "topic": ""}},
-                    "privacy": {"redact": true, "patterns": []}}}
+                    "privacy": {"redact": true, "patterns": [], "private_apps": ["1Password", "Passwords"], "redact_screen": true}}}
         """#
 
     private func snapshot() throws -> SettingsSnapshot {
@@ -227,6 +229,8 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(settings.ask, "screen")
         XCTAssertEqual(settings.timeoutSecs, 300)
         XCTAssertTrue(settings.redact)
+        XCTAssertEqual(settings.privateApps, ["1Password", "Passwords"])
+        XCTAssertTrue(settings.redactScreen)
         XCTAssertNil(settings.problem)
         XCTAssertEqual(settings.presets.map(\.name), ["anthropic", "openai"])
         XCTAssertEqual(settings.preset("openai")?.apiKeyEnv, "OPENAI_API_KEY")
@@ -461,5 +465,109 @@ final class ShortcutTextTests: XCTestCase {
         }
         XCTAssertEqual(ControlInspector.pick(from: endless), ControlInfo(role: "AXGroup", label: "Delete"))
         XCTAssertLessThanOrEqual(asked, ControlInspector.levels)
+    }
+
+    // MARK: Private apps and text on the screen
+
+    func testPrivacySettingsAreSavedOnlyWhenChanged() throws {
+        let saved = try snapshot()
+        var draft = saved
+        draft.privateApps = ["1Password", "Passwords", "Signal"]
+        draft.redactScreen = false
+        let set = try changes(draft.arguments(changingFrom: saved))
+        XCTAssertEqual(set.keys.sorted(), ["privacy.private_apps", "privacy.redact_screen"])
+        XCTAssertEqual(set["privacy.private_apps"] as? [String], ["1Password", "Passwords", "Signal"])
+        XCTAssertEqual(set["privacy.redact_screen"] as? Bool, false)
+    }
+
+    func testReadsTheWindowServersList() {
+        let raw: [[String: Any]] = [
+            // The menu bar: not an ordinary window.
+            ["kCGWindowOwnerName": "Window Server", "kCGWindowOwnerPID": 1, "kCGWindowLayer": 24, "kCGWindowAlpha": 1,
+             "kCGWindowBounds": ["X": 0, "Y": 0, "Width": 1512, "Height": 33]],
+            ["kCGWindowOwnerName": "Safari", "kCGWindowOwnerPID": 501, "kCGWindowLayer": 0, "kCGWindowAlpha": 1,
+             "kCGWindowBounds": ["X": 10.5, "Y": 40, "Width": 900, "Height": 700]],
+            // Half transparent: it does not hide what is behind it.
+            ["kCGWindowOwnerName": "Overlay", "kCGWindowOwnerPID": 502, "kCGWindowLayer": 0, "kCGWindowAlpha": 0.5,
+             "kCGWindowBounds": ["X": 0, "Y": 0, "Width": 1512, "Height": 982]],
+            ["kCGWindowOwnerName": "1Password", "kCGWindowOwnerPID": 503, "kCGWindowLayer": 0, "kCGWindowAlpha": 1,
+             "kCGWindowBounds": ["X": 600, "Y": 300, "Width": 400, "Height": 300]],
+            // This app's own overlay, an invisible window and a broken entry are left out.
+            ["kCGWindowOwnerName": "ClawDive", "kCGWindowOwnerPID": 999, "kCGWindowLayer": 25, "kCGWindowAlpha": 1,
+             "kCGWindowBounds": ["X": 0, "Y": 0, "Width": 300, "Height": 60]],
+            ["kCGWindowOwnerName": "Ghost", "kCGWindowOwnerPID": 504, "kCGWindowLayer": 0, "kCGWindowAlpha": 0,
+             "kCGWindowBounds": ["X": 0, "Y": 0, "Width": 300, "Height": 60]],
+            ["kCGWindowOwnerName": "Broken", "kCGWindowOwnerPID": 505],
+        ]
+        let windows = WindowList.parse(raw, ownPID: 999)
+        XCTAssertEqual(windows.map(\.app), ["Window Server", "Safari", "Overlay", "1Password"])
+        XCTAssertEqual(windows.map(\.covers), [false, true, false, true])
+        XCTAssertEqual(windows[1].x, 10.5)
+        XCTAssertEqual(windows[3].wire["layer"] as? Int, 0)
+        XCTAssertEqual(windows[3].wire["w"] as? Double, 400)
+        // The constants the real list is keyed by are the ones used above.
+        XCTAssertEqual(kCGWindowOwnerName as String, "kCGWindowOwnerName")
+        XCTAssertEqual(kCGWindowBounds as String, "kCGWindowBounds")
+        XCTAssertEqual(kCGWindowLayer as String, "kCGWindowLayer")
+        XCTAssertEqual(kCGWindowAlpha as String, "kCGWindowAlpha")
+        XCTAssertEqual(kCGWindowOwnerPID as String, "kCGWindowOwnerPID")
+
+        // Names are compared without regard to case or a trailing ".app".
+        XCTAssertTrue(WindowList.isPrivate("1password", among: ["1Password"]))
+        XCTAssertTrue(WindowList.isPrivate("Signal", among: ["signal.app "]))
+        XCTAssertFalse(WindowList.isPrivate("Signal Helper", among: ["Signal"]))
+        XCTAssertEqual(WindowList.privateProcesses(in: windows, names: ["1password", "Notes"]), [503])
+    }
+
+    func testTheWindowListCanBeReadOnThisMachine() {
+        // The real call, wherever the tests run. What is on the screen is
+        // not known; that a list comes back is.
+        XCTAssertNotNil(WindowList.onScreen())
+    }
+
+    func testALineOfTextIsPlacedFromTheTopLeftWithAMargin() {
+        // Vision measures from the bottom left, in fractions of the image.
+        let box = CGRect(x: 0.25, y: 0.5, width: 0.5, height: 0.1)
+        let line = TextReader.place("token: abc", box: box, screenWidth: 1000, screenHeight: 800)
+        XCTAssertEqual(line.text, "token: abc")
+        XCTAssertEqual(line.x, 247, accuracy: 0.001)
+        XCTAssertEqual(line.y, 317, accuracy: 0.001)
+        XCTAssertEqual(line.w, 506, accuracy: 0.001)
+        XCTAssertEqual(line.h, 86, accuracy: 0.001)
+        // At the edge of the screen the margin does not reach outside it.
+        let edge = TextReader.place("x", box: CGRect(x: 0, y: 0.95, width: 1, height: 0.05), screenWidth: 1000, screenHeight: 800)
+        XCTAssertEqual([edge.x, edge.y, edge.w], [0, 0, 1000])
+        XCTAssertEqual(edge.wire["text"] as? String, "x")
+    }
+
+    func testTextIsReadFromAnImageOnThisMachine() throws {
+        // A real run of the text reader, on an image drawn here: black
+        // letters on white, large enough to be unmistakable.
+        let (width, height) = (800, 200)
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let text = NSAttributedString(
+            string: "HELLO 12345",
+            attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 64, nil),
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1),
+            ])
+        let line = CTLineCreateWithAttributedString(text)
+        context.textPosition = CGPoint(x: 40, y: 70)
+        CTLineDraw(line, context)
+        let image = try XCTUnwrap(context.makeImage())
+
+        let lines = try TextReader.lines(in: image, screenWidth: width, screenHeight: height)
+        let read = lines.map(\.text).joined(separator: " ")
+        XCTAssertTrue(read.contains("HELLO"), read)
+        XCTAssertTrue(read.contains("12345"), read)
+        let first = try XCTUnwrap(lines.first)
+        // The text was drawn in the middle band of the image, from the left.
+        XCTAssertLessThan(first.x, 80)
+        XCTAssertGreaterThan(first.y, 20)
+        XCTAssertLessThan(first.y + first.h, 180)
     }
 }

@@ -993,6 +993,67 @@ fn command_doctor(settings: &Settings) -> Result<ExitCode> {
         }),
     );
 
+    // Private apps are blanked from the list of windows on the screen. If
+    // that list cannot be had, tasks stop before the first screenshot, so
+    // this is worth knowing before a task is started.
+    let private_apps = config
+        .as_ref()
+        .map(|c| c.privacy.private_apps.clone())
+        .unwrap_or_else(|| clawdive::config::PrivacyConfig::default().private_apps);
+    if !private_apps.is_empty() {
+        check(
+            "private apps",
+            open_desktop(Typing::Keys).and_then(|mut desktop| {
+                let windows = desktop.windows().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the list of windows on the screen cannot be read, so tasks that use the \
+                         screen will not start. Set private_apps = [] under [privacy] to do without"
+                    )
+                })?;
+                let guard = clawdive::screenguard::ScreenGuard::new(&clawdive::config::PrivacyConfig {
+                    private_apps: private_apps.clone(),
+                    ..Default::default()
+                })?;
+                let mut open: Vec<&str> = windows
+                    .iter()
+                    .filter(|window| guard.is_private(&window.app))
+                    .map(|window| window.app.as_str())
+                    .collect();
+                open.dedup();
+                Ok(match open.is_empty() {
+                    true => format!(
+                        "{} kept out of screenshots, none of them on the screen now",
+                        private_apps.len()
+                    ),
+                    false => format!(
+                        "{} kept out of screenshots; on the screen now and blanked: {}",
+                        private_apps.len(),
+                        open.join(", ")
+                    ),
+                })
+            }),
+        );
+    }
+
+    if config.as_ref().is_none_or(|c| c.privacy.redact_screen) {
+        check(
+            "secrets on the screen",
+            open_desktop(Typing::Keys).and_then(|mut desktop| {
+                desktop.capture()?;
+                Ok(match desktop.read_text()? {
+                    Some(lines) => {
+                        format!("text on the screen is read here and checked ({} lines now)", lines.len())
+                    }
+                    None => {
+                        "this desktop cannot read text in a screenshot, so secrets on the screen are sent as \
+                             they are; the Mac app can read it"
+                            .to_string()
+                    }
+                })
+            }),
+        );
+    }
+
     if let Some(config) = config.as_ref() {
         let tools = clawdive::commands::ToolBox::from_config(&config.tools);
         use clawdive::commands::CommandRunner;

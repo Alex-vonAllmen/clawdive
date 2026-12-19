@@ -478,12 +478,46 @@ pub struct PrivacyConfig {
     pub redact: bool,
     /// Further things to blank there, as regular expressions.
     pub patterns: Vec<String>,
+    /// Apps whose windows are blanked in every screenshot, and that the
+    /// agent does not click into, type into or open. By name, as the app
+    /// is called in the Dock.
+    pub private_apps: Vec<String>,
+    /// Blank text on the screen that looks like a secret, where the
+    /// desktop can read the text in a screenshot.
+    pub redact_screen: bool,
 }
+
+/// The apps kept private unless the user says otherwise: password managers,
+/// under the names macOS shows for them in English and German.
+pub const DEFAULT_PRIVATE_APPS: &[&str] = &[
+    "1Password",
+    "Bitwarden",
+    "Dashlane",
+    "Enpass",
+    "KeePassXC",
+    "Keychain Access",
+    "LastPass",
+    "Passwords",
+    "Passwörter",
+    "Proton Pass",
+    "Schlüsselbundverwaltung",
+];
 
 impl Default for PrivacyConfig {
     fn default() -> Self {
-        PrivacyConfig { redact: true, patterns: Vec::new() }
+        PrivacyConfig {
+            redact: true,
+            patterns: Vec::new(),
+            private_apps: DEFAULT_PRIVATE_APPS.iter().map(|app| (*app).to_string()).collect(),
+            redact_screen: true,
+        }
     }
+}
+
+/// A list of strings as it is written in a TOML file.
+fn toml_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("{item:?}")).collect();
+    format!("[{}]", quoted.join(", "))
 }
 
 /// The whole configuration.
@@ -635,6 +669,14 @@ impl Config {
         }
         if !(1..=100).contains(&self.screen.jpeg_quality) {
             bail!("screen.jpeg_quality must be between 1 and 100");
+        }
+        if self.privacy.private_apps.len() > 200 {
+            bail!("privacy.private_apps takes at most 200 entries");
+        }
+        for app in &self.privacy.private_apps {
+            if app.trim().is_empty() || app.chars().count() > 100 || app.chars().any(char::is_control) {
+                bail!("privacy.private_apps: {app:?} is not an app's name");
+            }
         }
         if self.agent.label_words.len() > 200 {
             bail!("agent.label_words takes at most 200 entries");
@@ -913,6 +955,15 @@ redact = true
 # Further things to blank, as regular expressions, for example an account
 # number: patterns = ['CH\d{{2}}(?: ?\d{{4}}){{4}} ?\d']
 patterns = []
+# Every step sends a screenshot to the model. The windows of these apps are
+# blanked in it, and ClawDive does not click into them, type into them or
+# open them. Names as in the Dock; add what you keep private, for example
+# "Signal" or "Messages". An empty list turns this off.
+private_apps = {private_apps}
+# Blank text on the screen that looks like a secret, by the same shapes as
+# above. Only the Mac app can read text in a screenshot; the command line
+# cannot, and sends the text as it is.
+redact_screen = true
 "#,
             base_url = m.base_url,
             api_key_env = m.api_key_env,
@@ -921,6 +972,7 @@ patterns = []
             max_edge = config.screen.max_edge,
             max_patches = config.screen.max_patches,
             jpeg_quality = config.screen.jpeg_quality,
+            private_apps = toml_list(&config.privacy.private_apps),
             settle_ms = config.screen.settle_ms,
             settle_max_ms = config.screen.settle_max_ms,
             max_steps = config.agent.max_steps,

@@ -5,13 +5,14 @@
 
 use crate::commands::CommandRunner;
 use crate::config::{Config, Settle, ToolMode};
-use crate::desktop::{prepare, prepare_look, Desktop, Frame, Shot};
+use crate::desktop::{prepare_look, Desktop, Frame, Shot};
 use crate::llm::pricing::{CallUsage, Totals};
 use crate::llm::{images_to_skip, AssistantTurn, Model, Part, Request, ToolResult, Turn};
 use crate::prompt;
+use crate::screenguard::{Guarded, ScreenGuard};
 use crate::settle::{Look, Verdict, Watch};
 use crate::ui::{Report, Ui};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clawdive_core::action::{Action, Step};
 use clawdive_core::batch::{self, Held, Kind};
 use clawdive_core::budget::Budget;
@@ -150,6 +151,13 @@ pub struct Agent<'a> {
     /// kept as long as nothing has happened since. It is the screenshot the
     /// model gets next, which saves capturing the same screen again.
     settled: Option<Look>,
+    /// What is kept out of screenshots: private apps and secrets.
+    guard: ScreenGuard,
+    /// What was kept out of the screenshot the model is looking at.
+    guarded: Guarded,
+    /// What the user was last told was kept back, so that the same line is
+    /// not repeated with every screenshot.
+    told: Option<String>,
 }
 
 /// How the command-line stage ended.
@@ -203,6 +211,16 @@ impl<'a> Agent<'a> {
         config: &'a Config,
         options: RunOptions,
     ) -> Agent<'a> {
+        // The configuration was validated when it was loaded, so the user's
+        // patterns compile; should they not, the built-in rules still apply.
+        let guard = ScreenGuard::new(&config.privacy)
+            .or_else(|_| {
+                let built_in =
+                    crate::config::PrivacyConfig { patterns: Vec::new(), ..config.privacy.clone() };
+                ScreenGuard::new(&built_in)
+            })
+            .expect("the built-in patterns are valid");
+        desktop.keep_out(guard.private_apps());
         Agent {
             model,
             desktop,
@@ -214,6 +232,9 @@ impl<'a> Agent<'a> {
             commander: None,
             runner: None,
             settled: None,
+            guard,
+            guarded: Guarded::default(),
+            told: None,
         }
     }
 
@@ -240,16 +261,112 @@ impl<'a> Agent<'a> {
     }
 
     fn shoot_untimed(&mut self, label: &str) -> Result<Shot> {
-        let shot = match self.settled.take() {
+        let look = match self.settled.take() {
             // The screen as it was when it settled, with nothing done since.
-            Some(look) => prepare_look(look, &self.config.screen)?,
-            None => prepare(&self.desktop.capture()?, &self.config.screen)?,
+            Some(look) => look,
+            None => Look::new(self.desktop.capture()?),
         };
+        // What must not leave this machine is found before the image is
+        // prepared for the model, and painted over in it.
+        let mut guarded = Guarded::default();
+        if self.guard.wants_windows() {
+            let windows = self.desktop.windows().ok_or_else(|| {
+                anyhow!(
+                    "this desktop cannot say where the windows of your private apps are, so no \
+                     screenshot is sent. Set private_apps = [] under [privacy] to do without that \
+                     protection"
+                )
+            })?;
+            self.guard.windows(&windows, look.raw.screen, &mut guarded);
+        }
+        if self.guard.wants_text() {
+            // A desktop that cannot read text sends the screenshot unread.
+            // One that can but failed has not checked it: it is not sent.
+            let lines = self.desktop.read_text().map_err(|error| {
+                anyhow!(
+                    "the text on the screen could not be checked for secrets, so no screenshot is \
+                     sent ({error:#}). Set redact_screen = false under [privacy] to do without that check"
+                )
+            })?;
+            if let Some(lines) = lines {
+                self.guard.text(&lines, &mut guarded);
+            }
+        }
+        let shot = prepare_look(look, &self.config.screen, &guarded.blank)?;
+        let kept = guarded.summary();
+        if kept.is_some() && kept != self.told {
+            self.ui.report(&Report::Info(format!(
+                "kept on this Mac, blanked in the screenshot: {}",
+                kept.as_deref().unwrap_or_default()
+            )));
+        }
+        self.told = kept;
+        self.guarded = guarded;
         if let Some(dir) = &self.options.trace_dir {
             let _ = std::fs::create_dir_all(dir);
             let _ = std::fs::write(dir.join(format!("{label}.jpg")), &shot.jpeg);
         }
         Ok(shot)
+    }
+
+    /// "The current screen:" or the like, followed by what the model has
+    /// to know about blanked parts of the screenshot it comes with.
+    fn caption(&self, lead: &str) -> String {
+        match self.guarded.note_for_model() {
+            Some(note) => format!("{lead} {note}"),
+            None => lead.to_string(),
+        }
+    }
+
+    /// Why an action must not run because it would reach into an app the
+    /// user keeps private, in words for the model. `None` if it may.
+    ///
+    /// The model cannot see such an app, so anything it did there would be
+    /// done blind, and the user did not want it touched.
+    fn private_objection(&mut self, action: &Action, frame: &Frame) -> Option<String> {
+        if !self.guard.wants_windows() {
+            return None;
+        }
+        let at = |point: &clawdive_core::action::ModelPoint| {
+            self.guarded.private_at(frame.to_screen(*point)).map(str::to_string)
+        };
+        match action {
+            Action::OpenApp { app } if self.guard.is_private(app) => Some(format!(
+                "{app} is one of the apps the user keeps private. ClawDive does not open or use it. \
+                 Finish what can be done without it, or tell the user."
+            )),
+            Action::Click { at: point, .. }
+            | Action::Move { at: point }
+            | Action::Scroll { at: point, .. } => at(point).map(|app| {
+                format!(
+                    "That part of the screen belongs to {app}, which the user keeps private. \
+                         ClawDive does not act there."
+                )
+            }),
+            Action::Drag { from, to } => at(from).or_else(|| at(to)).map(|app| {
+                format!(
+                    "That part of the screen belongs to {app}, which the user keeps private. ClawDive \
+                     does not act there."
+                )
+            }),
+            // Keys go to the app in front, whichever that is by now.
+            Action::Type { .. } | Action::Key { .. } => {
+                let Some(windows) = self.desktop.windows() else {
+                    return Some(
+                        "ClawDive could not check which app is in front, so nothing was typed.".to_string(),
+                    );
+                };
+                let mut now = Guarded::default();
+                self.guard.windows(&windows, frame.screen, &mut now);
+                now.front.map(|app| {
+                    format!(
+                        "The app in front is {app}, which the user keeps private. ClawDive does not \
+                         type into it. Bring another app to the front with \"open_app\" or a click."
+                    )
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Waits after an action for the screen to stop changing.
@@ -702,8 +819,8 @@ impl<'a> Agent<'a> {
         let system = prompt::system_prompt(self.config.model.tool_mode, space, first.image.size);
         let tools = if native { vec![prompt::tool_spec()] } else { Vec::new() };
         let opening = match tried.as_deref().map(str::trim).filter(|tried| !tried.is_empty()) {
-            Some(tried) => format!("Task: {task}\n\n{tried}\n\nThe current screen:"),
-            None => format!("Task: {task}\n\nThe current screen:"),
+            Some(tried) => format!("Task: {task}\n\n{tried}\n\n{}", self.caption("The current screen:")),
+            None => format!("Task: {task}\n\n{}", self.caption("The current screen:")),
         };
         let mut turns = vec![Turn::User(vec![Part::Text(opening), Part::Image(first.image)])];
         let mut strikes = 0u32;
@@ -879,6 +996,16 @@ impl<'a> Agent<'a> {
                             }
                         }
 
+                        // Nothing is done in an app the user keeps private,
+                        // and the user is not asked about it either.
+                        if let Some(objection) = self.private_objection(&step.action, &frame) {
+                            self.ui.report(&Report::Result { ok: false, text: "a private app".into() });
+                            self.trace(&format!("{number}\tprivate: {}", step.action.describe()));
+                            results.push(ActionResult::failed(objection));
+                            stopped = Some("an earlier action in this call failed");
+                            break;
+                        }
+
                         // What the desktop says a click lands on. A button
                         // or link whose label says that it sends, pays,
                         // deletes or publishes is asked about, whatever the
@@ -1028,7 +1155,7 @@ impl<'a> Agent<'a> {
         Ok(Feedback {
             text,
             is_error,
-            follow_up: vec![Part::Text("The screen now:".into()), Part::Image(shot.image)],
+            follow_up: vec![Part::Text(self.caption("The screen now:")), Part::Image(shot.image)],
         })
     }
 }

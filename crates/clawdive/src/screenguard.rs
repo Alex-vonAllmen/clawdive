@@ -1,0 +1,379 @@
+//! Keeping private windows and secrets out of screenshots.
+//!
+//! Every step sends a screenshot to the model, and with a hosted model that
+//! means off this machine. Two things are blanked in it first:
+//!
+//! * the windows of apps the user keeps private, a password manager above
+//!   all, wherever they show on the screen;
+//! * text that looks like a secret, where the desktop can read the text in
+//!   a screenshot (the Mac app can, on the device).
+//!
+//! The model is told that parts are blanked, and the agent does not act on
+//! a private app: no click into its windows, no typing while it is in
+//! front, no opening it.
+//!
+//! The limits are the redactor's (see [`crate::privacy`]): text is matched
+//! by shape, so a password in a sentence or a private conversation in an
+//! app that is not on the list passes. And reading text from an image
+//! misreads now and then, so a secret on the screen can be missed.
+
+use crate::config::PrivacyConfig;
+use crate::desktop::{Area, TextLine, Window};
+use crate::privacy::Redactor;
+use anyhow::Result;
+use clawdive_core::geometry::{ScreenPoint, Size};
+use std::collections::BTreeMap;
+
+/// What to keep out of screenshots.
+pub struct ScreenGuard {
+    /// The private apps as the user wrote them.
+    private_apps: Vec<String>,
+    /// Finds secrets in text read from the screen. `None` when that is off.
+    redactor: Option<Redactor>,
+}
+
+/// What was kept out of one screenshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Guarded {
+    /// Everything that is blanked in the image, in screen units.
+    pub blank: Vec<Area>,
+    /// The visible parts of private apps' windows: the part of `blank` the
+    /// agent does not act on.
+    pub private: Vec<(String, Area)>,
+    /// The private app whose window is in front of all ordinary windows.
+    pub front: Option<String>,
+    /// What kind of secret was found in text on the screen, and how often.
+    pub secrets: BTreeMap<String, usize>,
+}
+
+/// The parts of `area` that `cover` leaves visible: up to four rectangles.
+fn uncovered(area: Area, cover: Area) -> Vec<Area> {
+    let (left, top, right, bottom) = (area.x, area.y, area.right(), area.bottom());
+    let (c_left, c_top, c_right, c_bottom) =
+        (cover.x.max(left), cover.y.max(top), cover.right().min(right), cover.bottom().min(bottom));
+    if c_left >= c_right || c_top >= c_bottom {
+        return vec![area];
+    }
+    let piece = |x1: i64, y1: i64, x2: i64, y2: i64| {
+        (x2 > x1 && y2 > y1).then(|| Area { x: x1, y: y1, w: (x2 - x1) as u32, h: (y2 - y1) as u32 })
+    };
+    [
+        piece(left, top, right, c_top),
+        piece(left, c_bottom, right, bottom),
+        piece(left, c_top, c_left, c_bottom),
+        piece(c_right, c_top, right, c_bottom),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+impl ScreenGuard {
+    /// A guard for the user's settings.
+    pub fn new(config: &PrivacyConfig) -> Result<ScreenGuard> {
+        let redactor = if config.redact_screen {
+            Some(Redactor::new(&PrivacyConfig { redact: true, ..config.clone() })?)
+        } else {
+            None
+        };
+        Ok(ScreenGuard { private_apps: config.private_apps.clone(), redactor })
+    }
+
+    /// The apps whose windows must not be in a screenshot.
+    pub fn private_apps(&self) -> &[String] {
+        &self.private_apps
+    }
+
+    /// Whether `app` is one the user keeps private. Names are compared
+    /// without regard to case; a trailing `.app` is ignored.
+    pub fn is_private(&self, app: &str) -> bool {
+        let plain = |name: &str| {
+            let name = name.trim().to_lowercase();
+            name.strip_suffix(".app").map(str::to_string).unwrap_or(name)
+        };
+        let app = plain(app);
+        self.private_apps.iter().any(|private| plain(private) == app)
+    }
+
+    /// Whether the window list is needed for a screenshot.
+    pub fn wants_windows(&self) -> bool {
+        !self.private_apps.is_empty()
+    }
+
+    /// Whether text on the screen is checked for secrets.
+    pub fn wants_text(&self) -> bool {
+        self.redactor.is_some()
+    }
+
+    /// Marks the visible parts of private apps' windows. `windows` are in
+    /// front-to-back order.
+    ///
+    /// A window in front hides what is behind it only if the desktop
+    /// vouches that it does (`covers`). Otherwise the private window is
+    /// blanked in full: a see-through window in front must not uncover it.
+    pub fn windows(&self, windows: &[Window], screen: Size, into: &mut Guarded) {
+        let whole = Area { x: 0, y: 0, w: screen.w, h: screen.h };
+        into.front = windows
+            .iter()
+            .find(|window| window.ordinary)
+            .filter(|w| self.is_private(&w.app))
+            .map(|w| w.app.clone());
+        for (index, window) in windows.iter().enumerate() {
+            if !self.is_private(&window.app) {
+                continue;
+            }
+            let Some(on_screen) = window.area.within(whole) else { continue };
+            let mut visible = vec![on_screen];
+            for front in &windows[..index] {
+                if front.covers && !self.is_private(&front.app) {
+                    visible = visible.into_iter().flat_map(|piece| uncovered(piece, front.area)).collect();
+                }
+            }
+            for piece in visible {
+                into.blank.push(piece);
+                into.private.push((window.app.clone(), piece));
+            }
+        }
+    }
+
+    /// Marks the lines of text on the screen that hold what looks like a
+    /// secret. A line is blanked whole.
+    pub fn text(&self, lines: &[TextLine], into: &mut Guarded) {
+        let Some(redactor) = &self.redactor else { return };
+        for line in lines {
+            let found = redactor.redact(&line.text).found;
+            if found.is_empty() {
+                continue;
+            }
+            into.blank.push(line.area);
+            for (label, count) in found {
+                *into.secrets.entry(label).or_default() += count;
+            }
+        }
+    }
+}
+
+impl Guarded {
+    /// The private apps with something visible, each once, in the order
+    /// their windows are stacked.
+    fn apps(&self) -> Vec<&str> {
+        let mut apps: Vec<&str> = Vec::new();
+        for (app, _) in &self.private {
+            if !apps.contains(&app.as_str()) {
+                apps.push(app);
+            }
+        }
+        apps
+    }
+
+    /// The private app that owns the screen at `point`, if one does.
+    pub fn private_at(&self, point: ScreenPoint) -> Option<&str> {
+        self.private.iter().find(|(_, area)| area.contains(point)).map(|(app, _)| app.as_str())
+    }
+
+    /// What was kept back, for the user: "the windows of 1Password; 1
+    /// GitHub token". `None` if nothing was.
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        let apps = self.apps();
+        if !apps.is_empty() {
+            parts.push(format!("the windows of {}", apps.join(", ")));
+        }
+        for (label, count) in &self.secrets {
+            parts.push(if *count == 1 { format!("1 {label}") } else { format!("{count} × {label}") });
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// What the model is told with a screenshot that has blanked parts.
+    pub fn note_for_model(&self) -> Option<String> {
+        let apps = self.apps();
+        let mut parts = Vec::new();
+        if !apps.is_empty() {
+            parts.push(format!(
+                "the windows of {}, which the user keeps private (you cannot click into them, type into \
+                 them or open them; work in another app)",
+                apps.join(", ")
+            ));
+        }
+        if !self.secrets.is_empty() {
+            parts.push("text that looks like a password, key or other secret".to_string());
+        }
+        (!parts.is_empty()).then(|| {
+            format!(
+                "Black rectangles in this screenshot are not on the real screen. They cover {}. Do not \
+                 try to uncover or guess what is under them.",
+                parts.join(", and ")
+            )
+        })
+    }
+}
+
+/// Paints `areas`, given in screen units, black on an image of that screen.
+/// Each rectangle is grown to whole pixels, so nothing shows at its edge.
+pub fn blank(image: &mut image::RgbImage, screen: Size, areas: &[Area]) {
+    let (width, height) = (i64::from(image.width()), i64::from(image.height()));
+    if screen.w == 0 || screen.h == 0 {
+        return;
+    }
+    let (across, down) = (i64::from(screen.w), i64::from(screen.h));
+    for area in areas {
+        let left = (area.x * width).div_euclid(across).clamp(0, width);
+        let top = (area.y * height).div_euclid(down).clamp(0, height);
+        let right = (area.right() * width + across - 1).div_euclid(across).clamp(0, width);
+        let bottom = (area.bottom() * height + down - 1).div_euclid(down).clamp(0, height);
+        for y in top..bottom {
+            for x in left..right {
+                image.put_pixel(x as u32, y as u32, image::Rgb([0, 0, 0]));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: Size = Size { w: 1000, h: 800 };
+
+    fn guard(apps: &[&str]) -> ScreenGuard {
+        let config = PrivacyConfig {
+            private_apps: apps.iter().map(|app| (*app).to_string()).collect(),
+            ..PrivacyConfig::default()
+        };
+        ScreenGuard::new(&config).unwrap()
+    }
+
+    fn window(app: &str, x: i64, y: i64, w: u32, h: u32, covers: bool) -> Window {
+        Window { app: app.into(), area: Area { x, y, w, h }, covers, ordinary: true }
+    }
+
+    fn area(x: i64, y: i64, w: u32, h: u32) -> Area {
+        Area { x, y, w, h }
+    }
+
+    fn total(areas: &[Area]) -> u64 {
+        areas.iter().map(|area| u64::from(area.w) * u64::from(area.h)).sum()
+    }
+
+    #[test]
+    fn a_private_window_is_blanked_wherever_it_shows() {
+        let guard = guard(&["1Password"]);
+        let mut guarded = Guarded::default();
+        let windows = [window("Safari", 0, 0, 600, 800, true), window("1password", 500, 100, 400, 300, true)];
+        guard.windows(&windows, SCREEN, &mut guarded);
+        // Safari is in front and covers the left 100 points of it.
+        assert_eq!(guarded.blank, vec![area(600, 100, 300, 300)]);
+        assert_eq!(guarded.private_at(ScreenPoint { x: 700, y: 200 }), Some("1password"));
+        assert_eq!(guarded.private_at(ScreenPoint { x: 550, y: 200 }), None);
+        assert_eq!(guarded.front, None);
+        assert_eq!(guarded.summary().as_deref(), Some("the windows of 1password"));
+        assert!(guarded.note_for_model().unwrap().contains("which the user keeps private"));
+    }
+
+    #[test]
+    fn a_window_in_front_uncovers_nothing_unless_the_desktop_vouches_for_it() {
+        let guard = guard(&["Signal"]);
+        let mut guarded = Guarded::default();
+        // A see-through overlay across the whole screen, in front.
+        let windows = [window("Overlay", 0, 0, 1000, 800, false), window("Signal", 100, 100, 300, 200, true)];
+        guard.windows(&windows, SCREEN, &mut guarded);
+        assert_eq!(guarded.blank, vec![area(100, 100, 300, 200)]);
+    }
+
+    #[test]
+    fn a_window_in_the_middle_leaves_the_rest_blanked() {
+        let guard = guard(&["Signal"]);
+        let mut guarded = Guarded::default();
+        let windows = [window("Notes", 200, 200, 100, 100, true), window("Signal", 100, 100, 300, 300, true)];
+        guard.windows(&windows, SCREEN, &mut guarded);
+        // Everything of Signal's 300x300 except the 100x100 under Notes.
+        assert_eq!(total(&guarded.blank), 300 * 300 - 100 * 100);
+        for (x, y, private) in [(150, 150, true), (250, 250, false), (350, 250, true), (250, 350, true)] {
+            assert_eq!(guarded.private_at(ScreenPoint { x, y }).is_some(), private, "({x}, {y})");
+        }
+        // The pieces do not overlap.
+        for (index, a) in guarded.blank.iter().enumerate() {
+            for b in &guarded.blank[index + 1..] {
+                assert!(a.within(*b).is_none(), "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn windows_off_the_screen_and_other_apps_are_left_alone() {
+        let guard = guard(&["Signal", "Passwords.app"]);
+        let mut guarded = Guarded::default();
+        let windows = [
+            window("Passwords", -200, 700, 400, 400, true),
+            window("Signal", 2000, 0, 300, 300, true),
+            window("Signal Helper", 0, 0, 100, 100, true),
+        ];
+        guard.windows(&windows, SCREEN, &mut guarded);
+        // The part of Passwords that is on the screen, and nothing else.
+        assert_eq!(guarded.blank, vec![area(0, 700, 200, 100)]);
+        // It is the ordinary window in front.
+        assert_eq!(guarded.front.as_deref(), Some("Passwords"));
+        assert!(
+            guard.is_private("signal")
+                && guard.is_private("Signal.app")
+                && !guard.is_private("Signal Helper")
+        );
+    }
+
+    #[test]
+    fn a_private_window_in_front_hides_another_private_one_and_both_stay_blanked() {
+        let guard = guard(&["Signal", "1Password"]);
+        let mut guarded = Guarded::default();
+        let windows = [window("Signal", 0, 0, 200, 200, true), window("1Password", 100, 100, 200, 200, true)];
+        guard.windows(&windows, SCREEN, &mut guarded);
+        assert_eq!(guarded.blank, vec![area(0, 0, 200, 200), area(100, 100, 200, 200)]);
+        assert_eq!(guarded.summary().as_deref(), Some("the windows of Signal, 1Password"));
+    }
+
+    #[test]
+    fn lines_that_hold_a_secret_are_blanked_whole() {
+        let guard = guard(&[]);
+        assert!(!guard.wants_windows() && guard.wants_text());
+        let mut guarded = Guarded::default();
+        let lines = [
+            TextLine { text: "Welcome back, Sam".into(), area: area(10, 10, 300, 20) },
+            TextLine {
+                text: "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789".into(),
+                area: area(10, 40, 600, 20),
+            },
+            TextLine { text: "password: tulip-horse-battery".into(), area: area(10, 70, 400, 20) },
+        ];
+        guard.text(&lines, &mut guarded);
+        assert_eq!(guarded.blank, vec![area(10, 40, 600, 20), area(10, 70, 400, 20)]);
+        assert!(guarded.private.is_empty());
+        let summary = guarded.summary().unwrap();
+        assert!(summary.contains("GitHub token"), "{summary}");
+        assert!(guarded.note_for_model().unwrap().contains("looks like a password"));
+
+        // Turned off, nothing is read.
+        let off =
+            ScreenGuard::new(&PrivacyConfig { redact_screen: false, ..PrivacyConfig::default() }).unwrap();
+        assert!(!off.wants_text());
+        let mut guarded = Guarded::default();
+        off.text(&lines, &mut guarded);
+        assert_eq!(guarded, Guarded::default());
+        assert_eq!(guarded.summary(), None);
+        assert_eq!(guarded.note_for_model(), None);
+    }
+
+    #[test]
+    fn blanking_covers_whole_pixels_at_any_scale() {
+        // The image is 2.5 times smaller than the screen.
+        let mut image = image::RgbImage::from_pixel(400, 320, image::Rgb([200, 200, 200]));
+        blank(&mut image, SCREEN, &[area(101, 101, 98, 98), area(-50, 790, 100, 100)]);
+        let black = |x: u32, y: u32| image.get_pixel(x, y).0 == [0, 0, 0];
+        // Screen 101..199 is image 40.4..79.6: pixels 40 to 79 are covered.
+        assert!(black(40, 40) && black(79, 79));
+        assert!(!black(39, 40) && !black(80, 79) && !black(40, 39) && !black(79, 80));
+        // The area that reaches off the screen is cut at the edge.
+        assert!(black(0, 319) && black(19, 316) && !black(20, 319) && !black(0, 315));
+        let covered = image.pixels().filter(|pixel| pixel.0 == [0, 0, 0]).count();
+        assert_eq!(covered, 40 * 40 + 20 * 4);
+    }
+}

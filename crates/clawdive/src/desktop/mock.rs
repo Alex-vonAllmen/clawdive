@@ -1,7 +1,7 @@
 //! A desktop that records what it is asked to do. Used by the tests and by
 //! `CLAWDIVE_MOCK_DESKTOP=1` runs on machines without a real desktop.
 
-use super::{Desktop, Frame, RawCapture};
+use super::{Desktop, Frame, RawCapture, TextLine, Window};
 use anyhow::{anyhow, Result};
 use clawdive_core::action::Action;
 use clawdive_core::control::Control;
@@ -48,6 +48,17 @@ pub struct MockDesktop {
     pub controls: Vec<(Block, Control)>,
     /// The positions the agent asked about, in order.
     pub inspected: Vec<ScreenPoint>,
+    /// The windows on the screen, front to back. `None` makes this a
+    /// desktop that cannot tell.
+    pub windows: Option<Vec<Window>>,
+    /// The text this desktop reads in a capture. `None` makes it a desktop
+    /// that cannot read.
+    pub text: Option<Vec<TextLine>>,
+    /// Makes reading the text fail, as a desktop that can read but did not
+    /// manage to.
+    pub text_fails: bool,
+    /// The apps the agent asked to have left out of captures.
+    pub kept_out: Vec<String>,
     /// What the screen shows in the captures that follow an action, one
     /// entry per capture; `None` is the plain screen. Captures beyond the
     /// list show `resting`. Lets a test keep the screen changing for a
@@ -76,6 +87,10 @@ impl MockDesktop {
             front_script: VecDeque::new(),
             controls: Vec::new(),
             inspected: Vec::new(),
+            windows: Some(Vec::new()),
+            text: None,
+            text_fails: false,
+            kept_out: Vec::new(),
             after_action: Vec::new(),
             resting: None,
             // The first screenshot of a run is of a screen at rest.
@@ -154,6 +169,21 @@ impl Desktop for MockDesktop {
             }
         };
         Ok(RawCapture { bytes, screen: self.screen })
+    }
+
+    fn keep_out(&mut self, apps: &[String]) {
+        self.kept_out = apps.to_vec();
+    }
+
+    fn windows(&mut self) -> Option<Vec<Window>> {
+        self.windows.clone()
+    }
+
+    fn read_text(&mut self) -> Result<Option<Vec<TextLine>>> {
+        if self.text_fails {
+            return Err(anyhow!("the text could not be read"));
+        }
+        Ok(self.text.clone())
     }
 
     fn control_at(&mut self, at: ScreenPoint) -> Option<Control> {

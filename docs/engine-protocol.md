@@ -59,10 +59,10 @@ Asks the running task to stop. The engine checks before each model call and befo
 Optional. Says which of the engine's optional requests the host answers. A host that sends none is never sent an optional request.
 
 ```json
-{"type": "hello", "can": ["inspect"]}
+{"type": "hello", "can": ["inspect", "windows", "read_text"]}
 ```
 
-Send it after `ready` and before the first `run`. Optional requests so far: `inspect`.
+Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows` and `read_text`. With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
 
 ### `reply`
 
@@ -87,6 +87,7 @@ Reply:
 ```
 
 - `image` may be any size; the engine scales it for the model.
+- Where the user keeps apps private, the request carries their names: `{"type": "capture", "id": 1, "without_apps": ["1Password", "Signal"]}`. A host that can leave those apps' windows out of the image should. The engine blacks them out either way, from the `windows` reply, so this field may be ignored.
 - After a `perform`, the engine asks for captures in a row, about 150 ms apart, until two of them show the same screen (at most `settle_max_ms`, 2.5 s by default). A capture should therefore be cheap and have no visible effect: no sound, and no window of the host's that appears or disappears for it. With `settle = "fixed"` in the config there is one capture per step.
 - `screen` is the size of that display in the units the host uses for input events (points on macOS). The engine uses it to turn the model's coordinates into positions for `perform`.
 - On failure: `{"type": "reply", "id": 1, "ok": false, "error": "..."}`. The task then fails.
@@ -128,6 +129,50 @@ Named keys are `return`, `tab`, `space`, `escape`, `delete`, `forward_delete`, `
 With `method` `paste`, the host should put `text` on the clipboard, paste it and restore what was there. With `keys`, it should type the text key by key.
 
 `open_app` should reply once the app is in front, so that the next action reaches it.
+
+### `windows` (optional)
+
+Sent with every screenshot to a host whose `hello` lists `windows`, while the user keeps any app private. Asks for the windows on the screen.
+
+```json
+{"type": "windows", "id": 4}
+```
+
+Reply:
+
+```json
+{"type": "reply", "id": 4, "ok": true, "windows": [
+  {"app": "Safari", "x": 0, "y": 25, "w": 900, "h": 800, "layer": 0, "covers": true},
+  {"app": "1Password", "x": 600, "y": 300, "w": 400, "h": 300, "layer": 0, "covers": true}
+]}
+```
+
+- Front to back, every window on the screen, in the units of `screen`. `app` is the owning app's name as the user knows it.
+- `layer` is the window level; 0 is an ordinary app window. The engine takes the frontmost window of layer 0 as the app that keys go to.
+- `covers` says that this window hides what is behind it. Say `true` only if the capture cannot show a private window through it, which a host can know only if it leaves private apps out of its captures (`without_apps`). With `false`, a private window behind this one is blacked out in full.
+- A window without `app`, `x`, `y`, `w` or `h` makes the whole reply unusable.
+
+The engine blacks out the visible part of each private app's windows before the image goes to the model, refuses actions aimed there, and refuses to type while a private app owns the frontmost ordinary window. If the request is not answered, or the host does not offer it, no screenshot is sent and the task ends as `failed`.
+
+### `read_text` (optional)
+
+Sent after a capture to a host whose `hello` lists `read_text`, unless the user turned `redact_screen` off. Asks for the text in the most recent capture, read on this machine.
+
+```json
+{"type": "read_text", "id": 5}
+```
+
+Reply:
+
+```json
+{"type": "reply", "id": 5, "ok": true, "lines": [
+  {"text": "token: ghp_...", "x": 400, "y": 100, "w": 400, "h": 40}
+]}
+```
+
+One entry per line of text, with its place in the units of `screen`. The engine blacks out each line that holds what looks like a secret. The text itself is not sent to the model. A host that lists `read_text` and then fails to answer has left the capture unchecked, and the engine does not send it.
+
+A host must keep its most recent capture until the next one, because `read_text` refers to it: after an action the engine may ask for several captures in a row and read only the last.
 
 ### `inspect` (optional)
 

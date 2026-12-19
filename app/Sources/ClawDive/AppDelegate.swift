@@ -352,8 +352,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             engineReady = true
             // What this app can answer beyond the basic requests: what
-            // control is at a screen position.
-            engine.send(["type": "hello", "can": ["inspect"]])
+            // control is at a screen position, which windows are on the
+            // screen, and what text its last capture holds.
+            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text"]])
             setMood(.idle)
             setState("Ready · \(message["model"] as? String ?? "model unknown")")
             offerToolsOnce()
@@ -377,7 +378,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "capture":
             Task {
                 do {
-                    let capture = try await ScreenCapture.captureMainDisplay()
+                    // The apps the user keeps private are left out of
+                    // the image itself.
+                    let withoutApps = message["without_apps"] as? [String] ?? []
+                    let capture = try await ScreenCapture.captureMainDisplay(withoutApps: withoutApps)
                     engine.reply(to: message, [
                         "ok": true,
                         "image": capture.jpeg.base64EncodedString(),
@@ -400,6 +404,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     engine.reply(to: message, ["ok": true])
                 } catch {
                     engine.reply(to: message, ["ok": false, "error": error.localizedDescription])
+                }
+            }
+
+        case "windows":
+            // Read only: where the windows are, so that the engine can
+            // black out those of the user's private apps.
+            inputQueue.async {
+                if let windows = WindowList.onScreen() {
+                    engine.reply(to: message, ["ok": true, "windows": windows.map(\.wire)])
+                } else {
+                    engine.reply(to: message, ["ok": false, "error": "the list of windows could not be read"])
+                }
+            }
+
+        case "read_text":
+            // Read only, and on this Mac: the text in the last capture,
+            // so that the engine can black out lines that hold a secret.
+            guard let capture = ScreenCapture.last else {
+                engine.reply(to: message, ["ok": false, "error": "there is no capture to read"])
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let lines = try TextReader.lines(
+                        in: capture.image, screenWidth: capture.screenWidth, screenHeight: capture.screenHeight)
+                    engine.reply(to: message, ["ok": true, "lines": lines.map(\.wire)])
+                } catch {
+                    engine.reply(to: message, ["ok": false, "error": "the text could not be read: \(error.localizedDescription)"])
                 }
             }
 

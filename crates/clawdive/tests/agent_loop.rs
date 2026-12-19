@@ -1557,3 +1557,244 @@ fn the_user_s_own_words_are_asked_about_too() {
     assert_eq!(ui.confirmations, vec![("click at (136, 567)".to_string(), Reason::Control)]);
     assert_eq!(ui.prompts, vec!["click at (136, 567), on the button \"Archive\"".to_string()]);
 }
+
+// --- Private apps and secrets on the screen -----------------------------------
+
+use clawdive::desktop::{Area, TextLine, Window};
+
+fn app_window(app: &str, x: i64, y: i64, w: u32, h: u32) -> Window {
+    Window { app: app.into(), area: Area { x, y, w, h }, covers: false, ordinary: true }
+}
+
+/// The screenshots the model was sent in a request, decoded, with the text
+/// that came with each.
+fn screenshots(model: &ScriptedModel, request: usize) -> Vec<(String, image::RgbImage)> {
+    use base64::Engine;
+    let mut shots = Vec::new();
+    for turn in &model.requests.borrow()[request] {
+        let parts = match turn {
+            Turn::User(parts) | Turn::ToolResults { follow_up: parts, .. } => parts,
+            Turn::Assistant(_) => continue,
+        };
+        let mut caption = String::new();
+        for part in parts {
+            match part {
+                Part::Text(text) => caption.clone_from(text),
+                Part::Image(image) => {
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(&image.base64).unwrap();
+                    shots.push((caption.clone(), image::load_from_memory(&bytes).unwrap().to_rgb8()));
+                }
+            }
+        }
+    }
+    shots
+}
+
+/// Whether a pixel of a JPEG is black, give or take the compression.
+fn is_black(image: &image::RgbImage, x: u32, y: u32) -> bool {
+    image.get_pixel(x, y).0.iter().all(|channel| *channel < 24)
+}
+
+fn infos(ui: &ScriptedUi) -> Vec<String> {
+    ui.reports
+        .iter()
+        .filter_map(|report| match report {
+            Report::Info(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_windows_of_private_apps_are_blanked_before_a_screenshot_is_sent() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "key", "keys": "cmd+n"})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    // Safari in front, a password manager behind it and to the right. The
+    // model's image is 1372x891 for this 1512x982 screen.
+    desktop.windows =
+        Some(vec![app_window("Safari", 0, 0, 500, 982), app_window("1Password", 400, 300, 400, 300)]);
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(matches!(outcome, Outcome::Done { .. }));
+
+    // Both screenshots, the first and the one after the action, are blanked
+    // where the private window is, and nowhere else.
+    let shots = screenshots(&model, 1);
+    assert_eq!(shots.len(), 2);
+    for (caption, image) in &shots {
+        assert_eq!((image.width(), image.height()), (1372, 891));
+        assert!(is_black(image, 500, 400) && is_black(image, 370, 280) && is_black(image, 720, 540));
+        assert!(!is_black(image, 100, 100) && !is_black(image, 800, 400) && !is_black(image, 500, 600));
+        // This mock desktop does not vouch that Safari hides what is behind
+        // it, so the part of the private window under Safari is blanked too.
+        assert!(is_black(image, 365, 400));
+        // The model is told what the black rectangle is.
+        assert!(caption.contains("Black rectangles in this screenshot"), "{caption}");
+        assert!(caption.contains("1Password, which the user keeps private"), "{caption}");
+    }
+    // The user is told once, not with every screenshot.
+    assert_eq!(infos(&ui), vec!["kept on this Mac, blanked in the screenshot: the windows of 1Password"]);
+    // The desktop was asked to leave those apps out of its captures.
+    assert!(desktop.kept_out.iter().any(|app| app == "1Password"));
+
+    // A window in front that the desktop vouches for uncovers what it hides.
+    let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "ok"}))]);
+    let mut desktop = MockDesktop::new();
+    let mut safari = app_window("Safari", 0, 0, 500, 982);
+    safari.covers = true;
+    desktop.windows = Some(vec![safari, app_window("1Password", 400, 300, 400, 300)]);
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    let (_, image) = &screenshots(&model, 0)[0];
+    assert!(!is_black(image, 400, 400) && is_black(image, 500, 400));
+
+    // With no private app on the screen nothing is blanked or said.
+    let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "ok"}))]);
+    let mut desktop = MockDesktop::new();
+    desktop.windows = Some(vec![app_window("Safari", 0, 0, 500, 982)]);
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    let (caption, image) = &screenshots(&model, 0)[0];
+    assert!(!is_black(image, 500, 400));
+    assert!(caption.ends_with("The current screen:"), "{caption}");
+    assert!(infos(&ui).is_empty());
+}
+
+#[test]
+fn nothing_is_done_in_an_app_the_user_keeps_private() {
+    let private_screen = || {
+        let mut desktop = MockDesktop::new();
+        desktop.windows =
+            Some(vec![app_window("Safari", 0, 0, 500, 982), app_window("1Password", 600, 300, 400, 300)]);
+        desktop
+    };
+    // The model's (726, 363) is the screen's (800, 400), inside the window.
+    for (action, expected) in [
+        (json!({"action": "click", "x": 726, "y": 363}), "belongs to 1Password"),
+        (json!({"action": "scroll", "x": 726, "y": 363, "dy": 3}), "belongs to 1Password"),
+        (json!({"action": "drag", "x": 100, "y": 100, "to_x": 726, "to_y": 363}), "belongs to 1Password"),
+        (json!({"action": "open_app", "app": "1password"}), "one of the apps the user keeps private"),
+    ] {
+        let model =
+            ScriptedModel::new(vec![call(action.clone()), call(json!({"action": "done", "summary": "ok"}))]);
+        let mut desktop = private_screen();
+        let mut ui = ScriptedUi::default();
+        run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+        assert!(desktop.performed().is_empty(), "{action}");
+        // The user is not asked about it; the model is told why not.
+        assert!(ui.confirmations.is_empty(), "{action}");
+        match model.turn(1, 2) {
+            Turn::ToolResults { results, .. } => assert!(results[0].text.contains(expected), "{results:?}"),
+            other => panic!("expected tool results, got {other:?}"),
+        }
+    }
+
+    // Outside the private window the same actions run.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "x": 100, "y": 100})),
+        call(json!({"action": "type", "text": "hello"})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = private_screen();
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 2);
+
+    // Keys go to the app in front. While that is a private app, nothing is
+    // typed and no key is pressed.
+    for action in [json!({"action": "type", "text": "hello"}), json!({"action": "key", "keys": "return"})] {
+        let model =
+            ScriptedModel::new(vec![call(action.clone()), call(json!({"action": "done", "summary": "ok"}))]);
+        let mut desktop = MockDesktop::new();
+        desktop.windows =
+            Some(vec![app_window("1Password", 600, 300, 400, 300), app_window("Safari", 0, 0, 500, 982)]);
+        let mut ui = ScriptedUi::default();
+        run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+        assert!(desktop.performed().is_empty(), "{action}");
+        match model.turn(1, 2) {
+            Turn::ToolResults { results, .. } => {
+                assert!(results[0].text.contains("The app in front is 1Password"), "{results:?}");
+            }
+            other => panic!("expected tool results, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_desktop_that_cannot_list_windows_is_sent_no_screenshot_while_apps_are_private() {
+    let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "ok"}))]);
+    let mut desktop = MockDesktop::new();
+    desktop.windows = None;
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    match outcome {
+        Outcome::Failed { error, steps: 0 } => {
+            assert!(error.contains("cannot say where the windows of your private apps are"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The model was never called, so nothing left this machine.
+    assert!(model.requests.borrow().is_empty());
+
+    // With no app listed as private, the same desktop is fine.
+    let mut config = config();
+    config.privacy.private_apps.clear();
+    let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "ok"}))]);
+    let mut desktop = MockDesktop::new();
+    desktop.windows = None;
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(matches!(outcome, Outcome::Done { .. }));
+    assert!(desktop.kept_out.is_empty());
+}
+
+#[test]
+fn secrets_on_the_screen_are_blanked_where_the_desktop_can_read_text() {
+    let lines = vec![
+        TextLine { text: "Deploy settings".into(), area: Area { x: 100, y: 100, w: 300, h: 30 } },
+        TextLine {
+            text: "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789".into(),
+            area: Area { x: 100, y: 500, w: 700, h: 30 },
+        },
+    ];
+    let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "ok"}))]);
+    let mut desktop = MockDesktop::new();
+    desktop.text = Some(lines.clone());
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    let (caption, image) = &screenshots(&model, 0)[0];
+    // The line with the token is black; the heading above it is not.
+    assert!(is_black(image, 400, 465) && is_black(image, 95, 458) && is_black(image, 720, 478));
+    assert!(!is_black(image, 200, 100) && !is_black(image, 400, 440) && !is_black(image, 400, 490));
+    assert!(caption.contains("text that looks like a password, key or other secret"), "{caption}");
+    assert_eq!(infos(&ui), vec!["kept on this Mac, blanked in the screenshot: 1 GitHub token"]);
+
+    // A desktop that can read but did not manage to has not checked the
+    // screenshot, so it is not sent.
+    let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "ok"}))]);
+    let mut desktop = MockDesktop::new();
+    desktop.text_fails = true;
+    let mut ui = ScriptedUi::default();
+    match run(&config(), &model, &mut desktop, &mut ui, RunOptions::default()) {
+        Outcome::Failed { error, .. } => {
+            assert!(error.contains("could not be checked for secrets"), "{error}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(model.requests.borrow().is_empty());
+
+    // Turned off, the screenshot goes out as it is.
+    let mut config = config();
+    config.privacy.redact_screen = false;
+    let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "ok"}))]);
+    let mut desktop = MockDesktop::new();
+    desktop.text = Some(lines);
+    let mut ui = ScriptedUi::default();
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    let (caption, image) = &screenshots(&model, 0)[0];
+    assert!(!is_black(image, 400, 465));
+    assert!(caption.ends_with("The current screen:"), "{caption}");
+}

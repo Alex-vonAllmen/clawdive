@@ -451,6 +451,8 @@ struct EngineHost {
     lines: mpsc::Receiver<Value>,
     /// Every message the engine sent, in order.
     log: Vec<Value>,
+    /// The windows this host says are on the screen, front to back.
+    windows: Value,
 }
 
 impl EngineHost {
@@ -482,7 +484,10 @@ impl EngineHost {
                 }
             }
         });
-        EngineHost { child, stdin, lines, log: Vec::new() }
+        let mut host = EngineHost { child, stdin, lines, log: Vec::new(), windows: json!([]) };
+        // Like the app, this host can say which windows are on the screen.
+        host.send(json!({"type": "hello", "can": ["windows"]}));
+        host
     }
 
     fn send(&mut self, message: Value) {
@@ -506,7 +511,11 @@ impl EngineHost {
                 return message;
             }
             if message.get("id").is_some() {
-                let mut reply = answer(&message, self);
+                let mut reply = if message["type"] == "windows" {
+                    json!({"ok": true, "windows": self.windows})
+                } else {
+                    answer(&message, self)
+                };
                 reply["type"] = json!("reply");
                 reply["id"] = message["id"].clone();
                 self.send(reply);
@@ -668,7 +677,7 @@ fn engine_asks_the_host_what_a_click_lands_on_if_the_host_can_say() {
     let (address, _seen) = script();
     let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
     assert_eq!(host.recv()["type"], "ready");
-    host.send(json!({"type": "hello", "can": ["inspect"]}));
+    host.send(json!({"type": "hello", "can": ["inspect", "windows"]}));
     let send_button = json!({"ok": true, "role": "AXButton", "label": "Send"});
     let finished = host.run("send it", answering(send_button.clone(), false));
     assert_eq!(finished["outcome"], "done");
@@ -689,7 +698,7 @@ fn engine_asks_the_host_what_a_click_lands_on_if_the_host_can_say() {
     let (address, _seen) = script();
     let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
     assert_eq!(host.recv()["type"], "ready");
-    host.send(json!({"type": "hello", "can": ["inspect"]}));
+    host.send(json!({"type": "hello", "can": ["inspect", "windows"]}));
     host.run("send it", answering(send_button.clone(), true));
     assert_eq!(host.of_type("confirm").len(), 1);
     assert_eq!(host.of_type("perform").len(), 1);
@@ -714,12 +723,96 @@ fn engine_asks_the_host_what_a_click_lands_on_if_the_host_can_say() {
         let (address, _seen) = script();
         let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
         assert_eq!(host.recv()["type"], "ready");
-        host.send(json!({"type": "hello", "can": ["inspect"]}));
+        host.send(json!({"type": "hello", "can": ["inspect", "windows"]}));
         host.run("click it", answering(reply.clone(), false));
         assert_eq!(host.of_type("inspect").len(), 1, "{reply}");
         assert!(host.of_type("confirm").is_empty(), "{reply}");
         assert_eq!(host.of_type("perform").len(), 1, "{reply}");
     }
+}
+
+/// The first image in a request to the model, decoded.
+fn image_sent(body: &Value) -> image::RgbImage {
+    use base64::Engine;
+    fn find(value: &Value) -> Option<&str> {
+        match value {
+            Value::String(text) => text.strip_prefix("data:image/jpeg;base64,"),
+            Value::Array(items) => items.iter().find_map(find),
+            Value::Object(fields) => fields.values().find_map(find),
+            _ => None,
+        }
+    }
+    let encoded = find(body).expect("the request carries no image");
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+    image::load_from_memory(&bytes).unwrap().to_rgb8()
+}
+
+#[test]
+fn engine_blanks_private_windows_and_secrets_before_the_model_sees_the_screen() {
+    let (address, seen) = serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Looked."}])))]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["windows", "read_text"]}));
+    // The screen is 1280x800 points and the capture half that in pixels. A
+    // password manager's window is on it, and a line with a token.
+    host.windows = json!([
+        {"app": "Finder", "x": 0, "y": 0, "w": 300, "h": 800, "layer": 0, "covers": true},
+        {"app": "1Password", "x": 640.5, "y": 400, "w": 400, "h": 200, "layer": 0, "covers": true},
+    ]);
+    let finished = host.run("look", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("read_text") => json!({"ok": true, "lines": [
+            {"text": "Welcome", "x": 400, "y": 40, "w": 200, "h": 30},
+            {"text": "token: ghp_abcdefghijklmnopqrstuvwxyz0123456789", "x": 400, "y": 100, "w": 400, "h": 40},
+        ]}),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done");
+
+    // The host was told which apps to leave out of the capture itself.
+    let captures = host.of_type("capture");
+    let without: Vec<&str> =
+        captures[0]["without_apps"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(without.contains(&"1Password") && without.contains(&"Keychain Access"), "{without:?}");
+    assert_eq!(host.of_type("windows").len(), 1);
+    assert_eq!(host.of_type("read_text").len(), 1);
+
+    // What reached the model server: black where the window and the token
+    // are, untouched elsewhere.
+    let request = seen.try_iter().next().unwrap();
+    let image = image_sent(&request.body);
+    assert_eq!((image.width(), image.height()), (640, 400));
+    let black = |x: u32, y: u32| image.get_pixel(x, y).0.iter().all(|channel| *channel < 24);
+    assert!(black(420, 250) && black(321, 201) && black(519, 299), "the private window");
+    assert!(black(300, 60) && black(201, 51) && black(399, 69), "the line with the token");
+    assert!(!black(100, 100) && !black(300, 30) && !black(600, 350) && !black(310, 250));
+    assert!(request.body.to_string().contains("Black rectangles in this screenshot"));
+    // The user is told what was kept back.
+    let infos: Vec<&str> = host.of_type("info").iter().filter_map(|m| m["text"].as_str()).collect();
+    assert!(
+        infos.iter().any(|text| text.contains("the windows of 1Password") && text.contains("1 GitHub token")),
+        "{infos:?}"
+    );
+
+    // A host that cannot say where the windows are gets no task done while
+    // apps are private: no screenshot goes to the model.
+    let (address, seen) = serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Looked."}])))]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": []}));
+    let finished = host.run("look", cooperative(true));
+    assert_eq!(finished["outcome"], "failed");
+    assert!(finished["text"].as_str().unwrap().contains("private apps"), "{finished}");
+    assert!(seen.try_iter().next().is_none());
+
+    // A window the host describes without a size makes its list unusable.
+    let (address, seen) = serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Looked."}])))]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.windows = json!([{"app": "1Password", "x": 0, "y": 0}]);
+    let finished = host.run("look", cooperative(true));
+    assert_eq!(finished["outcome"], "failed");
+    assert!(seen.try_iter().next().is_none());
 }
 
 #[test]
@@ -1226,6 +1319,9 @@ fn engine_takes_approval_from_the_phone_and_cancels_the_hosts_prompt() {
                 host.send(reply);
             }
             Some("perform") => host.send(json!({"type": "reply", "id": message["id"], "ok": true})),
+            Some("windows") => {
+                host.send(json!({"type": "reply", "id": message["id"], "ok": true, "windows": []}));
+            }
             _ => {}
         }
     };

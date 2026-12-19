@@ -24,6 +24,74 @@ pub struct RawCapture {
     pub screen: Size,
 }
 
+/// A rectangle on the screen, in the units input events use. A window can
+/// reach past the screen's edge, so the corner may be negative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    /// The left edge.
+    pub x: i64,
+    /// The top edge.
+    pub y: i64,
+    /// The width.
+    pub w: u32,
+    /// The height.
+    pub h: u32,
+}
+
+impl Area {
+    /// The right edge, exclusive.
+    pub fn right(&self) -> i64 {
+        self.x + i64::from(self.w)
+    }
+
+    /// The bottom edge, exclusive.
+    pub fn bottom(&self) -> i64 {
+        self.y + i64::from(self.h)
+    }
+
+    /// Whether `point` is inside.
+    pub fn contains(&self, point: ScreenPoint) -> bool {
+        let (x, y) = (i64::from(point.x), i64::from(point.y));
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
+    /// The part of this area that lies inside `other`, if any does.
+    pub fn within(&self, other: Area) -> Option<Area> {
+        let (left, top) = (self.x.max(other.x), self.y.max(other.y));
+        let (right, bottom) = (self.right().min(other.right()), self.bottom().min(other.bottom()));
+        (right > left && bottom > top).then(|| Area {
+            x: left,
+            y: top,
+            w: (right - left) as u32,
+            h: (bottom - top) as u32,
+        })
+    }
+}
+
+/// A window on the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Window {
+    /// The name of the app it belongs to.
+    pub app: String,
+    /// Where it is.
+    pub area: Area,
+    /// The desktop vouches that this window hides what is behind it. Only
+    /// a desktop that leaves private apps out of its captures by other
+    /// means should say so: a window can be see-through.
+    pub covers: bool,
+    /// An ordinary app window, as opposed to a menu, the Dock or an overlay.
+    pub ordinary: bool,
+}
+
+/// A line of text that the desktop read in a capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextLine {
+    /// The text.
+    pub text: String,
+    /// Where it is on the screen.
+    pub area: Area,
+}
+
 /// What the model saw, and how to map its answers back to the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame {
@@ -77,6 +145,26 @@ pub trait Desktop {
         None
     }
 
+    /// Names the apps whose windows must not be in a capture. A desktop
+    /// that can leave them out of the image itself does; the engine blanks
+    /// them either way, from [`Desktop::windows`].
+    fn keep_out(&mut self, _apps: &[String]) {}
+
+    /// The windows on the screen, front to back. `None` if the desktop
+    /// cannot tell, in which case no screenshot is sent while the user has
+    /// private apps listed.
+    fn windows(&mut self) -> Option<Vec<Window>> {
+        None
+    }
+
+    /// The text in the most recent capture, read on this machine.
+    /// `Ok(None)` if this desktop cannot read text at all. An error means
+    /// it can but did not manage this time, and the capture is then not
+    /// sent: it has not been checked.
+    fn read_text(&mut self) -> Result<Option<Vec<TextLine>>> {
+        Ok(None)
+    }
+
     /// An identifier for the frontmost application, if it can be read.
     fn frontmost(&mut self) -> Option<String> {
         None
@@ -95,21 +183,22 @@ pub trait Desktop {
 /// Downscales a capture to the configured limits and encodes it as JPEG.
 pub fn prepare(capture: &RawCapture, config: &ScreenConfig) -> Result<Shot> {
     let decoded = image::load_from_memory(&capture.bytes).context("decoding the screenshot")?;
-    encode(decoded, capture.screen, config)
+    encode(decoded, capture.screen, config, &[])
 }
 
-/// [`prepare`] for a capture that settle detection has already looked at,
-/// so that it is not decoded a second time.
-pub fn prepare_look(look: crate::settle::Look, config: &ScreenConfig) -> Result<Shot> {
+/// [`prepare`] for a capture that settle detection may already have looked
+/// at, so that it is not decoded a second time. `blank` lists the parts of
+/// the screen that must not leave the machine; they are painted over.
+pub fn prepare_look(look: crate::settle::Look, config: &ScreenConfig, blank: &[Area]) -> Result<Shot> {
     let (raw, decoded) = look.into_parts();
     let decoded = match decoded {
         Some(decoded) => decoded,
         None => image::load_from_memory(&raw.bytes).context("decoding the screenshot")?,
     };
-    encode(decoded, raw.screen, config)
+    encode(decoded, raw.screen, config, blank)
 }
 
-fn encode(decoded: image::DynamicImage, screen: Size, config: &ScreenConfig) -> Result<Shot> {
+fn encode(decoded: image::DynamicImage, screen: Size, config: &ScreenConfig, blank: &[Area]) -> Result<Shot> {
     let original = Size { w: decoded.width(), h: decoded.height() };
     if original.w == 0 || original.h == 0 {
         return Err(anyhow!("the screenshot is empty"));
@@ -120,7 +209,8 @@ fn encode(decoded: image::DynamicImage, screen: Size, config: &ScreenConfig) -> 
     } else {
         decoded.resize_exact(target.w, target.h, image::imageops::FilterType::Triangle)
     };
-    let rgb = resized.to_rgb8();
+    let mut rgb = resized.to_rgb8();
+    crate::screenguard::blank(&mut rgb, screen, blank);
     let mut jpeg = Vec::new();
     let mut encoder =
         image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), config.jpeg_quality);
