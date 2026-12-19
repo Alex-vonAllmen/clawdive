@@ -220,11 +220,15 @@ It listens on `127.0.0.1:7777`, which is this Mac only. A container on Docker De
 3. In OpenClaw, add it with the address and the token:
 
 ```bash
-openclaw mcp add clawdive --url http://host.docker.internal:7777/mcp --transport streamable-http --header "Authorization=Bearer YOUR-TOKEN" --timeout 60
+openclaw mcp add clawdive --url http://host.docker.internal:7777/mcp --transport streamable-http --header "Authorization=Bearer YOUR-TOKEN" --timeout 60 --no-probe
 ```
 
+`--no-probe` is needed while OpenClaw's gateway is running: probing wants the gateway stopped, and the command is refused otherwise.
+
+That command writes the token into OpenClaw's config file. If that file is shared or kept in git, keep the token out of it: give the token to the gateway as an environment variable (a Docker secret exported at start, say) and reference it, with single quotes so that your shell leaves it alone:
+
 ```bash
-openclaw mcp probe clawdive
+openclaw mcp add clawdive --url http://host.docker.internal:7777/mcp --transport streamable-http --header 'Authorization=Bearer ${CLAWDIVE_MCP_TOKEN}' --timeout 60 --no-probe
 ```
 
 What the HTTP server does to stay closed:
