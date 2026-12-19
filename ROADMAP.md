@@ -72,6 +72,8 @@ The first real run, on a MacBook with the real `gh` and the main model (Claude O
 
 The same question again after those two fixes, with Claude Haiku 5.5 as commander and `gh` allowed to read unasked: two steps, 7.7 seconds in all (6.3 of them the model), $0.0014, no prompt and no screenshot. Against the first run that is a sixth of the time and a fiftieth of the cost. The list of issues was right; the cutoff time the small model stated in its summary was off by an hour, though it had applied the right one. A smaller model is faster and cheaper, and it makes slips like that.
 
+A third run asked for a comment on an issue. The command was put to the user with its exact words, the user declined, nothing was posted, and the model reported that without trying another way: 2.4 seconds of model time in two calls.
+
 Across these runs the first decision took 1.2 to 2.6 seconds with the small model, not the half second hoped for. That is what a screen task now pays when tools are listed. Turning the commander's reasoning down, or a faster model, should shorten it; neither has been measured.
 
 ### Jobs and their models

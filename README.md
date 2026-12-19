@@ -166,7 +166,7 @@ What you should know:
 
 - **What a command prints goes to the model**, like a screenshot does. A mail search sends the subjects it finds to whichever model you configured. Blanking secrets in that text before it leaves the Mac is planned and not built.
 - **`safe` patterns are yours to get right.** A pattern ending in `**` allows any further arguments, options included.
-- **Status.** Used once on a MacBook with the real `gh`: a question about recently closed issues was answered in three steps with no screenshot. Before that, a small model was tried against a stand-in tool: it searched mail by command in about five seconds, handed a Notes task to the screen in 1.4 seconds, and a send waited for approval. A tool that changes something has not yet been run for real.
+- **Status.** Used once on a MacBook with the real `gh`: a question about recently closed issues was answered in three steps with no screenshot. Before that, a small model was tried against a stand-in tool: it searched mail by command in about five seconds, handed a Notes task to the screen in 1.4 seconds, and a send waited for approval. A command that changes something (`gh issue comment`) was put to the user with its exact words and, declined, did not run; one that is approved has not yet been run for real.
 
 ### A model for each job
 
