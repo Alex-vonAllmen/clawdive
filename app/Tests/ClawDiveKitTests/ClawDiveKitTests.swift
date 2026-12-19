@@ -254,6 +254,17 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(set["privacy.patterns"] as? [String], ["ACC-\\d+"])
     }
 
+    func testPrivacySettingsAreSavedOnlyWhenChanged() throws {
+        let saved = try snapshot()
+        var draft = saved
+        draft.privateApps = ["1Password", "Passwords", "Signal"]
+        draft.redactScreen = false
+        let set = try changes(draft.arguments(changingFrom: saved))
+        XCTAssertEqual(set.keys.sorted(), ["privacy.private_apps", "privacy.redact_screen"])
+        XCTAssertEqual(set["privacy.private_apps"] as? [String], ["1Password", "Passwords", "Signal"])
+        XCTAssertEqual(set["privacy.redact_screen"] as? Bool, false)
+    }
+
     func testAModelIsChangedByPresetAndACommanderIsAddedAndRemoved() throws {
         let saved = try snapshot()
         var draft = saved
@@ -468,17 +479,6 @@ final class ShortcutTextTests: XCTestCase {
     }
 
     // MARK: Private apps and text on the screen
-
-    func testPrivacySettingsAreSavedOnlyWhenChanged() throws {
-        let saved = try snapshot()
-        var draft = saved
-        draft.privateApps = ["1Password", "Passwords", "Signal"]
-        draft.redactScreen = false
-        let set = try changes(draft.arguments(changingFrom: saved))
-        XCTAssertEqual(set.keys.sorted(), ["privacy.private_apps", "privacy.redact_screen"])
-        XCTAssertEqual(set["privacy.private_apps"] as? [String], ["1Password", "Passwords", "Signal"])
-        XCTAssertEqual(set["privacy.redact_screen"] as? Bool, false)
-    }
 
     func testReadsTheWindowServersList() {
         let raw: [[String: Any]] = [
