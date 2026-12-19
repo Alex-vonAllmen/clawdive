@@ -321,6 +321,37 @@ pub fn is_topic_name(name: &str) -> bool {
 /// Shortest topic accepted when no access token protects it.
 pub const MIN_SECRET_TOPIC: usize = 20;
 
+/// Settings of the Mac app. The command line does not use them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AppConfig {
+    /// The keyboard shortcut that opens the task window from any app, in
+    /// the form the `key` action takes, such as `ctrl+alt+c`.
+    pub shortcut: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        AppConfig { shortcut: "ctrl+alt+c".into() }
+    }
+}
+
+/// Checks a shortcut for the app's task window.
+pub fn check_shortcut(shortcut: &str) -> Result<()> {
+    let combo = clawdive_core::keys::KeyCombo::parse(shortcut)
+        .map_err(|error| anyhow::anyhow!("app.shortcut {shortcut:?} is not a key combination: {error}"))?;
+    let held = combo.modifiers;
+    if held.function {
+        bail!("app.shortcut cannot use fn: macOS does not offer it for system-wide shortcuts");
+    }
+    // A bare key, or one with Shift alone, would be taken away from typing
+    // in every app.
+    if !(held.cmd || held.ctrl || held.alt) {
+        bail!("app.shortcut {shortcut:?} needs ctrl, alt or cmd, or it would swallow an ordinary key");
+    }
+    Ok(())
+}
+
 /// The whole configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -333,6 +364,8 @@ pub struct Config {
     pub agent: AgentConfig,
     /// Where approval prompts are delivered.
     pub approval: ApprovalConfig,
+    /// Settings of the Mac app.
+    pub app: AppConfig,
 }
 
 /// A named starting point for [`ModelConfig`].
@@ -454,6 +487,7 @@ impl Config {
         if self.agent.max_steps == 0 {
             bail!("agent.max_steps must be at least 1");
         }
+        check_shortcut(&self.app.shortcut)?;
         if self.approval.ask != AskWhere::Screen {
             let ntfy = &self.approval.ntfy;
             if !(ntfy.server.starts_with("http://") || ntfy.server.starts_with("https://")) {
@@ -599,6 +633,13 @@ audit_log = ""
 # topic = ""
 # detail = "full"          # "minimal" keeps typed text out of notifications
 # notify_finished = true   # also notify when a task ends
+
+# The Mac app. The command line ignores this section.
+[app]
+# The keyboard shortcut that opens the task window from any app. Modifiers are
+# ctrl, alt (Option), cmd and shift; it needs ctrl, alt or cmd. Examples:
+# "ctrl+alt+c", "cmd+shift+space", "ctrl+alt+f5". Restart the app after a change.
+shortcut = "ctrl+alt+c"
 "#,
             base_url = m.base_url,
             api_key_env = m.api_key_env,
@@ -741,5 +782,20 @@ mod tests {
     fn coordinates_serde_names() {
         let parsed: Config = toml::from_str("[model]\ncoordinates = \"normalized_1000\"\n").unwrap();
         assert_eq!(parsed.model.coordinates, Coordinates::Normalized1000);
+    }
+
+    #[test]
+    fn the_app_shortcut_is_checked() {
+        assert_eq!(Config::default().app.shortcut, "ctrl+alt+c");
+        let parsed: Config = toml::from_str("[app]\nshortcut = \"cmd+shift+space\"\n").unwrap();
+        assert_eq!(parsed.app.shortcut, "cmd+shift+space");
+        for good in ["ctrl+alt+c", "cmd+shift+space", "alt+f5", "Control+Option+K"] {
+            assert!(check_shortcut(good).is_ok(), "{good}");
+        }
+        // Not a key combination, a key that typing needs, and a modifier
+        // macOS does not offer for this.
+        for bad in ["", "ctrl+alt", "c", "shift+c", "space", "fn+ctrl+c", "ctrl+alt+nosuchkey"] {
+            assert!(check_shortcut(bad).is_err(), "{bad}");
+        }
     }
 }
