@@ -4,17 +4,19 @@ Where ClawDive is going, where it stands, and what is open. Last updated 19 Dece
 
 ## End state
 
-A desktop agent for macOS that feels immediate and works with any model.
+A desktop agent for macOS that feels immediate and works with any model. It covers the ground of Skydive, Freefall and the computer-use features of Claude and OpenClaw, and differs from them in three ways: which model does which job is the user's choice, the user controls what leaves the Mac, and tasks and approvals travel over whatever channel suits the user.
 
 - **Latency decides whether this works.** Each action should follow the last without a noticeable wait. This is the main criterion; the rest serves it.
 - **Two ways in, both on a keyboard shortcut.** Dictate the task by voice, or type it into a small window that appears over whatever you are doing, like Spotlight.
 - **Streaming audio and video** between the Mac and the model, in place of one screenshot per request.
-- **Any model.** Hosted or local, including OpenRouter and Ollama.
+- **Any model, and a different one for each job.** Hosted or local, including OpenRouter and Ollama. A small fast model decides and runs commands; a vision model drives the screen only when that is needed; a local one guards what leaves the Mac.
+- **The cheapest route to the goal.** Driving the screen is the slow and expensive way to do most things. Where a command-line tool the user has installed can do the task, ClawDive uses it, and looks at the screen only when it must.
 - **Two pointer modes.** A separate agent pointer that leaves the Mac's own pointer free while the agent works, and the current mode in which the agent drives the real pointer. The user picks.
 - **Safe by construction.** Consequential actions need approval, and the rules that enforce that are machine-checked.
 - **Cost in view.** Every task shows what it used and what it cost.
 - **Private by default.** Nothing sensitive on the screen, such as a password, an API key or a private chat, leaves the Mac for a hosted model. A check that runs on the Mac decides before each screenshot is sent.
 - **Approval from anywhere.** When an action needs a yes, the question reaches the user wherever they are, not only on the Mac's screen: the Mac may have no screen, or the user may be away from it.
+- **Any channel in.** The command line, the Mac app, and other agents through MCP, with approvals on the screen, the phone or, where the user allows it, through the agent that asked.
 
 ## Where it stands
 
@@ -43,6 +45,53 @@ The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 | **Total** | **34.1** | |
 
 It cost about $0.15 at list prices. A prompt problem, since fixed, made that task take ten steps where five would do, so treat the totals as an upper bound and the shares as the useful part.
+
+## Next: the command line before the screen
+
+**Status: planned, not started.**
+
+Sending a mail through Gmail's web page took ClawDive about ten model calls with a screenshot each, three approval prompts, and most of a minute. `gog gmail send` does it in one command. Whenever a command-line tool the user has installed can do the task, that is the faster, cheaper and more private route: no screenshot leaves the Mac at all.
+
+### How a task runs
+
+1. **Inventory.** ClawDive knows which tools it may use: those the user has listed, that are installed. If there are none, it goes straight to the screen, with no added delay.
+2. **A first call without a screenshot.** The task and the tool list go to the *commander*, a text-only model. It answers with commands to run, or says that the task needs the screen and why. This one reply is the decision; there is no separate routing call in front of it. A screenshot is taken on the Mac at the same moment and kept there, so that nothing is lost if the screen is needed after all.
+3. **The command phase.** Commands run, their output goes back to the commander, until it reports the task done or hands over to the screen.
+4. **The screen phase**, as today, with the *operator*, a vision model. It is told what was already tried.
+
+### One model per job
+
+| Job | Needs | Default |
+|---|---|---|
+| Commander | text only, fast | the main model, until `[models.commander]` names another |
+| Operator | vision | `[model]`, as today |
+| Privacy check | runs on the Mac | not built; see below |
+
+A commander in the class of a small hosted model answers in about half a second. That half second is what a screen task pays for the detour; a command task saves the whole screen loop. Each run's timing line will show the decision's share, so that this is measured and not assumed.
+
+### Safety
+
+Running a command is a bigger capability than clicking, so it gets tighter rules than the screen has:
+
+- **Only listed tools.** A command names a program from the user's list. Nothing else on the `PATH` can be run.
+- **No shell.** The program is started directly with its arguments: no pipes, no redirection, no expansion, no chaining.
+- **Asked by default.** A command needs approval unless it matches a pattern the user marked as safe for that tool (reading a calendar, searching mail). A tool's own help is free. The prompt shows the exact program and arguments.
+- **The same gate.** A command is an action like a click: the desktop layer runs only what carries the gate's approval, the rule is part of the machine-checked core, and prompts go to the screen, the phone or the agent as configured, and into the approval log.
+- **Bounded.** A time limit and an output limit per command.
+- **Output is data.** What a command prints goes to a hosted model like a screenshot does. Because it is text, secrets in it can be found and blanked on the Mac far more reliably than in an image; that redaction is part of this work, not a later extra.
+
+### Order of work
+
+1. The `run` action in the core with its gate rule and proof; the tool list in the config; the command phase with the handover to the screen; the commander as a separate model. All three front ends get it at once, since it lives in the engine.
+2. `clawdive tools`: find installed tools from a short built-in catalogue, show what would be added, and store each tool's usage summary so that the commander need not read `--help` on every task.
+3. Redaction of command output before it leaves the Mac.
+
+### Open questions
+
+- How well a small model uses a tool it has only a usage summary for. If it needs several calls to find the right subcommand, the saving shrinks.
+- Whether asking by default produces too many prompts in practice. The line-break rule did, and was loosened only after real use showed it.
+- Tools that need their own sign-in, and where their credentials live when ClawDive is started by another agent.
+- Whether to fire the screen model's first call in parallel with the commander's, trading a wasted call and a screenshot sent for nothing against half a second.
 
 ## Next: three things to borrow from OpenDive
 
