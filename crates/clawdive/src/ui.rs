@@ -214,6 +214,42 @@ fn dialog_confirm(message: &str) -> Option<bool> {
     }
 }
 
+/// Asks in a system dialog and nowhere else: unlike [`TerminalUi`], this
+/// never reads standard input, which may be carrying a protocol. `None`
+/// where no dialog can be shown (anything but macOS, or a Mac with nobody
+/// logged in at the screen).
+pub fn dialog_only_confirm(step: &Step, reason: Reason) -> Option<bool> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    match osascript(CONFIRM_SCRIPT, &confirm_message(step, reason)) {
+        // Only an explicit Allow approves.
+        Dialog::Closed(text) => Some(dialog_allowed(&text)),
+        Dialog::Cancelled => Some(false),
+        Dialog::Unavailable(_) => None,
+    }
+}
+
+/// Puts the Allow/Deny dialog on the screen without waiting for the answer.
+/// `None` where no dialog can be shown.
+pub fn begin_dialog_confirm<'a>(step: &Step, reason: Reason) -> Option<Box<dyn PendingConfirm + 'a>> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let mut command = Command::new("/usr/bin/osascript");
+    for line in CONFIRM_SCRIPT {
+        command.arg("-e").arg(line);
+    }
+    let child = command
+        .arg("--")
+        .arg(confirm_message(step, reason))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    Some(Box::new(PendingDialog { child }))
+}
+
 /// `Some(answer)` if the dialog was shown, `None` if it could not be.
 fn dialog_ask(question: &str) -> Option<Option<String>> {
     let dialog = osascript(
@@ -264,21 +300,10 @@ impl Ui for TerminalUi {
     fn begin_confirm<'a>(&'a mut self, step: &Step, reason: Reason) -> Option<Box<dyn PendingConfirm + 'a>> {
         // Only the dialog can be taken down again; a prompt that reads the
         // terminal cannot be interrupted.
-        if !(self.dialogs && cfg!(target_os = "macos")) {
+        if !self.dialogs {
             return None;
         }
-        let mut command = Command::new("/usr/bin/osascript");
-        for line in CONFIRM_SCRIPT {
-            command.arg("-e").arg(line);
-        }
-        let child = command
-            .arg("--")
-            .arg(confirm_message(step, reason))
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        Some(Box::new(PendingDialog { child }))
+        begin_dialog_confirm(step, reason)
     }
 
     fn ask(&mut self, question: &str) -> Option<String> {

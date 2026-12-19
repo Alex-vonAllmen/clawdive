@@ -29,7 +29,8 @@ What has been confirmed, and how:
 | OpenRouter | Four models completed a short task against the live service, with the mock desktop |
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
-| Everything else | 204 tests on Linux and macOS in CI |
+| MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations; OpenClaw 2026.9.2 connected and listed the tools. No task started by OpenClaw's agent yet, and nothing on a Mac |
+| Everything else | 218 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -141,10 +142,33 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 - The public ntfy server allows 250 messages a day and 60 requests per five minutes from one network address. One approval costs one message and one long-lived connection, which fits easily, but a shared address (an office, a VPN) can run out through no fault of ClawDive. A blocked prompt is retried for up to about 90 seconds and then declines.
 - The topic name is the only secret on a server without accounts. A leaked config file means a stranger can approve actions.
 - A question from the model cannot be answered remotely; ntfy's buttons carry no typed text.
-- **Starting tasks remotely** is the natural next request and a much larger risk than approving them: it makes the channel a remote control for the Mac. It needs its own decision.
+- **Starting tasks remotely** through ntfy is not built and should not be: the topic name would become a remote control for the Mac. Tasks from elsewhere come in through the MCP server instead (next section), where the caller is a program the user configured.
 - Other channels (a Telegram bot, Signal, a phone app of our own) are not built. The code is written so that one can be added beside ntfy.
 - The approval log is a plain file owned by the user. It is not signed or chained, so it does not prove anything against someone who can act as that user. The log also does not say who tapped the button: ntfy answers carry no identity, only the one-time code.
 - The app on the `swift-app` branch acts on the engine's `cancel` event, but that has only been compiled and unit-tested, not tried.
+
+## Tasks from another agent
+
+**Status: built as an MCP server; not yet used from OpenClaw's agent or on a Mac.**
+
+`clawdive mcp` offers three tools on standard input and output: `run_task`, `task_status` and `stop_task`. See "Use from OpenClaw and other agents" in the README. OpenClaw has desktop control of its own, without confirmation per action; ClawDive behind it adds the gate, phone approvals and the log.
+
+- A call never lasts as long as the task. `run_task` answers "still running" after a wait that fits inside a client's time limit, and the caller polls. Clients commonly give up after 60 seconds, and one approval can take longer than that.
+- The caller chooses the task's text, a dry run and the wait. The model, the gate and the prompts stay with the user's config, and the server does not start with confirmation turned off.
+- Each task is written to the approval log before it starts, with the name the client gave for itself.
+- A stop wins: `stop_task`, a cancelled call and a closed connection all stop the task before its next action, and an approval that arrives after a stop no longer runs the action. That last rule now holds for the command line and the app as well.
+- Both protocol generations are served: the handshake-based revisions up to 2025-11-25 and the stateless 2026-07-28 one.
+
+**Still open.**
+
+- No task has been started by OpenClaw's own agent, so how well its model uses the three tools, and what it does with "still running", is unknown.
+- macOS grants Screen Recording and Accessibility per app. Which app that is when OpenClaw's gateway launches the server has not been checked.
+- A stop does not take down a prompt that is already open. The prompt stays until it is answered or times out; the action then does not run.
+- When the client disconnects while a prompt is open, the server exits after five seconds and the log keeps the prompt as unsettled. A dialog left on the screen then does nothing.
+- The API key has to be in the environment of whatever launches the server. Keychain storage (see Housekeeping) would remove that.
+- The client's name in the log is whatever it says it is. Over standard input and output there is nothing to verify it against; the trust is in who configured the client to launch the server.
+- One task at a time, and only the latest is remembered. A queue has not been needed.
+- The protocol's own tasks extension (`io.modelcontextprotocol/tasks`) could replace the polling tools once clients support it. Not looked at closely.
 
 ## Open
 

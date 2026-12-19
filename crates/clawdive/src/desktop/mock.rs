@@ -42,6 +42,8 @@ pub struct MockDesktop {
     /// Frontmost applications to report first, one per query, before
     /// falling back to `front`. Lets a test move focus mid-run.
     pub front_script: VecDeque<Option<String>>,
+    /// Set to make the desktop report that the user asked for a stop.
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The generated screenshot, built once per size.
     cached: Option<(Size, Vec<u8>)>,
 }
@@ -57,6 +59,7 @@ impl MockDesktop {
             missing_apps: Vec::new(),
             front: None,
             front_script: VecDeque::new(),
+            stop: std::sync::Arc::default(),
             cached: None,
         }
     }
@@ -98,6 +101,10 @@ pub fn png(width: u32, height: u32) -> Vec<u8> {
 }
 
 impl Desktop for MockDesktop {
+    fn stop_requested(&mut self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn capture(&mut self) -> Result<RawCapture> {
         self.events.push(Event::Capture);
         let bytes = match &self.cached {

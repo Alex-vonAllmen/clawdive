@@ -455,6 +455,15 @@ impl<'a> Agent<'a> {
                                 break;
                             }
                             Authorization::Approved(approved) => {
+                                // A prompt can stay open for minutes. A stop
+                                // that arrived while it did wins over the
+                                // approval: the action does not run.
+                                if asked && self.desktop.stop_requested() {
+                                    return Outcome::Stopped {
+                                        reason: "stopped by the user".into(),
+                                        steps: steps_before,
+                                    };
+                                }
                                 let acting = Instant::now();
                                 if asked {
                                     // Answering the prompt may have moved

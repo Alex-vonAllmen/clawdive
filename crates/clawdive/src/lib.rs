@@ -7,6 +7,7 @@
 //! * [`desktop`]: screenshots and input events.
 //! * [`agent`]: the loop that ties them together.
 //! * [`engine`]: the same loop driven by a host app over JSON Lines.
+//! * [`mcp`]: the same loop offered to other agents as an MCP server.
 //! * [`ui`]: progress, confirmations and questions.
 //! * [`approval`]: approval prompts that reach the user's phone.
 //!
@@ -19,5 +20,6 @@ pub mod config;
 pub mod desktop;
 pub mod engine;
 pub mod llm;
+pub mod mcp;
 pub mod prompt;
 pub mod ui;

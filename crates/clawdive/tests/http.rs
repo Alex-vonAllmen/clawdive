@@ -1418,3 +1418,537 @@ fn prompts_answered_on_the_screen_are_logged_too() {
     assert_eq!(records[1]["event"], "approved");
     assert_eq!(records[1]["answered_on"], "screen");
 }
+
+/// A scripted client for `clawdive mcp`.
+struct McpClient {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: mpsc::Receiver<Value>,
+    /// Notifications the server sent, in order.
+    notifications: Vec<Value>,
+    next_id: i64,
+}
+
+/// The `_meta` a client on the stateless protocol revision sends.
+fn modern_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "modern-test", "version": "2"},
+    })
+}
+
+impl McpClient {
+    fn start(model: &str, extra_args: &[&str], environment: &[(&str, &std::path::Path)]) -> McpClient {
+        let mut child = clawdive()
+            .envs(environment.iter().copied())
+            // A system dialog would block a test machine that has a screen.
+            .args(["mcp", "--base-url", model, "--model", "fake", "--confirm-ui", "terminal"])
+            .args(extra_args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("starting the MCP server");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, lines) = mpsc::channel();
+        thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                // Everything on standard output must be a protocol message.
+                let value =
+                    serde_json::from_str::<Value>(&line).unwrap_or_else(|_| panic!("not JSON: {line}"));
+                assert_eq!(value["jsonrpc"], "2.0", "{line}");
+                if sender.send(value).is_err() {
+                    return;
+                }
+            }
+        });
+        McpClient { child, stdin, lines, notifications: Vec::new(), next_id: 0 }
+    }
+
+    /// A client that has done the handshake of the older protocol revisions.
+    fn connected(model: &str, extra_args: &[&str], environment: &[(&str, &std::path::Path)]) -> McpClient {
+        let mut client = McpClient::start(model, extra_args, environment);
+        let hello = client.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "legacy-test", "version": "1"},
+            }),
+        );
+        assert_eq!(hello["result"]["protocolVersion"], "2025-06-18", "{hello}");
+        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        client
+    }
+
+    fn send(&mut self, message: &Value) {
+        use std::io::Write;
+        writeln!(self.stdin.as_mut().expect("the connection is open"), "{message}")
+            .expect("writing to the server");
+    }
+
+    /// Sends a request without waiting for its answer. Returns its id.
+    fn begin(&mut self, method: &str, params: Value) -> i64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    /// Waits for the answer to request `id`, keeping notifications aside.
+    fn answer(&mut self, id: i64) -> Value {
+        loop {
+            let message = self.lines.recv_timeout(Duration::from_secs(30)).expect("the server went quiet");
+            if message.get("method").is_some() {
+                self.notifications.push(message);
+            } else if message["id"] == id {
+                return message;
+            } else {
+                panic!("an answer to a request that is not waiting: {message}");
+            }
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.begin(method, params);
+        self.answer(id)
+    }
+
+    /// Calls a tool and returns its result.
+    fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        let answer = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
+        assert!(answer.get("error").is_none(), "{answer}");
+        answer["result"].clone()
+    }
+
+    /// Polls until the task is no longer running, and returns that result.
+    fn wait_for_the_end(&mut self) -> Value {
+        for _ in 0..40 {
+            let result = self.call("task_status", json!({"wait_secs": 1}));
+            if result["structuredContent"]["state"] != "running" {
+                return result;
+            }
+        }
+        panic!("the task never ended");
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Model replies that keep a task busy for a long time, a little at a time.
+fn slow_script() -> Vec<(u16, Value)> {
+    (0..30).map(|_| (200, openai_batch(json!([{"action": "wait", "ms": 400}])))).collect()
+}
+
+#[test]
+fn mcp_runs_a_task_for_a_client_of_the_older_protocol() {
+    let (model, seen) = serve(vec![
+        (
+            200,
+            openai_batch(json!([
+                {"action": "open_app", "app": "Notes", "note": "Open Notes"},
+                {"action": "type", "text": "milk"}
+            ])),
+        ),
+        (200, openai_batch(json!([{"action": "done", "summary": "Typed the list."}]))),
+    ]);
+    let mut client = McpClient::start(&model, &[], &[]);
+
+    // The handshake. A revision the server does not know gets its newest
+    // handshake-based one back.
+    let hello = client.request(
+        "initialize",
+        json!({"protocolVersion": "2031-01-01", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+    );
+    let result = &hello["result"];
+    assert_eq!(result["protocolVersion"], "2025-11-25");
+    assert_eq!(result["serverInfo"]["name"], "clawdive");
+    assert_eq!(result["capabilities"], json!({"tools": {}}));
+    assert!(result["instructions"].as_str().unwrap().contains("run_task"));
+    assert!(result.get("resultType").is_none(), "{result}");
+    client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    assert_eq!(client.request("ping", json!({}))["result"], json!({}));
+
+    let listed = client.request("tools/list", json!({}));
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["run_task", "task_status", "stop_task"]);
+
+    // One call runs the whole task, with progress on the way.
+    let answer = client.request(
+        "tools/call",
+        json!({
+            "name": "run_task",
+            "arguments": {"task": "write a grocery list"},
+            "_meta": {"progressToken": "p1"},
+        }),
+    );
+    let result = &answer["result"];
+    assert_eq!(result["isError"], false, "{result}");
+    assert!(result.get("resultType").is_none());
+    let content = &result["structuredContent"];
+    assert_eq!(content["state"], "done");
+    assert_eq!(content["steps"], 2);
+    assert_eq!(content["summary"], "Typed the list.");
+    assert_eq!(content["task"], "write a grocery list");
+    assert_eq!(content["model_calls"], 2);
+    assert_eq!(content["dry_run"], false);
+    assert_eq!(content["waiting_for_approval"], Value::Null);
+    assert!(content["task_id"].as_str().unwrap().starts_with("task-"));
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("Done in 2 step(s)") && text.ends_with("Typed the list."), "{text}");
+
+    let progress: Vec<&Value> =
+        client.notifications.iter().filter(|message| message["method"] == "notifications/progress").collect();
+    assert!(!progress.is_empty());
+    assert_eq!(progress[0]["params"]["progressToken"], "p1");
+    assert_eq!(progress[0]["params"]["progress"], 1);
+    assert_eq!(progress[0]["params"]["total"], 40);
+    assert_eq!(progress[0]["params"]["message"], "open app \"Notes\" (Open Notes)");
+
+    // The task's text reached the model, and the finished task can still be
+    // looked at.
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert!(requests[0].body.to_string().contains("write a grocery list"));
+    let again = client.call("task_status", json!({"task_id": content["task_id"], "wait_secs": 0}));
+    assert_eq!(again["structuredContent"]["state"], "done");
+}
+
+#[test]
+fn mcp_serves_the_stateless_protocol_revision() {
+    let (model, _seen) =
+        serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Nothing to do."}])))]);
+    // No handshake: every request says what it speaks.
+    let mut client = McpClient::start(&model, &[], &[]);
+
+    let found = client.request("server/discover", json!({"_meta": modern_meta()}));
+    let result = &found["result"];
+    assert_eq!(result["resultType"], "complete", "{found}");
+    assert_eq!(result["supportedVersions"][0], "2026-07-28");
+    assert_eq!(result["capabilities"], json!({"tools": {}}));
+    assert_eq!(result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "clawdive");
+    assert!(result["ttlMs"].as_u64().unwrap() > 0);
+    assert_eq!(result["cacheScope"], "public");
+
+    let listed = client.request("tools/list", json!({"_meta": modern_meta()}));
+    assert_eq!(listed["result"]["resultType"], "complete");
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 3);
+    assert!(listed["result"]["ttlMs"].is_u64());
+    assert_eq!(listed["result"]["cacheScope"], "public");
+
+    let called = client.request(
+        "tools/call",
+        json!({"name": "run_task", "arguments": {"task": "check the screen"}, "_meta": modern_meta()}),
+    );
+    assert_eq!(called["result"]["resultType"], "complete", "{called}");
+    assert_eq!(called["result"]["structuredContent"]["state"], "done");
+    assert_eq!(called["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "clawdive");
+
+    // A revision the server does not speak is refused with the ones it does.
+    let mut meta = modern_meta();
+    meta["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
+    let refused = client.request("tools/list", json!({"_meta": meta}));
+    assert_eq!(refused["error"]["code"], -32022, "{refused}");
+    assert_eq!(refused["error"]["data"]["requested"], "2099-01-01");
+    assert_eq!(refused["error"]["data"]["supported"][0], "2026-07-28");
+
+    // A request without the client's capabilities is malformed.
+    let malformed = client
+        .request("tools/list", json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}));
+    assert_eq!(malformed["error"]["code"], -32602, "{malformed}");
+    // `ping` is gone from this revision.
+    assert_eq!(client.request("ping", json!({"_meta": modern_meta()}))["error"]["code"], -32601);
+}
+
+#[test]
+fn mcp_answers_protocol_errors() {
+    let (model, _seen) = serve(vec![]);
+    let mut client = McpClient::connected(&model, &[], &[]);
+    assert_eq!(client.request("resources/list", json!({}))["error"]["code"], -32601);
+    let unknown = client.request("tools/call", json!({"name": "format_disk", "arguments": {}}));
+    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+
+    // Not JSON, and not an object.
+    client.send(&json!("just a string"));
+    let reply = client.lines.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(reply["error"]["code"], -32600, "{reply}");
+    assert_eq!(reply["id"], Value::Null);
+    {
+        use std::io::Write;
+        writeln!(client.stdin.as_mut().unwrap(), "{{ not json").unwrap();
+    }
+    let reply = client.lines.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(reply["error"]["code"], -32700, "{reply}");
+
+    // Mistakes in a tool's arguments go back to the calling model as a
+    // result it can read, and start nothing.
+    for (tool, arguments, expected) in [
+        ("run_task", json!({}), "`task` must say what to do"),
+        ("run_task", json!({"task": "   "}), "`task` must say what to do"),
+        ("run_task", json!({"task": "x", "wait_secs": -5}), "`wait_secs` must be"),
+        ("run_task", json!({"task": "x".repeat(8001)}), "longer than 8000"),
+        ("task_status", json!({}), "No task has been started yet"),
+        ("stop_task", json!({"task_id": "task-nope"}), "There is no task \"task-nope\""),
+    ] {
+        let result = client.call(tool, arguments);
+        assert_eq!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+        assert!(result.get("structuredContent").is_none());
+    }
+}
+
+#[test]
+fn mcp_task_outlives_the_call_and_is_polled_then_stopped() {
+    let (model, _seen) = serve(slow_script());
+    let mut client = McpClient::connected(&model, &[], &[]);
+
+    // The call comes back before the task ends, so that no client times out.
+    let started = std::time::Instant::now();
+    let result = client.call("run_task", json!({"task": "wait around", "wait_secs": 1}));
+    assert!(started.elapsed() < Duration::from_secs(8));
+    let content = &result["structuredContent"];
+    assert_eq!(content["state"], "running", "{result}");
+    assert_eq!(result["isError"], false);
+    let id = content["task_id"].as_str().unwrap().to_string();
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("is still running") && text.contains(&format!("task_id \"{id}\"")), "{text}");
+
+    // Only one task at a time.
+    let busy = client.call("run_task", json!({"task": "something else"}));
+    assert_eq!(busy["isError"], true);
+    assert!(busy["content"][0]["text"].as_str().unwrap().contains("still running"), "{busy}");
+
+    // Looking without waiting, and waiting a little.
+    let look = client.call("task_status", json!({"wait_secs": 0}));
+    assert_eq!(look["structuredContent"]["state"], "running");
+    let later = client.call("task_status", json!({"task_id": id, "wait_secs": 1}));
+    assert_eq!(later["structuredContent"]["state"], "running");
+    assert!(later["structuredContent"]["steps"].as_u64().unwrap() >= 1);
+    assert_eq!(later["structuredContent"]["activity"], "wait 400 ms");
+
+    // Stopping it.
+    let stopped = client.call("stop_task", json!({}));
+    let content = &stopped["structuredContent"];
+    assert_eq!(content["state"], "stopped", "{stopped}");
+    assert_eq!(content["summary"], "stop_task was called");
+    assert_eq!(content["task_id"], id.as_str());
+    // Stopping twice is harmless, and the next task can start.
+    assert_eq!(client.call("stop_task", json!({}))["structuredContent"]["state"], "stopped");
+    let next = client.call("run_task", json!({"task": "again", "wait_secs": 0}));
+    assert_eq!(next["structuredContent"]["state"], "running");
+    assert_ne!(next["structuredContent"]["task_id"], id.as_str());
+    // The earlier task is no longer remembered.
+    assert_eq!(client.call("task_status", json!({"task_id": id}))["isError"], true);
+}
+
+#[test]
+fn mcp_cancelling_the_call_that_started_a_task_stops_the_task() {
+    let (model, _seen) = serve(slow_script());
+    let mut client = McpClient::connected(&model, &[], &[]);
+    let call = client.begin("tools/call", json!({"name": "run_task", "arguments": {"task": "wait around"}}));
+    thread::sleep(Duration::from_millis(800));
+    client
+        .send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}}));
+
+    // The cancelled call gets no answer (`answer` would panic on one), and
+    // the task winds down.
+    let ended = client.wait_for_the_end();
+    assert_eq!(ended["structuredContent"]["state"], "stopped", "{ended}");
+    assert_eq!(ended["structuredContent"]["summary"], "the client cancelled the call that started the task");
+
+    // Cancelling a call that only waits does not stop anything.
+    let started = client.call("run_task", json!({"task": "wait again", "wait_secs": 0}));
+    assert_eq!(started["structuredContent"]["state"], "running");
+    let waiting = client.begin("tools/call", json!({"name": "task_status", "arguments": {"wait_secs": 30}}));
+    client.send(
+        &json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": waiting}}),
+    );
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(client.call("task_status", json!({"wait_secs": 0}))["structuredContent"]["state"], "running");
+}
+
+#[test]
+fn mcp_stops_the_task_and_exits_when_the_client_goes_away() {
+    let (model, seen) = serve(slow_script());
+    let mut client = McpClient::connected(&model, &[], &[]);
+    let started = client.call("run_task", json!({"task": "wait around", "wait_secs": 0}));
+    assert_eq!(started["structuredContent"]["state"], "running");
+    thread::sleep(Duration::from_millis(600));
+
+    // The client closes its end. Nobody is watching the Mac's task now.
+    drop(client.stdin.take());
+    let closed = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = client.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(closed.elapsed() < Duration::from_secs(10), "the server kept running");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success());
+    // It stopped long before the thirty model calls the script had for it.
+    assert!(seen.try_iter().count() < 15);
+}
+
+#[test]
+fn mcp_keeps_the_approval_gate_and_records_who_started_what() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("approvals.jsonl");
+    let delete = || {
+        vec![
+            (200, openai_batch(json!([{"action": "key", "keys": "cmd+delete", "note": "Delete the file"}]))),
+            (200, openai_batch(json!([{"action": "done", "summary": "Finished."}]))),
+        ]
+    };
+
+    // Nobody can be asked: no dialog on this machine and no phone. The
+    // action is declined, and the caller is told.
+    let (model, seen) = serve(delete());
+    let mut client = McpClient::connected(&model, &[], &[("CLAWDIVE_AUDIT_LOG", &log)]);
+    let result = client.call("run_task", json!({"task": "delete the old report"}));
+    let content = &result["structuredContent"];
+    assert_eq!(content["state"], "done", "{result}");
+    assert_eq!(content["approvals"], json!({"asked": 1, "approved": 0, "declined": 1}));
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("1 asked, 0 allowed, 1 declined"));
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert!(requests[1].body.to_string().contains("The user declined this action."));
+    drop(client);
+
+    // With a phone set up, the owner allows it there. The caller has no say
+    // in that: the tool takes no argument that reaches the gate.
+    let (model, _seen) = serve(delete());
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    let config = approval_config_file(directory.path(), &model, &ntfy, "remote");
+    let mut client =
+        McpClient::start(&model, &["--config", config.to_str().unwrap()], &[("CLAWDIVE_AUDIT_LOG", &log)]);
+    let result = client.request(
+        "tools/call",
+        json!({
+            "name": "run_task",
+            "arguments": {"task": "delete the old report", "confirm": "never", "approval": "screen"},
+            "_meta": modern_meta(),
+        }),
+    );
+    let content = &result["result"]["structuredContent"];
+    assert_eq!(content["state"], "done", "{result}");
+    assert_eq!(content["approvals"], json!({"asked": 1, "approved": 1, "declined": 0}));
+    assert!(ntfy.published()[0]["message"].as_str().unwrap().contains("press cmd+delete"));
+
+    // The record: each task's start with who said they asked, then its
+    // prompt and how that was settled.
+    let records = audit_records(&log);
+    let events: Vec<&str> = records.iter().map(|record| record["event"].as_str().unwrap()).collect();
+    assert_eq!(
+        events,
+        vec!["task_started", "requested", "declined", "task_started", "requested", "approved"]
+    );
+    assert_eq!(records[0]["origin"], "mcp");
+    assert_eq!(records[0]["task"], "delete the old report");
+    assert_eq!(records[0]["client"], json!({"name": "legacy-test", "version": "1"}));
+    assert_eq!(records[0]["task_id"], result_task_id(&records[0]));
+    assert!(is_rfc3339_utc(&records[0]["at"]));
+    assert_eq!(records[2]["answered_on"], "screen");
+    assert_eq!(records[3]["client"]["name"], "modern-test");
+    assert_eq!(records[3]["task_id"], content["task_id"]);
+    assert_eq!(records[5]["answered_on"], "phone");
+    // `approval log` still lists the prompts, and is not confused by the
+    // new kind of record.
+    let output = clawdive().env("CLAWDIVE_AUDIT_LOG", &log).args(["approval", "log"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 2);
+}
+
+/// The task id of a `task_started` record, checked for its shape.
+fn result_task_id(record: &Value) -> Value {
+    let id = record["task_id"].as_str().unwrap();
+    assert!(id.starts_with("task-") && id.len() == 17, "{id}");
+    json!(id)
+}
+
+#[test]
+fn mcp_hands_a_question_from_the_model_back_to_the_caller() {
+    let (model, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "ask", "question": "Which of the two Sams?"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "should not get here"}]))),
+    ]);
+    let mut client = McpClient::connected(&model, &[], &[]);
+    let result = client.call("run_task", json!({"task": "mail Sam"}));
+    let content = &result["structuredContent"];
+    assert_eq!(content["state"], "needs_input", "{result}");
+    assert_eq!(content["question"], "Which of the two Sams?");
+    assert_eq!(content["summary"], Value::Null);
+    assert_eq!(result["isError"], false);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("needs an answer: Which of the two Sams?") && text.contains("start a new task"),
+        "{text}"
+    );
+}
+
+#[test]
+fn mcp_reports_a_failed_task_and_a_dry_run() {
+    // The model server refuses the key.
+    let (model, _seen) = serve(vec![(401, json!({"error": {"message": "bad key"}}))]);
+    let mut client = McpClient::connected(&model, &[], &[]);
+    let result = client.call("run_task", json!({"task": "anything"}));
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(result["structuredContent"]["state"], "failed");
+    assert!(result["content"][0]["text"].as_str().unwrap().starts_with("Failed after 0 step(s)"), "{result}");
+    drop(client);
+
+    let (model, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "type", "text": "hello"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Typed it."}]))),
+    ]);
+    let mut client = McpClient::connected(&model, &[], &[]);
+    let result = client.call("run_task", json!({"task": "type hello", "dry_run": true}));
+    assert_eq!(result["structuredContent"]["dry_run"], true);
+    assert!(
+        result["content"][0]["text"].as_str().unwrap().contains("dry run: nothing was performed"),
+        "{result}"
+    );
+}
+
+#[test]
+fn mcp_starts_nothing_off_the_record_and_never_without_the_gate() {
+    // The log's directory cannot be made, because a file is in the way.
+    let directory = tempfile::tempdir().unwrap();
+    let blocker = directory.path().join("blocker");
+    std::fs::write(&blocker, "").unwrap();
+    let log = blocker.join("approvals.jsonl");
+    let (model, seen) = serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "x"}])))]);
+    let mut client = McpClient::connected(&model, &[], &[("CLAWDIVE_AUDIT_LOG", &log)]);
+    let result = client.call("run_task", json!({"task": "anything"}));
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(result["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("could not be written to the approval log"));
+    assert_eq!(client.call("task_status", json!({}))["isError"], true);
+    assert_eq!(seen.try_iter().count(), 0);
+    drop(client);
+
+    // With confirmation off there would be no gate between the caller and
+    // the Mac, so the server does not start.
+    let output = clawdive()
+        .args(["mcp", "--base-url", "http://127.0.0.1:9", "--model", "m", "--confirm", "never"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not run with confirm = \"never\""));
+}

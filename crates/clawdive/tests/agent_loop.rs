@@ -917,3 +917,42 @@ fn json_mode_accepts_a_batch() {
     assert_eq!(outcome, Outcome::Done { summary: "ok".into(), steps: 2 });
     assert_eq!(desktop.performed().len(), 2);
 }
+
+#[test]
+fn a_stop_that_arrives_while_a_prompt_is_open_wins_over_the_approval() {
+    /// A user who is asked, and whose run is stopped before they answer yes.
+    struct StoppedWhileAsked {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        asked: usize,
+    }
+    impl Ui for StoppedWhileAsked {
+        fn confirm(&mut self, _: &Step, _: Reason) -> bool {
+            self.asked += 1;
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+        fn ask(&mut self, _: &str) -> Option<String> {
+            None
+        }
+        fn report(&mut self, _: &Report) {}
+    }
+
+    let model = ScriptedModel::new(vec![
+        call(json!({"actions": [
+            {"action": "type", "text": "Dear Sam"},
+            {"action": "key", "keys": "cmd+return", "note": "Send it"}
+        ]})),
+        call(json!({"action": "done", "summary": "Sent."})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = StoppedWhileAsked { stop: desktop.stop.clone(), asked: 0 };
+    let config = config();
+    let outcome = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("mail Sam");
+
+    assert!(matches!(outcome, Outcome::Stopped { .. }), "{outcome:?}");
+    assert_eq!(ui.asked, 1);
+    // The text was typed before the prompt; the send that was approved
+    // after the stop never happened, and the model was not asked again.
+    assert_eq!(desktop.performed(), vec![&Action::Type { text: "Dear Sam".into() }]);
+    assert_eq!(model.calls(), 1);
+}
