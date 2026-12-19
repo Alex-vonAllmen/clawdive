@@ -30,7 +30,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 233 tests on Linux and macOS in CI |
+| Everything else | 235 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -248,7 +248,7 @@ Not started, and it conflicts with "any model": only providers with a real-time 
 - Clicks on consequential buttons are not caught unless the model flags them (item 3 above).
 - Text containing a line break always asks for approval, because a line break submits when typed key by key. With paste typing it does not submit, so that prompt is stricter than it needs to be.
 - Prompt injection from on-screen content is mitigated by the prompt and the approval gate, not prevented.
-- A line break in typed text always asks, because it sends in chat apps. In a browser's address bar it only loads a page, and two hands-on runs asked there (confirmed from the prompt itself: a URL typed with a line break at its end). The gate cannot tell the two apart without knowing which field has the focus; the accessibility-label check above would give it that. Until then it stays cautious.
+- A line break in typed text asks, because it sends in chat apps. One exception was made after it had produced the most prompts in real use, two of three in a single mail task: a single web address followed by one line break is let through, as that is how an agent loads a page from the address bar. The exception costs nothing the gate had: the same address without the line break, followed by a press of Return, was never asked about. It does mean a bare link typed into a chat field is sent unasked. Knowing which field has the focus (the accessibility-label check above) would make the rule exact.
 
 ### Cost reporting
 

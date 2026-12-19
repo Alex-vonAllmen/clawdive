@@ -581,11 +581,6 @@ impl<'a> ApprovalUi<'a> {
     /// The first answer from any of them counts.
     fn resolve(&mut self, step: &Step, reason: Reason) -> Resolution {
         let phone = self.ntfy.as_ref().filter(|_| self.ask != AskWhere::Screen);
-        // Nothing to race: ask on the screen and wait.
-        if phone.is_none() && self.side.is_none() {
-            return Resolution::answered(self.inner.confirm(step, reason), "screen");
-        }
-
         let mut remote = None;
         if let Some(ntfy) = phone {
             let text = approval_text(step, reason, self.detail);
@@ -597,29 +592,29 @@ impl<'a> ApprovalUi<'a> {
                         "waiting for approval on your phone (up to {minutes} min; no answer declines)"
                     )));
                 }
-                Err(error) => {
-                    self.inner.report(&Report::Info(format!(
-                        "could not send the approval request to your phone: {error:#}"
-                    )));
-                    if self.side.is_none() {
-                        // With the screen as a second channel the question
-                        // can still be asked there. Without it, nobody can
-                        // say yes.
-                        if self.ask == AskWhere::Both {
-                            return Resolution::answered(self.inner.confirm(step, reason), "screen");
-                        }
-                        return Resolution::unanswered("not_delivered");
-                    }
-                }
+                Err(error) => self.inner.report(&Report::Info(format!(
+                    "could not send the approval request to your phone: {error:#}"
+                ))),
             }
         }
         let deadline = Instant::now() + self.timeout;
 
         let winner = {
-            // On the screen too, where it is asked for and this interface's
-            // prompt can be taken down again once another channel answers.
+            // On the screen, where it is asked for, with a prompt that can be
+            // taken down again: when another channel answers first, or when
+            // nobody answers in time.
             let mut local =
                 if self.ask == AskWhere::Remote { None } else { self.inner.begin_confirm(step, reason) };
+            if local.is_none() && remote.is_none() && self.side.is_none() {
+                drop(local);
+                // The phone was the only channel and could not be reached:
+                // nobody can say yes.
+                if self.ask == AskWhere::Remote {
+                    return Resolution::unanswered("not_delivered");
+                }
+                // This interface can only ask on the screen and wait.
+                return Resolution::answered(self.inner.confirm(step, reason), "screen");
+            }
             let winner = loop {
                 match local.as_mut() {
                     Some(local) => {

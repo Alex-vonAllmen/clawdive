@@ -168,14 +168,25 @@ fn confirm_message(step: &Step, reason: Reason) -> String {
     format!("Allow this action?\n\n{action}\n\nAsked because {reason}.{note}")
 }
 
+/// Whether the dialog's output says it closed by itself, unanswered.
+fn dialog_gave_up(output: &str) -> bool {
+    output.contains("gave up:true")
+}
+
 /// An Allow/Deny dialog that is on the screen, and can be taken down again
 /// if the question is answered on the user's phone first.
 struct PendingDialog {
     child: std::process::Child,
+    /// The dialog closed by itself because nobody answered.
+    gave_up: bool,
 }
 
 impl PendingConfirm for PendingDialog {
     fn poll(&mut self, wait: Duration) -> Option<bool> {
+        if self.gave_up {
+            std::thread::sleep(wait);
+            return None;
+        }
         let deadline = std::time::Instant::now() + wait;
         loop {
             match self.child.try_wait() {
@@ -184,6 +195,12 @@ impl PendingConfirm for PendingDialog {
                     if let Some(mut stdout) = self.child.stdout.take() {
                         use std::io::Read;
                         let _ = stdout.read_to_string(&mut output);
+                    }
+                    // A dialog that closed by itself was answered by nobody.
+                    // That is for whoever waits on it to time out, not a no.
+                    if dialog_gave_up(&output) {
+                        self.gave_up = true;
+                        return None;
                     }
                     // Deny, Escape and a failed dialog all decline.
                     return Some(dialog_allowed(&output));
@@ -251,7 +268,7 @@ pub fn begin_dialog_confirm<'a>(step: &Step, reason: Reason) -> Option<Box<dyn P
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    Some(Box::new(PendingDialog { child }))
+    Some(Box::new(PendingDialog { child, gave_up: false }))
 }
 
 /// `Some(answer)` if the dialog was shown, `None` if it could not be.
