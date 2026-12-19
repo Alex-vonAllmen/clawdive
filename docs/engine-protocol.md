@@ -60,7 +60,7 @@ Answers a request from the engine. `id` is the request's `id`. The other fields 
 
 ## Engine to host: requests
 
-Each request has an `id`. The host answers every request with a `reply` carrying that `id`. Capture and perform requests time out after 60 seconds; confirm and ask after 10 minutes.
+Each request has an `id`. The host answers every request with a `reply` carrying that `id`. Capture and perform requests time out after 60 seconds; ask after 10 minutes. A confirm request is withdrawn with `cancel` when nobody answers in time (see `confirm` below).
 
 ### `capture`
 
@@ -129,6 +129,8 @@ Ask the user whether an action may run.
 Reply `{"type": "reply", "id": 3, "approved": true}`. Anything other than `"approved": true`, including no reply before the timeout, declines the action. `note` is the model's own description of the step and may be `null`.
 
 When the user has set up approval on their phone as well, the engine asks there at the same time and takes the first answer. If the phone answers first, the engine sends a `cancel` event for this request.
+
+A prompt that nobody answers within `[approval] timeout_secs` (five minutes unless changed) is declined: the engine sends `cancel` for the request and records it as timed out.
 
 The engine records every prompt and its outcome in the approval log (see the README). The host does not need to. If the log cannot be written, the engine declines the action without sending `confirm`.
 

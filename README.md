@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (233 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (235 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -168,7 +168,7 @@ The file is `~/Library/Logs/ClawDive/approvals.jsonl`, one JSON object per line,
 {"event":"approved","id":"5f0c…","at":"2026-12-19T08:14:08Z","answered_on":"phone","waited_ms":6412}
 ```
 
-The second line's `event` is `approved`, `declined`, `timed_out` (nobody answered) or `not_delivered` (the prompt could not be sent and there was no other channel). `answered_on` is `screen`, `phone`, `agent` (the agent that started the task, where you allowed that) or `null`. A `requested` line with no partner means ClawDive was stopped while the prompt was open; `approval log` shows it as `unsettled`.
+The second line's `event` is `approved`, `declined`, `timed_out` (nobody answered on any channel within `timeout_secs`) or `not_delivered` (the prompt could not be sent and there was no other channel). `answered_on` is `screen`, `phone`, `agent` (the agent that started the task, where you allowed that) or `null`. A `requested` line with no partner means ClawDive was stopped while the prompt was open; `approval log` shows it as `unsettled`.
 
 - **Nothing is approved off the record.** If the log cannot be written, the prompt is not raised and the action is declined.
 - **It records prompts, not every action.** Actions that needed no approval are not in it. For a full record of one run, use `--trace-dir`.
@@ -336,7 +336,7 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 - the model marked as consequential (the prompt tells it to mark anything that sends, deletes, pays, changes settings or runs a command),
 - is a shortcut that deletes, sends or logs out (⌘⌫, ⌘↩, ⇧⌘Q and similar),
-- types text containing a line break, which submits in many apps,
+- types text containing a line break, which submits in many apps (a single web address followed by Return is let through: that is how a page is loaded from the address bar),
 - types text that looks like a destructive or privileged shell command.
 
 `confirm = "always"` asks before every action. `confirm = "never"` turns approval off.

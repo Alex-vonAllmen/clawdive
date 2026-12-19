@@ -2574,3 +2574,26 @@ fn mcp_lets_the_agent_pass_on_an_answer_only_where_the_user_turned_that_on() {
         vec!["ClawDive: allow this action?", "ClawDive: answered by the agent", "ClawDive finished"]
     );
 }
+
+#[test]
+fn a_screen_prompt_nobody_answers_is_recorded_as_timed_out_not_as_a_no() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("approvals.jsonl");
+    let config = ApprovalConfig {
+        timeout_secs: 1,
+        audit_log: log.to_str().unwrap().into(),
+        ..ApprovalConfig::default()
+    };
+    // A dialog on the screen of a Mac with nobody at it.
+    let mut screen = ScreenUi::new(Screen::NobodyThere);
+    let mut ui = ApprovalUi::new(&mut screen, &config, "answer Sam").unwrap();
+    assert!(!ui.confirm(&send_step(), Reason::DeclaredByModel));
+    // The prompt is taken down when the time is up.
+    assert!(*screen.cancelled.lock().unwrap());
+    assert!(screen.infos.iter().any(|info| info == "no answer in time; the action is declined"));
+
+    let records = audit_records(&log);
+    assert_eq!(records[0]["asked_on"], json!(["screen"]));
+    assert_eq!(records[1]["event"], "timed_out", "{records:?}");
+    assert_eq!(records[1]["answered_on"], Value::Null);
+}
