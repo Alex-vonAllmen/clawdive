@@ -110,6 +110,30 @@ enum Command {
     Config {
         #[command(flatten)]
         settings: Settings,
+        /// Print the config file's settings as JSON, with whether they are
+        /// usable and the presets a model can be chosen from. For programs.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change settings in the config file, keeping the rest of it as it is.
+    /// Refuses a change that would leave a file ClawDive cannot use.
+    Set {
+        /// Settings as path=value, such as agent.confirm=always or
+        /// privacy.redact=false. A value is read as JSON where it is JSON
+        /// (true, 120, ["a","b"]) and as text otherwise.
+        pairs: Vec<String>,
+        /// Settings as one JSON object of path to value; null removes one.
+        #[arg(long)]
+        json: Option<String>,
+        /// Replace the model's settings with this preset's.
+        #[arg(long)]
+        model_preset: Option<String>,
+        /// Give command-line tools a model of their own, from this preset.
+        #[arg(long)]
+        commander_preset: Option<String>,
+        /// Config file to change instead of ~/.config/clawdive/config.toml.
+        #[arg(long, env = "CLAWDIVE_CONFIG")]
+        config: Option<PathBuf>,
     },
     /// Choose which command-line tools ClawDive may use in place of the
     /// screen. Shows the tools it knows that are installed on this Mac and
@@ -120,6 +144,9 @@ enum Command {
         /// Show what is installed and what is allowed, and change nothing.
         #[arg(long)]
         list: bool,
+        /// The same as JSON, for programs.
+        #[arg(long)]
+        json: bool,
         /// Allow these tools without being asked, by name, separated by
         /// commas; "all" for every one that was found.
         #[arg(long, value_delimiter = ',')]
@@ -680,6 +707,78 @@ fn answer(question: &str) -> Option<String> {
     }
 }
 
+fn command_set(
+    pairs: &[String],
+    json: Option<&str>,
+    model_preset: Option<&str>,
+    commander_preset: Option<&str>,
+    file: Option<PathBuf>,
+) -> Result<ExitCode> {
+    use clawdive::settings::{self, Changes};
+    let file = file
+        .or_else(config::default_path)
+        .context("cannot tell where the config file is: HOME is not set")?;
+    let preset = |name: Option<&str>| match name {
+        None => Ok(None),
+        Some(name) => {
+            settings::preset(name).map(Some).with_context(|| format!("there is no preset {name:?}"))
+        }
+    };
+    let mut changes = Changes {
+        model_preset: preset(model_preset)?,
+        commander_preset: preset(commander_preset)?,
+        set: Vec::new(),
+    };
+    if let Some(json) = json {
+        let object: serde_json::Value = serde_json::from_str(json).context("--json is not valid JSON")?;
+        let object = object.as_object().context("--json must be an object of setting to value")?;
+        changes.set.extend(object.iter().map(|(path, value)| (path.clone(), value.clone())));
+    }
+    for pair in pairs {
+        let (path, value) =
+            pair.split_once('=').with_context(|| format!("{pair:?} is not of the form path=value"))?;
+        // JSON where it is JSON, text otherwise: privacy.redact=false and
+        // model.model=claude-opus-5-5 both do what they look like.
+        let value =
+            serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+        changes.set.push((path.trim().to_string(), value));
+    }
+    if changes.set.is_empty() && changes.model_preset.is_none() && changes.commander_preset.is_none() {
+        bail!("nothing to change. Give settings as path=value, such as agent.confirm=always");
+    }
+    settings::apply(&file, &changes)?;
+    eprintln!("saved to {}", file.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What `clawdive tools --list` shows, as JSON.
+fn command_tools_json(settings: &Settings) -> Result<ExitCode> {
+    use clawdive::catalogue;
+    let config = settings.resolve()?;
+    let found: Vec<serde_json::Value> = catalogue::found()
+        .iter()
+        .map(|tool| {
+            let entry = config.tools.get(tool.known.name);
+            serde_json::json!({
+                "name": tool.known.name,
+                "about": tool.known.about,
+                "path": tool.path.display().to_string(),
+                "in_use": entry.is_some(),
+                "can_read_freely": !tool.known.reads.is_empty(),
+                "reads_freely": entry.is_some_and(|entry| !entry.safe.is_empty()),
+                "reads_in_words": tool.known.reads_in_words,
+            })
+        })
+        .collect();
+    let by_hand: Vec<&String> = config
+        .tools
+        .keys()
+        .filter(|name| !catalogue::KNOWN.iter().any(|known| known.name == *name))
+        .collect();
+    println!("{}", serde_json::json!({"found": found, "by_hand": by_hand}));
+    Ok(ExitCode::SUCCESS)
+}
+
 fn command_tools(settings: &Settings, choice: &ToolChoice) -> Result<ExitCode> {
     use clawdive::catalogue::{self, Found};
     let file = settings
@@ -946,8 +1045,25 @@ fn main() -> ExitCode {
         Command::Approval { command } => command_approval(command),
         Command::Doctor { settings } => command_doctor(settings),
         Command::Init { preset, path, force } => command_init(*preset, path.clone(), *force),
-        Command::Config { settings } => command_config(settings),
-        Command::Tools { settings, list, allow, read_freely, remove } => {
+        Command::Config { settings, json: false } => command_config(settings),
+        Command::Config { settings, json: true } => {
+            match settings.config.clone().or_else(config::default_path) {
+                Some(file) => {
+                    println!("{}", clawdive::settings::describe(&file));
+                    Ok(ExitCode::SUCCESS)
+                }
+                None => Err(anyhow::anyhow!("cannot tell where the config file is: HOME is not set")),
+            }
+        }
+        Command::Set { pairs, json, model_preset, commander_preset, config } => command_set(
+            pairs,
+            json.as_deref(),
+            model_preset.as_deref(),
+            commander_preset.as_deref(),
+            config.clone(),
+        ),
+        Command::Tools { settings, json: true, .. } => command_tools_json(settings),
+        Command::Tools { settings, list, allow, read_freely, remove, .. } => {
             let choice = ToolChoice {
                 list: *list,
                 allow: allow.clone(),

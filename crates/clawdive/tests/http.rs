@@ -2892,3 +2892,65 @@ fn a_secret_a_tool_prints_never_reaches_the_model_server() {
     );
     assert!(!sent.contains("482913") && !sent.contains("k9Xw2mQp7LrT9zzz"), "{sent}");
 }
+
+#[test]
+fn settings_can_be_read_and_changed_by_a_program() {
+    let bench = ToolBench::new();
+    let run = |arguments: &[&str]| bench.clawdive().args(arguments).output().unwrap();
+
+    // No file yet: described as such, with defaults to show.
+    let described: Value = serde_json::from_slice(&run(&["config", "--json"]).stdout).unwrap();
+    assert_eq!(described["exists"], false);
+    assert_eq!(described["config"]["approval"]["ask"], "screen");
+    assert_eq!(described["presets"][0]["name"], "anthropic");
+
+    // Changes are made in one step and the file is started if need be.
+    let saved = run(&[
+        "set",
+        "agent.confirm=always",
+        "privacy.redact=false",
+        "--json",
+        r#"{"app.shortcut": "cmd+shift+space"}"#,
+    ]);
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+    let described: Value = serde_json::from_slice(&run(&["config", "--json"]).stdout).unwrap();
+    assert_eq!(described["exists"], true);
+    assert_eq!(described["problem"], Value::Null);
+    assert_eq!(described["model_preset"], "anthropic");
+    assert_eq!(described["config"]["agent"]["confirm"], "always");
+    assert_eq!(described["config"]["privacy"]["redact"], false);
+    assert_eq!(described["config"]["app"]["shortcut"], "cmd+shift+space");
+
+    // A change that would break the config is refused, with the reason.
+    let refused = run(&["set", "--model-preset", "openai"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("no model selected"));
+    assert_eq!(run(&["set", "--model-preset", "nope", "a=b"]).status.code(), Some(1));
+    assert_eq!(run(&["set"]).status.code(), Some(1));
+    let chosen = run(&[
+        "set",
+        "--model-preset",
+        "openai",
+        "model.model=gpt-6-luna",
+        "--commander-preset",
+        "anthropic",
+        "models.commander.model=claude-haiku-5-5",
+    ]);
+    assert!(chosen.status.success(), "{}", String::from_utf8_lossy(&chosen.stderr));
+    let config = bench.config();
+    assert_eq!(config.model.model, "gpt-6-luna");
+    assert_eq!(config.models.commander.unwrap().model, "claude-haiku-5-5");
+    // What was set before is still there.
+    assert_eq!(config.app.shortcut, "cmd+shift+space");
+
+    // The tools on this machine, for a window to show.
+    let tools: Value = serde_json::from_slice(&run(&["tools", "--json"]).stdout).unwrap();
+    let gog = tools["found"].as_array().unwrap().iter().find(|tool| tool["name"] == "gog").unwrap();
+    assert_eq!(gog["in_use"], false);
+    assert_eq!(gog["can_read_freely"], true);
+    assert!(gog["reads_in_words"].as_str().unwrap().contains("searching mail"));
+    assert!(run(&["tools", "--allow", "gog", "--read-freely"]).status.success());
+    let tools: Value = serde_json::from_slice(&run(&["tools", "--json"]).stdout).unwrap();
+    let gog = tools["found"].as_array().unwrap().iter().find(|tool| tool["name"] == "gog").unwrap();
+    assert_eq!((gog["in_use"].clone(), gog["reads_freely"].clone()), (json!(true), json!(true)));
+}
