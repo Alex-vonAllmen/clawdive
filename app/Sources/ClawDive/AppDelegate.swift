@@ -24,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let inputQueue = DispatchQueue(label: "clawdive.input")
     private var taskRunning = false
     private var engineReady = false
+    /// The id of the engine's `confirm` request whose dialog is on screen.
+    private var openConfirmID: Int?
 
     // MARK: Launch
 
@@ -230,11 +232,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
         case "confirm":
-            engine.reply(to: message, ["approved": confirm(message)])
+            // The dialog runs from the run loop, not from inside this
+            // message handler, so that further engine messages, a `cancel`
+            // among them, are still delivered while it is up.
+            let id = (message["id"] as? NSNumber)?.intValue
+            openConfirmID = id
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                guard let self else { return }
+                let approved = self.confirm(message)
+                // If the engine withdrew the question meanwhile, it was
+                // answered elsewhere and no reply is wanted.
+                guard self.openConfirmID == id else { return }
+                self.openConfirmID = nil
+                engine.reply(to: message, ["approved": approved])
+            }
+
+        case "cancel":
+            // The question was answered on the user's phone, or timed out.
+            if let id = (message["id"] as? NSNumber)?.intValue, id == openConfirmID {
+                openConfirmID = nil
+                NSApp.abortModal()
+                overlay.show("Answered on your phone", for: 4)
+            }
 
         case "ask":
-            let answer = ask(message["question"] as? String ?? "")
-            engine.reply(to: message, ["answer": answer ?? NSNull()])
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                guard let self else { return }
+                let answer = self.ask(message["question"] as? String ?? "")
+                engine.reply(to: message, ["answer": answer ?? NSNull()])
+            }
 
         case "step":
             let number = (message["number"] as? NSNumber)?.intValue ?? 0

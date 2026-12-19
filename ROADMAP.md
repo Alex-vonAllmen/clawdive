@@ -142,7 +142,6 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 - A question from the model cannot be answered remotely; ntfy's buttons carry no typed text.
 - **Starting tasks remotely** is the natural next request and a much larger risk than approving them: it makes the channel a remote control for the Mac. It needs its own decision.
 - Other channels (a Telegram bot, Signal, a phone app of our own) are not built. The code is written so that one can be added beside ntfy.
-- The Swift app does not yet act on the engine's `cancel` event, so its prompt stays up after an answer from the phone.
 
 ## Open
 
