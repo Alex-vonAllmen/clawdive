@@ -139,3 +139,55 @@ final class EngineProcessTests: XCTestCase {
         XCTAssertThrowsError(try engine.start())
     }
 }
+
+final class ShortcutTests: XCTestCase {
+    // Carbon's modifier masks.
+    private let command: UInt32 = 0x0100
+    private let shift: UInt32 = 0x0200
+    private let option: UInt32 = 0x0800
+    private let control: UInt32 = 0x1000
+
+    private func shortcut(_ json: String, layout: [Character: KeyStroke] = [:]) -> Shortcut? {
+        Wire.decode(json).flatMap { Shortcut(wire: $0, layout: layout) }
+    }
+
+    func testReadsTheEnginesForm() {
+        let standard = shortcut(
+            #"{"action":"key","keys":"ctrl+alt+c","modifiers":["alt","ctrl"],"key":{"char":"c"}}"#)
+        XCTAssertEqual(standard, Shortcut.standard)
+        XCTAssertEqual(standard?.keyCode, 8)
+        XCTAssertEqual(standard?.modifiers, control | option)
+        XCTAssertEqual(standard?.label, "⌃⌥C")
+
+        let space = shortcut(
+            #"{"action":"key","keys":"cmd+shift+space","modifiers":["cmd","shift"],"key":{"named":"space","mac_key_code":49}}"#)
+        XCTAssertEqual(space?.keyCode, 49)
+        XCTAssertEqual(space?.modifiers, command | shift)
+        XCTAssertEqual(space?.label, "⇧⌘Space")
+
+        let function = shortcut(
+            #"{"action":"key","keys":"alt+f5","modifiers":["alt"],"key":{"named":"f5","mac_key_code":96}}"#)
+        XCTAssertEqual(function?.keyCode, 96)
+        XCTAssertEqual(function?.label, "⌥F5")
+    }
+
+    func testALetterMeansTheKeyLabelledWithIt() {
+        // On a QWERTZ keyboard "z" sits where a US keyboard has "y".
+        let json = #"{"action":"key","keys":"ctrl+alt+z","modifiers":["alt","ctrl"],"key":{"char":"z"}}"#
+        XCTAssertEqual(shortcut(json, layout: ["z": (code: 0x10, shift: false)])?.keyCode, 0x10)
+        // Without a layout, the US position.
+        XCTAssertEqual(shortcut(json)?.keyCode, 0x06)
+    }
+
+    func testRefusesWhatCannotBeASystemWideShortcut() {
+        // A bare key and Shift alone would take a key away from typing.
+        XCTAssertNil(shortcut(#"{"action":"key","modifiers":[],"key":{"char":"c"}}"#))
+        XCTAssertNil(shortcut(#"{"action":"key","modifiers":["shift"],"key":{"char":"c"}}"#))
+        // fn is not offered for system-wide shortcuts.
+        XCTAssertNil(shortcut(#"{"action":"key","modifiers":["fn","ctrl"],"key":{"char":"c"}}"#))
+        // Not a key at all, and a character no keyboard here has.
+        XCTAssertNil(shortcut(#"{"action":"type","text":"c"}"#))
+        XCTAssertNil(shortcut(#"{"action":"key","modifiers":["ctrl"],"key":{"char":"é"}}"#))
+        XCTAssertNil(shortcut(#"{"modifiers":["ctrl"],"key":{"char":"c"}}"#))
+    }
+}

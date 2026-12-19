@@ -71,7 +71,7 @@ scripts/build-app.sh
 open build/ClawDive.app
 ```
 
-- **Shortcut.** Control-Option-C opens the task window from any app. Type a task and press Return. Escape closes the window.
+- **Shortcut.** Control-Option-C opens the task window from any app. Type a task and press Return. Escape closes the window. To change it, set `shortcut` under `[app]` in `~/.config/clawdive/config.toml`, for example `shortcut = "cmd+shift+space"`, and restart the app. It needs Control, Option or Command. The menu shows the shortcut in use.
 - **Stopping.** Press Escape twice quickly, or choose Stop Task in the ClawDive menu.
 - **Permissions.** Grant Screen Recording and Accessibility to ClawDive itself, not to your terminal, then quit and reopen it. The menu's Check Permissions shows what is granted. Each rebuild changes the app's signature, and macOS then asks again, unless you sign with a stable identity (see the comment at the top of `scripts/build-app.sh`).
 - **API key.** An app started from Finder does not see variables set in a shell. Put the key in `~/.config/clawdive/env` as a `NAME=value` line, for example `ANTHROPIC_API_KEY=...`, and keep that file private (`chmod 600`). If you signed in with `ant auth login` instead of using a key, the app has to be able to find `ant`, which Finder's short `PATH` usually does not include: put your shell's `PATH` in that file with `printf 'PATH=%s\n' "$PATH" > ~/.config/clawdive/env`. The rest of the configuration is the same `~/.config/clawdive/config.toml` the command line uses.

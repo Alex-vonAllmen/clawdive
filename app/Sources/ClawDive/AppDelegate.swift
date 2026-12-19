@@ -11,10 +11,16 @@ import ClawDiveKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let stateItem = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
+    private let newTaskItem = NSMenuItem(title: "New Task…", action: #selector(showComposer), keyEquivalent: "")
     private let stopItem = NSMenuItem(title: "Stop Task", action: #selector(stopTask), keyEquivalent: "")
     private let composer = Composer()
     private let overlay = StatusOverlay()
     private var hotKey: HotKey?
+    /// The shortcut that opens the task window. The engine reports the
+    /// user's choice from the config file once it has started.
+    private var shortcut = Shortcut.standard
+    /// The keys of the keyboard layout in use.
+    private var layout: [Character: KeyStroke] = [:]
     private var escapeMonitor: Any?
     private var lastEscape = Date.distantPast
 
@@ -31,16 +37,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
-        input = InputDriver(layout: KeyMap.currentLayout())
+        layout = KeyMap.currentLayout()
+        input = InputDriver(layout: layout)
         composer.onSubmit = { [weak self] task in self?.start(task) }
 
-        // Control-Option-C opens the task window from anywhere.
-        hotKey = HotKey(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
-            self?.toggleComposer()
-        }
-        if hotKey == nil {
-            setState("The shortcut ⌃⌥C is taken; use the menu")
-        }
+        // The standard shortcut opens the task window from anywhere until
+        // the engine reports the one in the config file.
+        register(Shortcut.standard)
 
         // Escape twice in quick succession stops a running task.
         escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -64,9 +67,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stateItem.isEnabled = false
         menu.addItem(stateItem)
         menu.addItem(.separator())
-        let newTask = NSMenuItem(title: "New Task…  ⌃⌥C", action: #selector(showComposer), keyEquivalent: "")
-        newTask.target = self
-        menu.addItem(newTask)
+        newTaskItem.target = self
+        menu.addItem(newTaskItem)
         stopItem.target = self
         stopItem.isEnabled = false
         menu.addItem(stopItem)
@@ -80,6 +82,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setState(_ text: String) {
         stateItem.title = text
+    }
+
+    /// Registers the shortcut that opens the task window, in place of the
+    /// one registered before, and shows it in the menu.
+    private func register(_ shortcut: Shortcut) {
+        // Releasing the old one unregisters it.
+        hotKey = nil
+        hotKey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.modifiers) { [weak self] in
+            self?.toggleComposer()
+        }
+        self.shortcut = shortcut
+        newTaskItem.title = hotKey == nil
+            ? "New Task…  (\(shortcut.label) could not be registered)"
+            : "New Task…  \(shortcut.label)"
     }
 
     // MARK: Permissions
@@ -196,6 +212,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             engineReady = true
             setState("Ready · \(message["model"] as? String ?? "model unknown")")
+            // The shortcut from the config file, `[app] shortcut`.
+            if let wire = message["shortcut"] as? JSONObject {
+                if let chosen = Shortcut(wire: wire, layout: layout) {
+                    if chosen != shortcut || hotKey == nil {
+                        register(chosen)
+                    }
+                } else {
+                    newTaskItem.title = "New Task…  \(shortcut.label) (the configured shortcut cannot be used)"
+                }
+            }
 
         case "fatal":
             let error = message["error"] as? String ?? "unknown error"
