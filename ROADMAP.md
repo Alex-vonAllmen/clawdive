@@ -29,7 +29,7 @@ What has been confirmed, and how:
 | OpenRouter | Four models completed a short task against the live service, with the mock desktop |
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
-| Everything else | 198 tests on Linux and macOS in CI |
+| Everything else | 204 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -133,6 +133,7 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 - No answer in time, an unreachable server, a wrong code and a malformed answer all decline.
 - The answer goes to the same approval gate as an answer given on the screen; nothing about the gate changed.
 - `detail = "minimal"` keeps the action's content out of the notification.
+- Every prompt, on any channel, is written to an append-only log: when it was raised, the task and action, how it was settled, when, and whether the answer came from the screen or the phone. An approval that cannot be logged is declined. See "Approval log" in the README.
 
 **Still open.**
 
@@ -142,6 +143,8 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 - A question from the model cannot be answered remotely; ntfy's buttons carry no typed text.
 - **Starting tasks remotely** is the natural next request and a much larger risk than approving them: it makes the channel a remote control for the Mac. It needs its own decision.
 - Other channels (a Telegram bot, Signal, a phone app of our own) are not built. The code is written so that one can be added beside ntfy.
+- The approval log is a plain file owned by the user. It is not signed or chained, so it does not prove anything against someone who can act as that user. The log also does not say who tapped the button: ntfy answers carry no identity, only the one-time code.
+- The app acts on the engine's `cancel` event, but that has only been compiled and unit-tested, not tried.
 
 ## Open
 

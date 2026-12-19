@@ -128,6 +128,8 @@ Reply `{"type": "reply", "id": 3, "approved": true}`. Anything other than `"appr
 
 When the user has set up approval on their phone as well, the engine asks there at the same time and takes the first answer. If the phone answers first, the engine sends a `cancel` event for this request.
 
+The engine records every prompt and its outcome in the approval log (see the README). The host does not need to. If the log cannot be written, the engine declines the action without sending `confirm`.
+
 ### `ask`
 
 Put the model's question to the user.
