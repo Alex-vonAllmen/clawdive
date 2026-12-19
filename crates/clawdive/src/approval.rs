@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const RECONNECT_AFTER: Duration = Duration::from_secs(10);
 
 /// Random bytes as lowercase hex.
-fn random_hex(bytes: usize) -> Result<String> {
+pub(crate) fn random_hex(bytes: usize) -> Result<String> {
     let mut buffer = vec![0u8; bytes];
     getrandom::getrandom(&mut buffer).map_err(|error| anyhow!("no source of randomness: {error}"))?;
     Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
@@ -368,6 +368,20 @@ impl AuditLog {
         writeln!(file, "{record}").with_context(|| format!("writing {}", path.display()))?;
         file.sync_data().with_context(|| format!("saving {}", path.display()))?;
         Ok(())
+    }
+
+    /// Records that a task was started from outside this Mac's own terminal
+    /// or app: `origin` says how (`mcp`), `client` who says they asked. The
+    /// client's name is whatever it reported about itself and is not checked.
+    pub fn task_started(&self, task_id: &str, task: &str, origin: &str, client: &Value) -> Result<()> {
+        self.append(&json!({
+            "event": "task_started",
+            "task_id": task_id,
+            "at": now_rfc3339(),
+            "task": task,
+            "origin": origin,
+            "client": client,
+        }))
     }
 
     /// Records that a prompt was raised.

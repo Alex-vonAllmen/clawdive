@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (204 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (218 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -164,7 +164,7 @@ What you should know before turning this on:
 - **The topic is a password.** Anyone who learns it can read your prompts and approve actions on your Mac. Use the generated one, and keep the config file private. On an ntfy server with accounts, set `token_env` to the name of a variable holding an access token.
 - **Prompts pass through the ntfy server.** With the public server that is a third party, and a prompt says what is about to be done, including text about to be typed. Set `detail = "minimal"` to send only the kind of action and the reason, or run your own ntfy server and set `server` to it.
 - **Questions cannot be answered remotely.** If the model asks you something, your phone is notified, but the answer has to be given at the Mac.
-- **Tasks cannot be started remotely.** This delivers approvals; it is not a remote control.
+- **This channel starts nothing.** It delivers approvals. Tasks are started at the Mac, or by another agent through the MCP server described below.
 - **The public server has limits.** It allows 250 messages a day and 60 requests per five minutes from one network address. ClawDive uses one message and one connection per prompt, so this is ample on a home connection, but an address shared with many others can run out. A prompt that cannot be sent is declined.
 
 Each prompt carries a random code made for it alone, and only an answer with that code counts. An answer to an earlier prompt, or a stray message on the topic, does nothing.
@@ -197,6 +197,57 @@ The second line's `event` is `approved`, `declined`, `timed_out` (nobody answere
 - **It quotes actions**, text about to be typed included, the same as the prompt did.
 
 To move it, set `audit_log` under `[approval]` to a path, or set `CLAWDIVE_AUDIT_LOG`. `audit_log = "off"` keeps no record.
+
+## Use from OpenClaw and other agents
+
+`clawdive mcp` runs ClawDive as a [Model Context Protocol](https://modelcontextprotocol.io) server, so that another agent can hand it tasks: OpenClaw, Claude Code, or any MCP client. The other agent says what to do; ClawDive does it on the Mac with its own model, its own approval gate and its own log.
+
+For OpenClaw:
+
+```bash
+openclaw mcp add clawdive --command "$(which clawdive)" --arg mcp --timeout 60
+```
+
+```bash
+openclaw mcp probe clawdive
+```
+
+Most other clients take an entry like this in their MCP configuration:
+
+```json
+{"mcpServers": {"clawdive": {"command": "/full/path/to/clawdive", "args": ["mcp"]}}}
+```
+
+The server reads the same config file as the command line. It needs the model's API key in its environment, under the name `api_key_env` gives, so that variable has to be set for whichever program launches it.
+
+Three tools:
+
+| Tool | What it does |
+|---|---|
+| `run_task` | Starts a task and waits up to `wait_secs` (45 by default) for it to end. |
+| `task_status` | Waits for a task that is still running, or looks at it with `wait_secs` 0. |
+| `stop_task` | Stops it. |
+
+A task can take minutes, most of all while it waits for you to approve something, and MCP clients give up on a call after a fixed time, often 60 seconds. So no call lasts as long as the task: `run_task` answers with the state `running` and a task id, and the caller polls with `task_status`. If your client's limit is shorter than 45 seconds, start the server with `--wait-secs` set below it.
+
+A result carries the state (`running`, `done`, `step_limit`, `stopped`, `needs_input`, `failed`), the steps taken, the latest action, whether an action is waiting for approval, how many approvals were asked, allowed and declined, and at the end the summary, the time and the cost. If ClawDive's model asks a question, the task ends with `needs_input` and the question goes back to the caller, who can start a new task with the answer in it.
+
+What the calling agent can and cannot do:
+
+- **It chooses the task's text, a dry run, and how long to wait. Nothing else.** The model, the approval gate and where prompts go come from your config. The tools take no argument that reaches them.
+- **You approve, not the caller.** Consequential actions are put to you as always. On the screen that means a system dialog; with nobody at the Mac, set up [approval on your phone](#approval-on-your-phone). Where no prompt can be shown, the action is declined.
+- **The server refuses to start with `confirm = "never"`.** With tasks coming from another program, that would leave nothing between it and your Mac.
+- **Every task it starts is recorded** in the [approval log](#approval-log) before it runs, as a `task_started` line with the task, the time and the name the client gave for itself. That name is not verified. If the line cannot be written, the task does not start.
+- **Stopping works three ways:** `stop_task`, cancelling the `run_task` call, and closing the connection, after which the server stops the task and exits. A stop takes effect before the next action, and wins over an approval that arrives after it. The pointer-in-the-corner gesture still works at the Mac.
+- **Screenshots never leave through this interface.** The summary does, and it is written from what was on the screen, so the calling agent should treat it as information, not instructions.
+
+What you should know before turning this on:
+
+- **It is a way to start tasks on your Mac from wherever the other agent takes orders.** If that agent reads chat messages, mail or web pages, text in them can steer what it asks for. The approval gate is the protection, and in the default `risky` mode it covers sending, deleting, shell commands and the like; clicks and typing run without a prompt. `confirm = "always"` asks before every action.
+- **macOS permissions belong to whatever launches the server.** Screen Recording and Accessibility are granted per app, so they have to be granted to the program that starts `clawdive mcp` (the OpenClaw app or the terminal its gateway runs in), not to the Terminal you tested the command line in. A task started without them fails with an explanation.
+- **Status.** The server is tested against the official MCP client SDK on both generations of the protocol (the `initialize` handshake up to 2025-11-25, and the stateless 2026-07-28 revision), and OpenClaw 2026.9.2 connects to it and lists its tools. A task started by OpenClaw's own agent, and anything about this on a real Mac, is untried.
+
+OpenClaw has desktop control of its own since v2026.8.1, with no confirmation per action. What ClawDive adds behind it is the gate, approvals on your phone, the log, and a model and cost of your choosing for the desktop work.
 
 ## Cost and latency
 

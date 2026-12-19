@@ -54,6 +54,24 @@ enum Command {
         #[arg(long)]
         trace_dir: Option<PathBuf>,
     },
+    /// Run as a Model Context Protocol server on standard input and output,
+    /// so that another agent (OpenClaw, Claude Code, any MCP client) can
+    /// hand ClawDive tasks. The caller chooses the task; the model, the
+    /// approval gate and where prompts go stay as configured here.
+    Mcp {
+        #[command(flatten)]
+        settings: Settings,
+        /// Decide on actions but perform none, for every task.
+        #[arg(long)]
+        dry_run: bool,
+        /// Save every screenshot and a step log to this directory.
+        #[arg(long)]
+        trace_dir: Option<PathBuf>,
+        /// Seconds a call waits for a task before answering "still
+        /// running". Keep it below the client's time limit for a tool call.
+        #[arg(long, default_value_t = 45)]
+        wait_secs: u64,
+    },
     /// Check permissions, the screenshot pipeline and the model connection.
     Doctor {
         #[command(flatten)]
@@ -401,6 +419,44 @@ fn command_engine(settings: &Settings, dry_run: bool, trace_dir: Option<PathBuf>
     Ok(ExitCode::SUCCESS)
 }
 
+fn command_mcp(
+    settings: &Settings,
+    dry_run: bool,
+    trace_dir: Option<PathBuf>,
+    wait_secs: u64,
+) -> Result<ExitCode> {
+    let config = settings.resolve()?;
+    config.validate()?;
+    // Here the tasks come from another program, which may itself be acting
+    // on text it read somewhere. The approval gate is what stands between
+    // that and a sent message or a deleted file, so it stays on.
+    if config.agent.confirm == Confirm::Never {
+        bail!(
+            "`clawdive mcp` does not run with confirm = \"never\": its tasks come from another program, and \
+             consequential actions must stay subject to approval. Use confirm = \"risky\" or \"always\""
+        );
+    }
+    // A bad key or address should show when the server starts, not on the
+    // first task.
+    let model = llm::build(&config.model)?;
+    eprintln!("clawdive mcp: {}; serving on standard input and output", model.describe());
+    drop(model);
+
+    let typing = config.agent.typing;
+    let needs_input = !dry_run;
+    let open: clawdive::mcp::OpenDesktop = std::sync::Arc::new(move || {
+        // Checked per task, so that a missing permission comes back to the
+        // caller as that task's error, with the way to grant it.
+        check_permissions(needs_input)?;
+        open_desktop(typing)
+    });
+    let options = clawdive::mcp::Options { run: RunOptions { dry_run, trace_dir }, wait_secs };
+    let input = Box::new(std::io::BufReader::new(std::io::stdin()));
+    let output = Box::new(std::io::stdout());
+    clawdive::mcp::serve(&config, options, open, input, output)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn command_approval(command: &ApprovalCommand) -> Result<ExitCode> {
     match command {
         ApprovalCommand::NewTopic => {
@@ -628,6 +684,9 @@ fn main() -> ExitCode {
         Command::Chat { settings, run } => command_chat(settings, run),
         Command::Engine { settings, dry_run, trace_dir } => {
             command_engine(settings, *dry_run, trace_dir.clone())
+        }
+        Command::Mcp { settings, dry_run, trace_dir, wait_secs } => {
+            command_mcp(settings, *dry_run, trace_dir.clone(), *wait_secs)
         }
         Command::Approval { command } => command_approval(command),
         Command::Doctor { settings } => command_doctor(settings),
