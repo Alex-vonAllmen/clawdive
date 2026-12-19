@@ -32,7 +32,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 257 tests on Linux and macOS in CI |
+| Everything else | 258 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -48,7 +48,7 @@ It cost about $0.15 at list prices. A prompt problem, since fixed, made that tas
 
 ## The command line before the screen
 
-**Status: built; tried with a real model against a stand-in tool, not yet with a real tool on a Mac.**
+**Status: built, and used once on a MacBook with a real tool (`gh`).**
 
 Sending a mail through Gmail's web page took ClawDive about ten model calls with a screenshot each, three approval prompts, and most of a minute. `gog gmail send` does it in one command. Where a command-line tool the user has installed can do the task, that is the faster, cheaper and more private route: no screenshot leaves the Mac at all. See "Command-line tools before the screen" in the README.
 
@@ -68,7 +68,9 @@ What one live run showed, with a small hosted model (Claude Haiku 5.5 through Op
 | "Open Notes and make a note" | Handed over to the screen on its first reply. | 1.4 s to decide | 1 |
 | "Send Sam a mail" | One command, flagged as consequential, put to the user. | 3.7 s | 2 |
 
-The first decision took 1.2 to 2.1 seconds, not the half second hoped for. That is what a screen task now pays when tools are listed. Turning the commander's reasoning down, or a faster model, should shorten it; neither has been measured.
+The first real run, on a MacBook with the real `gh` and the main model (Claude Opus 5.5) doing both jobs: "What issues were closed in the past 24 hours?" was answered correctly in three steps and 15.6 seconds of model time, for $0.07, with no screenshot. The first decision took 3.4 seconds. It spent one command asking GitHub for the time, which the model is now told at the start, and it used `gh search`, which was missing from the reading commands and has been added.
+
+With the small model, the first decision took 1.2 to 2.1 seconds, not the half second hoped for. That is what a screen task now pays when tools are listed. Turning the commander's reasoning down, or a faster model, should shorten it; neither has been measured.
 
 ### Jobs and their models
 

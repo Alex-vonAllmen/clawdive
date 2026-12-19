@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (257 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (258 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -145,7 +145,7 @@ What you should know:
 
 - **What a command prints goes to the model**, like a screenshot does. A mail search sends the subjects it finds to whichever model you configured. Blanking secrets in that text before it leaves the Mac is planned and not built.
 - **`safe` patterns are yours to get right.** A pattern ending in `**` allows any further arguments, options included.
-- **Status.** Tested with a real small model against a stand-in tool: it searched mail by command in about five seconds with no screenshot, handed a Notes task to the screen in 1.4 seconds, and a send waited for approval. Not yet tried with a real tool on a real Mac.
+- **Status.** Used once on a MacBook with the real `gh`: a question about recently closed issues was answered in three steps with no screenshot. Before that, a small model was tried against a stand-in tool: it searched mail by command in about five seconds, handed a Notes task to the screen in 1.4 seconds, and a send waited for approval. A tool that changes something has not yet been run for real.
 
 ### A model for each job
 

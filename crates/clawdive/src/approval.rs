@@ -300,7 +300,7 @@ fn rfc3339_utc(seconds: i64) -> String {
     )
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
     rfc3339_utc(i64::try_from(seconds).unwrap_or(i64::MAX))
 }

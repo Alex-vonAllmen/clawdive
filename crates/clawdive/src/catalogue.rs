@@ -60,26 +60,39 @@ pub const KNOWN: &[Known] = &[
     Known {
         name: "gh",
         about: "GitHub: issues, pull requests, checks, releases and repositories.",
-        usage: "gh issue list --repo owner/repo --state open\n\
+        usage: "gh search issues --involves @me --state closed --sort updated --limit 30 --json repository,number,title,closedAt,url\n\
+                gh issue list --repo owner/repo --state open\n\
                 gh issue view 42 --repo owner/repo\n\
                 gh issue create --repo owner/repo --title \"...\" --body \"...\"\n\
                 gh issue comment 42 --repo owner/repo --body \"...\"\n\
                 gh pr list --repo owner/repo\n\
                 gh pr view 55 --repo owner/repo\n\
                 gh pr checks 55 --repo owner/repo",
+        // `gh api` is left out on purpose: the same command reads or writes
+        // depending on its options.
         reads: &[
             "auth status",
+            "status",
+            "search **",
             "issue list **",
             "issue view **",
+            "issue status **",
             "pr list **",
             "pr view **",
             "pr checks **",
             "pr diff **",
+            "pr status **",
+            "repo list **",
             "repo view **",
+            "release list **",
+            "release view **",
             "run list **",
             "run view **",
+            "workflow list **",
+            "workflow view **",
+            "label list **",
         ],
-        reads_in_words: "listing and viewing issues, pull requests, checks and repositories",
+        reads_in_words: "searching, listing and viewing issues, pull requests, checks, runs, releases and repositories",
         env: &["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"],
     },
     Known {
