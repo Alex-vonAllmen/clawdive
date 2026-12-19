@@ -1,6 +1,6 @@
 # Roadmap
 
-Where ClawDive is going, where it stands, and what is open. Last updated 18 December 2026.
+Where ClawDive is going, where it stands, and what is open. Last updated 19 December 2026.
 
 ## End state
 
@@ -13,6 +13,8 @@ A desktop agent for macOS that feels immediate and works with any model.
 - **Two pointer modes.** A separate agent pointer that leaves the Mac's own pointer free while the agent works, and the current mode in which the agent drives the real pointer. The user picks.
 - **Safe by construction.** Consequential actions need approval, and the rules that enforce that are machine-checked.
 - **Cost in view.** Every task shows what it used and what it cost.
+- **Private by default.** Nothing sensitive on the screen, such as a password, an API key or a private chat, leaves the Mac for a hosted model. A check that runs on the Mac decides before each screenshot is sent.
+- **Approval from anywhere.** When an action needs a yes, the question reaches the user wherever they are, not only on the Mac's screen: the Mac may have no screen, or the user may be away from it.
 
 ## Where it stands
 
@@ -82,6 +84,66 @@ Three real models used it as intended in a test against the live OpenRouter serv
 
 - The label lookup is an operating-system call, so it belongs in the Swift app, which would report the label to the engine. The decision that uses the label stays in the core and should be covered by the proofs.
 - Custom-drawn controls have no label, and labels are in the user's language. The check narrows the gap; it does not close it.
+
+## Two things no alternative does
+
+Two other open-source projects cover the same ground, both MIT-licensed and both started in the same week as ClawDive.
+
+| | [OpenDive](https://github.com/zicojiao/opendive) | [Freefall](https://github.com/walidboulanouar/freefall) | ClawDive |
+|---|---|---|---|
+| Size | about 6,000 lines of Swift | about 145,000 lines of Python, Swift and Rust | about 9,000 lines of Rust and Swift |
+| Models | Gemini Live only | Any, hosted or local | Any, hosted or local |
+| Interface | Mac app, voice, shortcut | Mac app with installer, voice, shortcut; Windows and Linux previews | Command line; a Mac app preview |
+| Speed design | Persistent session, batches, settle detection | Continuous screen, commands run as they stream, a separate fast model for quick judgments | Batches; the rest is on this roadmap |
+| Screens for sensitive content before sending | No | Blacks out password fields; can limit capture to one app | No |
+| Approval away from the Mac | No | No | No |
+| Machine-checked safety rules | No | No | Yes |
+
+This is from reading their documentation and source, not from running them. Freefall in particular already offers most of ClawDive's intended end state and is the one to try first for someone who simply wants such a tool today.
+
+That leaves ClawDive two reasons to exist beyond its checked core, and neither project offers them: the next two items.
+
+### Keeping sensitive data on the Mac
+
+**Goal.** A screenshot that shows a password, an API key, a private chat or similar is not sent to a hosted model as it is.
+
+**Shape.** A privacy gate that every screenshot passes before it leaves, built in layers from the surest to the least sure:
+
+1. **Leave whole apps out.** A list of apps, such as a password manager or a messenger, whose windows are never captured. The capture framework can do this itself, so nothing from those windows exists in the image. This is certain, cheap and needs no model.
+2. **Find secrets by their shape.** Read the text in the screenshot on the Mac (Apple's Vision framework does this in a fraction of a second) and black out anything that matches a known form: API keys and tokens of well-known formats, private-key blocks, card numbers, and text next to a password label.
+3. **Ask a small local model about the rest.** Give the recognised text, not the image, to a small model running on the Mac and ask whether it is private: a personal chat, medical or financial detail. If it says yes, hold the screenshot and ask the user, or send the task to a local model instead.
+
+If any layer fails or times out, the screenshot is not sent.
+
+**Open questions.**
+
+- **It cannot be a guarantee.** Layers 2 and 3 miss things. Only layer 1 is certain, so the list of excluded apps matters most.
+- **Speed.** Layer 3 adds a local model call to a step. It should run only when the screen shows something new, and its verdict should be remembered per app and window.
+- **The model still has to see enough to work.** Blacking out a region is compatible with that; a task inside an excluded app is not, and needs a local model for the whole task.
+- **Where it lives.** Capture and text recognition are in the Swift app. The rule that no image reaches a model adapter without having passed the gate belongs in the Rust engine, enforced by a type as the approval gate is, so that it can be checked.
+- The one local model tried so far could not have its reasoning turned off and took far too long per call (see Local models). Layer 3 depends on solving that.
+
+### Approval away from the screen
+
+**Goal.** An approval prompt reaches the user's phone, and their answer comes back, when the Mac has no screen or the user is not at it.
+
+**Shape.** The engine sends each approval request to every configured channel, the on-screen dialog among them, and takes the first answer. No answer within the time limit declines, as now. It belongs in the engine, so it works for the command line on a screenless Mac as well as for the app.
+
+Channels considered:
+
+| Channel | For | Against |
+|---|---|---|
+| ntfy | Open source, plain HTTP, phone apps with Allow and Deny buttons, can be self-hosted, needs no inbound connection to the Mac | On the public server, messages pass through a third party |
+| Telegram bot | Widely used, buttons, replies can be limited to one account, no inbound connection | Not end-to-end encrypted; needs a bot |
+| Signal | End-to-end encrypted | Heavy to set up on a Mac |
+| Own phone app | Best experience | A second app to build, and Apple's push service |
+
+**Open questions.**
+
+- **Whoever can answer can authorise actions on the Mac.** Each request needs a one-time code that the answer must carry, answers must expire, and only the owner's account may answer.
+- **What the message says.** It describes an action on the user's screen and travels through someone else's server. It should say as little as is needed, and include no screenshot unless the user turns that on. This meets the item above.
+- **Starting tasks remotely** is the natural next request, and a much larger risk than approving them: it makes the channel a remote control for the Mac. It needs its own decision.
+- Which channel to build first is undecided.
 
 ## Open
 
