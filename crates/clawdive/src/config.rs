@@ -370,11 +370,20 @@ pub struct McpConfig {
     /// Over HTTP, stop a running task when its caller has made no call for
     /// this many seconds. 0 never stops it for that.
     pub abandon_after_secs: u64,
+    /// Let the agent that starts a task also answer its approval prompts,
+    /// beside the screen and the phone. Off unless the user turns it on:
+    /// ClawDive cannot tell whether the agent asked a person first.
+    pub agent_may_approve: bool,
 }
 
 impl Default for McpConfig {
     fn default() -> Self {
-        McpConfig { listen: "127.0.0.1:7777".into(), allow_lan: false, abandon_after_secs: 300 }
+        McpConfig {
+            listen: "127.0.0.1:7777".into(),
+            allow_lan: false,
+            abandon_after_secs: 300,
+            agent_may_approve: false,
+        }
     }
 }
 
@@ -696,6 +705,14 @@ allow_lan = false
 # Over HTTP, a running task is stopped when its caller has made no call for
 # this many seconds. 0 never stops it for that.
 abandon_after_secs = 300
+# Approval prompts are answered on this Mac's screen or on your phone. Set this
+# to true to let the agent that started a task answer them as well, so that you
+# can approve in the chat you have with that agent. Turn it on with care:
+# ClawDive cannot tell whether the agent asked you or decided by itself, so the
+# gate is then only as strong as that agent's own rules for asking you. Every
+# answer it gives is logged as such, and announced on your phone if you use
+# phone approval.
+agent_may_approve = false
 "#,
             base_url = m.base_url,
             api_key_env = m.api_key_env,

@@ -475,6 +475,12 @@ fn command_mcp(
     }
     drop(model);
 
+    if config.mcp.agent_may_approve {
+        eprintln!(
+            "clawdive mcp: warning: [mcp] agent_may_approve is on. The agent that starts tasks can also \
+             answer their approval prompts, and ClawDive cannot tell whether it asked you first."
+        );
+    }
     let typing = config.agent.typing;
     let needs_input = !dry_run;
     let open: clawdive::mcp::OpenDesktop = std::sync::Arc::new(move || {

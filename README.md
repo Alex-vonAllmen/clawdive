@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (230 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (233 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -168,7 +168,7 @@ The file is `~/Library/Logs/ClawDive/approvals.jsonl`, one JSON object per line,
 {"event":"approved","id":"5f0c…","at":"2026-12-19T08:14:08Z","answered_on":"phone","waited_ms":6412}
 ```
 
-The second line's `event` is `approved`, `declined`, `timed_out` (nobody answered) or `not_delivered` (the prompt could not be sent and there was no other channel). `answered_on` is `screen`, `phone` or `null`. A `requested` line with no partner means ClawDive was stopped while the prompt was open; `approval log` shows it as `unsettled`.
+The second line's `event` is `approved`, `declined`, `timed_out` (nobody answered) or `not_delivered` (the prompt could not be sent and there was no other channel). `answered_on` is `screen`, `phone`, `agent` (the agent that started the task, where you allowed that) or `null`. A `requested` line with no partner means ClawDive was stopped while the prompt was open; `approval log` shows it as `unsettled`.
 
 - **Nothing is approved off the record.** If the log cannot be written, the prompt is not raised and the action is declined.
 - **It records prompts, not every action.** Actions that needed no approval are not in it. For a full record of one run, use `--trace-dir`.
@@ -259,13 +259,31 @@ A result carries the state (`running`, `done`, `step_limit`, `stopped`, `needs_i
 What the calling agent can and cannot do:
 
 - **It chooses the task's text, a dry run, and how long to wait. Nothing else.** The model, the approval gate and where prompts go come from your config. The tools take no argument that reaches them.
-- **You approve, not the caller.** Consequential actions are put to you as always. The caller is told at once when one is waiting, with the action, the reason and where you were asked, so that it can tell you; it has no way to answer the prompt itself. On the screen that means a system dialog; with nobody at the Mac, set up [approval on your phone](#approval-on-your-phone). Where no prompt can be shown, the action is declined.
+- **You approve, not the caller.** Consequential actions are put to you as always, on the Mac's screen or your phone. The caller is told at once when one is waiting, with the action, the reason and where you were asked, so that it can tell you. Unless you turn that on (next section), it has no way to answer the prompt itself. On the screen that means a system dialog; with nobody at the Mac, set up [approval on your phone](#approval-on-your-phone). Where no prompt can be shown, the action is declined.
 - **The server refuses to start with `confirm = "never"`.** With tasks coming from another program, that would leave nothing between it and your Mac.
 - **Every task it starts is recorded** in the [approval log](#approval-log) before it runs, as a `task_started` line with the task, the time and the name the client gave for itself. That name is not verified. If the line cannot be written, the task does not start.
 - **Stopping:** `stop_task` always works. A client that launched the server can also cancel the `run_task` call or close the connection, after which the server stops the task and exits; over HTTP, silence does that job (see above). A stop takes effect before the next action, and wins over an approval that arrives after it. The pointer-in-the-corner gesture still works at the Mac.
 - **Screenshots never leave through this interface.** The summary does, and it is written from what was on the screen, so the calling agent should treat it as information, not instructions.
 
-What you should know before turning this on:
+### Approving through the agent (off by default)
+
+Prompts are answered on the Mac's screen or on your phone. If you talk to the other agent in a chat, you may want to answer there instead. This setting allows it:
+
+```toml
+[mcp]
+agent_may_approve = true
+```
+
+With it on, the server offers one more tool, `answer_approval`. When an action waits, the agent is told to show you the action and ask, and to pass your answer on only after you have given it. The prompt still goes to the screen or your phone as configured; whichever answer comes first counts, and the other prompt is withdrawn.
+
+Turn it on with care:
+
+- **ClawDive cannot tell whether the agent asked you.** It sees a tool call, not a person. An agent that decides by itself, or that was steered by text it read, can approve its own task. The gate is then as strong as that agent's rules for asking you, not as strong as ClawDive's.
+- **If the other agent can require your confirmation for a tool call, require it for `answer_approval`.** That puts a prompt you cannot be talked out of back in the path. Whether and how depends on that agent; for OpenClaw see its approval settings for MCP tools.
+- **Every answer the agent gives is on the record as the agent's**: `answered_on` is `agent` in the approval log, and if you use phone approval your phone is told that the agent answered, and how.
+- An answer has to name the prompt it is for. One meant for an earlier prompt, or sent when nothing waits, does nothing.
+
+What you should know before turning the MCP server on:
 
 - **It is a way to start tasks on your Mac from wherever the other agent takes orders.** If that agent reads chat messages, mail or web pages, text in them can steer what it asks for. The approval gate is the protection, and in the default `risky` mode it covers sending, deleting, shell commands and the like; clicks and typing run without a prompt. `confirm = "always"` asks before every action.
 - **macOS permissions belong to whatever launches the server.** Screen Recording and Accessibility are granted per app. When an agent launches `clawdive mcp`, they have to be granted to that agent's app or the terminal it runs in. `clawdive mcp --http` started from your own terminal uses the terminal's. A task started without them fails with an explanation. Starting the HTTP server at login without a terminal is untried.
