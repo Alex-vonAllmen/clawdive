@@ -29,8 +29,8 @@ What has been confirmed, and how:
 | OpenRouter | Four models completed a short task against the live service, with the mock desktop |
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
-| MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations; OpenClaw 2026.9.2 connected and listed the tools. No task started by OpenClaw's agent yet, and nothing on a Mac |
-| Everything else | 219 tests on Linux and macOS in CI |
+| MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. No task started by OpenClaw's agent yet, nothing from inside a container, and nothing on a Mac |
+| Everything else | 228 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -149,9 +149,9 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 
 ## Tasks from another agent
 
-**Status: built as an MCP server; not yet used from OpenClaw's agent or on a Mac.**
+**Status: built as an MCP server with two transports; not yet used from OpenClaw's agent or on a Mac.**
 
-`clawdive mcp` offers three tools on standard input and output: `run_task`, `task_status` and `stop_task`. See "Use from OpenClaw and other agents" in the README. OpenClaw has desktop control of its own, without confirmation per action; ClawDive behind it adds the gate, phone approvals and the log.
+`clawdive mcp` offers three tools: `run_task`, `task_status` and `stop_task`. An agent on the Mac launches it and talks over standard input and output. An agent that cannot launch programs there (OpenClaw in a Docker container, where its own desktop control does not work either) connects over HTTP to `clawdive mcp --http`, which listens on the loopback address and requires a token on every request. See "Use from OpenClaw and other agents" in the README. OpenClaw has desktop control of its own, without confirmation per action; ClawDive behind it adds the gate, phone approvals and the log.
 
 - A call never lasts as long as the task. `run_task` answers "still running" after a wait that fits inside a client's time limit, and the caller polls. Clients commonly give up after 60 seconds, and one approval can take longer than that.
 - The caller chooses the task's text, a dry run and the wait. The model, the gate and the prompts stay with the user's config, and the server does not start with confirmation turned off.
@@ -161,7 +161,12 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 
 **Still open.**
 
-- **A sandboxed caller cannot reach it.** The server speaks over standard input and output, so the calling agent has to be able to start `clawdive` on the Mac. OpenClaw in a Docker container cannot, and that is also the setup in which OpenClaw's own desktop control does not work, so it is the case where ClawDive is most useful. It needs the server over HTTP on the Mac (MCP's Streamable HTTP transport), bound to the loopback address, with a token the caller must present. A listener that can drive the Mac is a larger step than a program the user's own agent launches, and it is not built.
+- Reaching the HTTP server from inside a container is untried. Docker Desktop forwards `host.docker.internal` to services that listen on the Mac's loopback address; other container runtimes may need a different address, and then `allow_lan` with a firewall rule.
+- The HTTP server has no encryption of its own, which is why it stays on the loopback address by default. For another machine on the network it needs TLS in front, or a tunnel.
+- There is one token, with no expiry and no per-client identity. Whoever holds it is the caller.
+- Over HTTP a vanished caller cannot be seen, so silence stands in for it: a task is stopped after 300 seconds without a call. A caller that starts a task and comes back much later finds it stopped. Whether that default suits how OpenClaw's agent actually polls is unknown.
+- Two servers at once (one launched by a local agent, one on HTTP), or a server and the command line, can each run a task on the same desktop at the same time. Nothing stops that yet; it needs a lock that all of them share.
+- Starting the HTTP server at login, without a terminal, is untried: macOS would ask for Screen Recording and Accessibility for `clawdive` itself.
 - **Approvals through the caller.** A user who talks to OpenClaw in a chat channel wants the approval prompt there too. The way that keeps a person in the loop is a fourth tool that answers the open prompt, configured in OpenClaw so that each call to it is put to the operator by OpenClaw's own approval prompt (buttons its gateway delivers, not text its model writes). ClawDive cannot check that a person was asked: with this on, the gate is as strong as the caller's approval settings. It has to be off by default, logged as its own channel, and raced against the screen and the phone like they are raced against each other. Not built.
 - No task has been started by OpenClaw's own agent, so how well its model uses the three tools, and what it does with "still running", is unknown.
 - macOS grants Screen Recording and Accessibility per app. Which app that is when OpenClaw's gateway launches the server has not been checked.

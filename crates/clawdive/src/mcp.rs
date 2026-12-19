@@ -31,11 +31,12 @@ use crate::desktop::{Desktop, Frame, RawCapture};
 use crate::llm;
 use crate::llm::pricing::Totals;
 use crate::ui::{begin_dialog_confirm, dialog_only_confirm, PendingConfirm, Report, Ui};
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use clawdive_core::action::Step;
 use clawdive_core::policy::{Approved, Reason};
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -152,10 +153,19 @@ impl Job {
     }
 }
 
+/// Where the answer to one message goes.
+#[derive(Clone)]
+enum Responder {
+    /// The standard output that all answers share.
+    Stdout,
+    /// The HTTP request that carried the message.
+    Http(mpsc::Sender<Value>),
+}
+
 /// What reaches the server's loop.
 enum Event {
-    /// A line from the client.
-    Line(String),
+    /// A message from a client, and where its answer goes.
+    Message { text: String, responder: Responder },
     /// The client closed its end.
     Closed,
     /// The task's state changed.
@@ -410,6 +420,7 @@ fn run_job(
 /// A call that is waiting for the task to end.
 struct Wait {
     id: Value,
+    responder: Responder,
     modern: bool,
     deadline: Instant,
     /// The client's token for progress notifications, if it gave one.
@@ -560,14 +571,51 @@ struct Server {
     client: Value,
     job: Option<Job>,
     waits: Vec<Wait>,
+    /// Where answers to the message being handled go.
+    current: Responder,
+    /// Over HTTP: stop a running task when no call has come for this long.
+    /// A closed connection cannot be seen there as it can on standard input.
+    abandon_after: Option<Duration>,
+    /// When the last message arrived.
+    last_call: Instant,
 }
 
 impl Server {
+    fn new(
+        config: &Config,
+        options: Options,
+        open_desktop: OpenDesktop,
+        events: mpsc::Sender<Event>,
+    ) -> Server {
+        Server {
+            config: config.clone(),
+            options,
+            open_desktop,
+            out: Box::new(std::io::sink()),
+            events,
+            client: Value::Null,
+            job: None,
+            waits: Vec::new(),
+            current: Responder::Stdout,
+            abandon_after: None,
+            last_call: Instant::now(),
+        }
+    }
+
     fn send(&mut self, message: &Value) {
-        // A client that has gone away shows up as end of input; a failed
-        // write needs no handling of its own.
-        let _ = writeln!(self.out, "{message}");
-        let _ = self.out.flush();
+        match &self.current {
+            Responder::Stdout => {
+                // A client that has gone away shows up as end of input; a
+                // failed write needs no handling of its own.
+                let _ = writeln!(self.out, "{message}");
+                let _ = self.out.flush();
+            }
+            // A request that has already been given up on has nobody
+            // listening; that needs no handling either.
+            Responder::Http(answer) => {
+                let _ = answer.send(message.clone());
+            }
+        }
     }
 
     fn reply(&mut self, id: &Value, modern: bool, mut result: Value) {
@@ -586,7 +634,18 @@ impl Server {
         self.send(&json!({"jsonrpc": "2.0", "id": id, "error": error}));
     }
 
-    fn handle_line(&mut self, line: &str) {
+    /// Handles one message. Its answer, if it gets one now, goes to
+    /// `responder`; a call that waits for the task keeps it for later.
+    fn handle_message(&mut self, text: &str, responder: Responder) {
+        self.last_call = Instant::now();
+        self.current = responder;
+        self.dispatch(text);
+        // Letting go of an HTTP responder that nothing kept tells the
+        // request's thread that no answer is coming.
+        self.current = Responder::Stdout;
+    }
+
+    fn dispatch(&mut self, line: &str) {
         if line.trim().is_empty() {
             return;
         }
@@ -708,6 +767,7 @@ impl Server {
             // Answered when the task ends or the wait runs out.
             Ok((wait, owns_task)) => self.waits.push(Wait {
                 id: id.clone(),
+                responder: self.current.clone(),
                 modern,
                 deadline: Instant::now() + wait,
                 token,
@@ -918,10 +978,13 @@ impl Server {
         let mut waiting = Vec::new();
         for mut wait in std::mem::take(&mut self.waits) {
             if !running || now >= wait.deadline {
-                answers.push((wait.id, wait.modern));
+                answers.push((wait.id, wait.modern, wait.responder));
                 continue;
             }
-            if let Some(token) = wait.token.as_ref().filter(|_| steps > wait.reported) {
+            // Progress travels on standard output only: an HTTP request is
+            // answered once, with its result.
+            let streams = matches!(wait.responder, Responder::Stdout);
+            if let Some(token) = wait.token.as_ref().filter(|_| streams && steps > wait.reported) {
                 messages.push(json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/progress",
@@ -941,14 +1004,69 @@ impl Server {
         for message in &messages {
             self.send(message);
         }
-        for (id, modern) in answers {
+        for (id, modern, responder) in answers {
+            self.current = responder;
             self.reply(&id, modern, status.clone());
+        }
+        self.current = Responder::Stdout;
+    }
+
+    /// Over HTTP, stops a task whose caller has gone quiet.
+    fn stop_if_abandoned(&mut self) {
+        let Some(limit) = self.abandon_after else { return };
+        let Some(job) = self.job.as_ref().filter(|job| job.running()) else { return };
+        if self.last_call.elapsed() >= limit {
+            job.stop(Stop::Client(format!("the caller made no call for {} seconds", limit.as_secs())));
+            // Asked once; the task ends in its own time.
+            self.last_call = Instant::now();
+        }
+    }
+
+    /// Handles events until the client closes its end, which only a client
+    /// on standard input can do.
+    fn run(&mut self, inbox: &mpsc::Receiver<Event>) {
+        loop {
+            let mut next = self.waits.iter().map(|wait| wait.deadline).min();
+            if let Some(limit) = self.abandon_after.filter(|_| self.job.as_ref().is_some_and(Job::running)) {
+                let abandoned = self.last_call + limit;
+                next = Some(next.map_or(abandoned, |deadline| deadline.min(abandoned)));
+            }
+            let event = match next {
+                Some(deadline) => {
+                    match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(event) => Some(event),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match inbox.recv() {
+                    Ok(event) => Some(event),
+                    Err(_) => break,
+                },
+            };
+            match event {
+                Some(Event::Message { text, responder }) => self.handle_message(&text, responder),
+                Some(Event::Closed) => break,
+                Some(Event::Job) | None => {}
+            }
+            self.stop_if_abandoned();
+            self.settle_waits();
+        }
+
+        // The client is gone, so nobody is watching the task any more.
+        if let Some(job) = self.job.as_ref().filter(|job| job.running()) {
+            job.stop(Stop::Client("the client disconnected".into()));
+            let deadline = Instant::now() + SHUTDOWN_WAIT;
+            while job.running() && Instant::now() < deadline {
+                let _ = inbox.recv_timeout(Duration::from_millis(50));
+            }
         }
     }
 }
 
-/// Serves one client until it closes its end. `input` is read on its own
-/// thread, so that a call can wait for a task while others are answered.
+/// Serves one client on standard input and output until it closes its
+/// end. `input` is read on its own thread, so that a call can wait for a
+/// task while others are answered.
 pub fn serve(
     config: &Config,
     options: Options,
@@ -960,53 +1078,336 @@ pub fn serve(
     let lines = events.clone();
     std::thread::Builder::new().name("clawdive-mcp-input".into()).spawn(move || {
         for line in input.lines() {
-            let Ok(line) = line else { break };
-            if lines.send(Event::Line(line)).is_err() {
+            let Ok(text) = line else { break };
+            if lines.send(Event::Message { text, responder: Responder::Stdout }).is_err() {
                 return;
             }
         }
         let _ = lines.send(Event::Closed);
     })?;
 
-    let mut server = Server {
-        config: config.clone(),
-        options,
-        open_desktop,
-        out: output,
-        events,
-        client: Value::Null,
-        job: None,
-        waits: Vec::new(),
-    };
-    loop {
-        let next = server.waits.iter().map(|wait| wait.deadline).min();
-        let event = match next {
-            Some(deadline) => match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(event) => Some(event),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-            None => match inbox.recv() {
-                Ok(event) => Some(event),
-                Err(_) => break,
-            },
-        };
-        match event {
-            Some(Event::Line(line)) => server.handle_line(&line),
-            Some(Event::Closed) => break,
-            Some(Event::Job) | None => {}
+    let mut server = Server::new(config, options, open_desktop, events);
+    server.out = output;
+    server.run(&inbox);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The HTTP transport, for a caller that cannot launch programs on this Mac:
+// an agent in a container or another sandbox.
+// ---------------------------------------------------------------------------
+
+/// The one path the server answers on.
+const ENDPOINT: &str = "/mcp";
+/// The largest request body accepted.
+const MAX_BODY: usize = 1 << 20;
+/// The most requests handled at once. Each waits on its own thread.
+const MAX_IN_FLIGHT: usize = 32;
+/// The shortest token accepted.
+const MIN_TOKEN_CHARS: usize = 32;
+const HEADER_MISMATCH: i64 = -32020;
+
+/// Settings of the HTTP transport.
+#[derive(Debug, Clone)]
+pub struct HttpOptions {
+    /// The address to listen on, such as `127.0.0.1:7777`.
+    pub listen: String,
+    /// The secret every request must present as a bearer token.
+    pub token: String,
+    /// Allow an address other than this machine's own.
+    pub allow_lan: bool,
+    /// Stop a running task when no call has come for this long.
+    pub abandon_after: Option<Duration>,
+}
+
+/// Where the token is kept: next to the config file.
+pub fn token_path() -> Option<PathBuf> {
+    Some(crate::config::default_path()?.with_file_name("mcp-token"))
+}
+
+/// The token for the HTTP transport: `CLAWDIVE_MCP_TOKEN`, or else the
+/// token file.
+pub fn read_token() -> Result<String> {
+    if let Ok(token) = std::env::var("CLAWDIVE_MCP_TOKEN") {
+        if !token.trim().is_empty() {
+            return Ok(token.trim().to_string());
         }
-        server.settle_waits();
+    }
+    let path = token_path().context("cannot tell where the token file is: HOME is not set")?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => Ok(text.trim().to_string()),
+        _ => bail!(
+            "no token for the MCP server. Run `clawdive mcp --new-token` to make one (it is kept in {})",
+            path.display()
+        ),
+    }
+}
+
+/// Makes a fresh token, saves it for the owner alone, and returns it with
+/// the file it went to. An earlier token stops working.
+pub fn new_token() -> Result<(String, PathBuf)> {
+    let token = random_hex(32)?;
+    let path = token_path().context("cannot tell where the token file goes: HOME is not set")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    // Replaced, not rewritten in place, so that the file is never there
+    // with wider permissions.
+    let _ = std::fs::remove_file(&path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).with_context(|| format!("creating {}", path.display()))?;
+    writeln!(file, "{token}").with_context(|| format!("writing {}", path.display()))?;
+    Ok((token, path))
+}
+
+/// Compares two secrets without stopping at the first difference.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |difference, (x, y)| difference | (x ^ y)) == 0
+}
+
+/// Whether an `Origin` header names this machine. Browsers send the header;
+/// the agents this server is for do not. A page from elsewhere that tries
+/// to reach the server through the user's browser is turned away by it.
+fn local_origin(origin: &str) -> bool {
+    let Some((_, rest)) = origin.split_once("://") else { return false };
+    let host = match rest.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => rest.split([':', '/']).next().unwrap_or_default(),
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// A header value as the client meant it: the newest protocol revision
+/// wraps values that are not plain text as `=?base64?...?=`.
+fn decode_header(value: &str) -> Option<String> {
+    use base64::Engine;
+    match value.strip_prefix("=?base64?").and_then(|rest| rest.strip_suffix("?=")) {
+        Some(encoded) => {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+            String::from_utf8(bytes).ok()
+        }
+        None => Some(value.to_string()),
+    }
+}
+
+fn rpc_error(id: &Value, code: i64, message: &str, data: Option<Value>) -> Value {
+    let mut error = json!({"code": code, "message": message});
+    if let Some(data) = data {
+        error["data"] = data;
+    }
+    json!({"jsonrpc": "2.0", "id": id, "error": error})
+}
+
+/// What goes back for one HTTP request.
+enum HttpAnswer {
+    /// A status and nothing else.
+    Empty(u16),
+    /// The token was missing or wrong.
+    Unauthorized,
+    /// A JSON-RPC message.
+    Json(u16, Value),
+}
+
+/// The HTTP status for a JSON-RPC answer. The handshake-based revisions
+/// carry errors in a successful response; the stateless one maps them.
+fn status_for(answer: &Value, modern: bool) -> u16 {
+    match answer.pointer("/error/code").and_then(Value::as_i64) {
+        Some(PARSE_ERROR | INVALID_REQUEST) => 400,
+        Some(METHOD_NOT_FOUND) if modern => 404,
+        Some(UNSUPPORTED_VERSION | HEADER_MISMATCH | INVALID_PARAMS) if modern => 400,
+        _ => 200,
+    }
+}
+
+/// Checks one request and, if it stands, passes its message to the server's
+/// loop and waits for the answer.
+fn answer_http(request: &mut tiny_http::Request, token: &str, events: &mpsc::Sender<Event>) -> HttpAnswer {
+    let header = |name: &str| {
+        request
+            .headers()
+            .iter()
+            .find(|header| header.field.to_string().eq_ignore_ascii_case(name))
+            .map(|header| header.value.as_str().trim().to_string())
+    };
+    if request.url().split('?').next() != Some(ENDPOINT) {
+        return HttpAnswer::Empty(404);
+    }
+    if header("origin").is_some_and(|origin| !local_origin(&origin)) {
+        return HttpAnswer::Empty(403);
+    }
+    // The token comes before anything is read or said about the request.
+    let presented = header("authorization").and_then(|value| {
+        let (scheme, secret) = value.split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then(|| secret.trim().to_string())
+    });
+    if !presented.is_some_and(|presented| same_secret(presented.as_bytes(), token.as_bytes())) {
+        return HttpAnswer::Unauthorized;
+    }
+    if *request.method() != tiny_http::Method::Post {
+        return HttpAnswer::Empty(405);
+    }
+    if request.body_length().is_some_and(|length| length > MAX_BODY) {
+        return HttpAnswer::Empty(413);
+    }
+    let (version_header, method_header, name_header) =
+        (header("mcp-protocol-version"), header("mcp-method"), header("mcp-name"));
+    let mut bytes = Vec::new();
+    if request.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut bytes).is_err() {
+        return HttpAnswer::Empty(400);
+    }
+    if bytes.len() > MAX_BODY {
+        return HttpAnswer::Empty(413);
+    }
+    let parsed =
+        String::from_utf8(bytes).ok().and_then(|text| Some((serde_json::from_str(&text).ok()?, text)));
+    let Some((message, text)): Option<(Value, String)> = parsed else {
+        return HttpAnswer::Json(
+            400,
+            rpc_error(&Value::Null, PARSE_ERROR, "the body is not valid JSON", None),
+        );
+    };
+    if !message.is_object() {
+        let problem = "the body must be one JSON object";
+        return HttpAnswer::Json(400, rpc_error(&Value::Null, INVALID_REQUEST, problem, None));
     }
 
-    // The client is gone, so nobody is watching the task any more.
-    if let Some(job) = server.job.as_ref().filter(|job| job.running()) {
-        job.stop(Stop::Client("the client disconnected".into()));
-        let deadline = Instant::now() + SHUTDOWN_WAIT;
-        while job.running() && Instant::now() < deadline {
-            let _ = inbox.recv_timeout(Duration::from_millis(50));
+    // The newest revision repeats parts of the body in headers and requires
+    // the two to agree, so that nothing in between can be told one thing
+    // while the server does another.
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    let method = message.get("method").and_then(Value::as_str);
+    let params = message.get("params");
+    let body_version = params
+        .and_then(|params| params.get("_meta"))
+        .and_then(|meta| meta.get(META_VERSION))
+        .and_then(Value::as_str);
+    let modern = body_version == Some(MODERN) || version_header.as_deref() == Some(MODERN);
+    if modern && !id.is_null() {
+        let mismatch = if version_header.as_deref() != body_version {
+            Some("MCP-Protocol-Version")
+        } else if method_header.as_deref() != method {
+            Some("Mcp-Method")
+        } else if method == Some("tools/call")
+            && name_header.as_deref().and_then(decode_header).as_deref()
+                != params.and_then(|params| params.get("name")).and_then(Value::as_str)
+        {
+            Some("Mcp-Name")
+        } else {
+            None
+        };
+        if let Some(name) = mismatch {
+            let problem = format!("Header mismatch: the {name} header is missing or does not match the body");
+            return HttpAnswer::Json(400, rpc_error(&id, HEADER_MISMATCH, &problem, None));
+        }
+    } else if let Some(version) = version_header.filter(|version| !LEGACY.contains(&version.as_str())) {
+        if !modern {
+            let data = json!({"supported": supported_versions(), "requested": version});
+            let answer = rpc_error(&id, UNSUPPORTED_VERSION, "Unsupported protocol version", Some(data));
+            return HttpAnswer::Json(400, answer);
         }
     }
+
+    let (responder, answer) = mpsc::channel();
+    if events.send(Event::Message { text, responder: Responder::Http(responder) }).is_err() {
+        return HttpAnswer::Empty(503);
+    }
+    match answer.recv_timeout(Duration::from_secs(MAX_WAIT_SECS + 60)) {
+        Ok(answer) => HttpAnswer::Json(status_for(&answer, modern), answer),
+        // Nothing kept the responder: the message was a notification, or
+        // the call was cancelled.
+        Err(mpsc::RecvTimeoutError::Disconnected) => HttpAnswer::Empty(202),
+        Err(mpsc::RecvTimeoutError::Timeout) => HttpAnswer::Empty(504),
+    }
+}
+
+fn respond_http(mut request: tiny_http::Request, token: &str, events: &mpsc::Sender<Event>) {
+    let header = |name: &str, value: &str| {
+        tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("a fixed, valid header")
+    };
+    let result = match answer_http(&mut request, token, events) {
+        HttpAnswer::Empty(405) => {
+            request.respond(tiny_http::Response::empty(405).with_header(header("Allow", "POST")))
+        }
+        HttpAnswer::Empty(status) => request.respond(tiny_http::Response::empty(status)),
+        HttpAnswer::Unauthorized => {
+            request.respond(tiny_http::Response::empty(401).with_header(header("WWW-Authenticate", "Bearer")))
+        }
+        HttpAnswer::Json(status, body) => request.respond(
+            tiny_http::Response::from_string(body.to_string())
+                .with_status_code(status)
+                .with_header(header("Content-Type", "application/json")),
+        ),
+    };
+    // A caller that went away before its answer: nothing to do. A task it
+    // left behind is stopped when no further call comes.
+    let _ = result;
+}
+
+/// Serves callers over HTTP until the process is stopped. Every request
+/// must carry the token.
+pub fn serve_http(
+    config: &Config,
+    options: Options,
+    open_desktop: OpenDesktop,
+    http: &HttpOptions,
+) -> Result<()> {
+    use std::net::ToSocketAddrs;
+    if http.token.chars().count() < MIN_TOKEN_CHARS {
+        bail!("the MCP token must be at least {MIN_TOKEN_CHARS} characters. Run `clawdive mcp --new-token`");
+    }
+    let address = http
+        .listen
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addresses| addresses.next())
+        .with_context(|| format!("mcp.listen {:?} is not an address like 127.0.0.1:7777", http.listen))?;
+    if !address.ip().is_loopback() && !http.allow_lan {
+        bail!(
+            "refusing to listen on {address}: it can be reached from other machines, and the traffic, token \
+             included, is not encrypted. Listen on 127.0.0.1, or set [mcp] allow_lan = true if the network \
+             is one you trust"
+        );
+    }
+    let listener = tiny_http::Server::http(address)
+        .map_err(|error| anyhow::anyhow!("listening on {address}: {error}"))?;
+    let bound = listener.server_addr().to_ip().unwrap_or(address);
+    eprintln!("clawdive mcp: listening on http://{bound}{ENDPOINT}");
+    if !bound.ip().is_loopback() {
+        eprintln!("clawdive mcp: warning: reachable from other machines, without encryption");
+    }
+
+    let (events, inbox) = mpsc::channel();
+    let (incoming, token) = (events.clone(), Arc::new(http.token.clone()));
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    std::thread::Builder::new().name("clawdive-mcp-http".into()).spawn(move || {
+        for request in listener.incoming_requests() {
+            if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT {
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                let _ = request.respond(tiny_http::Response::empty(503));
+                continue;
+            }
+            let (events, token, done) = (incoming.clone(), token.clone(), in_flight.clone());
+            let spawned = std::thread::Builder::new().name("clawdive-mcp-request".into()).spawn(move || {
+                respond_http(request, &token, &events);
+                done.fetch_sub(1, Ordering::SeqCst);
+            });
+            if spawned.is_err() {
+                // The request went with the closure; its connection closes.
+                // Only the count needs putting right.
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    })?;
+
+    let mut server = Server::new(config, options, open_desktop, events);
+    server.abandon_after = http.abandon_after;
+    server.run(&inbox);
     Ok(())
 }
 
@@ -1041,6 +1442,50 @@ mod tests {
         let arguments: Vec<&String> =
             tools[0]["inputSchema"]["properties"].as_object().unwrap().keys().collect();
         assert_eq!(arguments, vec!["dry_run", "task", "wait_secs"]);
+    }
+
+    #[test]
+    fn only_an_origin_on_this_machine_passes() {
+        for local in
+            ["http://localhost", "http://localhost:3000", "http://127.0.0.1:7777", "http://[::1]:7777"]
+        {
+            assert!(local_origin(local), "{local}");
+        }
+        for foreign in [
+            "https://evil.example",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "null",
+            "",
+        ] {
+            assert!(!local_origin(foreign), "{foreign}");
+        }
+    }
+
+    #[test]
+    fn secrets_are_compared_whole() {
+        assert!(same_secret(b"abc", b"abc"));
+        assert!(!same_secret(b"abc", b"abd"));
+        assert!(!same_secret(b"abc", b"abcd"));
+        assert!(!same_secret(b"", b"a"));
+    }
+
+    #[test]
+    fn encoded_headers_are_decoded_before_they_are_compared() {
+        assert_eq!(decode_header("run_task").as_deref(), Some("run_task"));
+        assert_eq!(decode_header("=?base64?cnVuX3Rhc2s=?=").as_deref(), Some("run_task"));
+        assert_eq!(decode_header("=?base64?not base64?="), None);
+    }
+
+    #[test]
+    fn errors_get_an_http_status_only_in_the_stateless_revision() {
+        let error = |code: i64| rpc_error(&json!(1), code, "x", None);
+        assert_eq!(status_for(&error(METHOD_NOT_FOUND), true), 404);
+        assert_eq!(status_for(&error(METHOD_NOT_FOUND), false), 200);
+        assert_eq!(status_for(&error(UNSUPPORTED_VERSION), true), 400);
+        assert_eq!(status_for(&error(HEADER_MISMATCH), true), 400);
+        assert_eq!(status_for(&error(PARSE_ERROR), false), 400);
+        assert_eq!(status_for(&json!({"jsonrpc": "2.0", "id": 1, "result": {}}), true), 200);
     }
 
     #[test]

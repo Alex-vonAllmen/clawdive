@@ -1958,3 +1958,345 @@ fn mcp_starts_nothing_off_the_record_and_never_without_the_gate() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("does not run with confirm = \"never\""));
 }
+
+const MCP_TOKEN: &str = "test-token-0123456789abcdef0123456789abcdef";
+
+/// `clawdive mcp --http` on a free local port.
+struct HttpMcp {
+    child: std::process::Child,
+    url: String,
+    next_id: i64,
+}
+
+impl HttpMcp {
+    fn start(model: &str, extra_args: &[&str]) -> HttpMcp {
+        let mut child = clawdive()
+            .env("CLAWDIVE_MCP_TOKEN", MCP_TOKEN)
+            .args(["mcp", "--http", "--listen", "127.0.0.1:0"])
+            .args(["--base-url", model, "--model", "fake", "--confirm-ui", "terminal"])
+            .args(extra_args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("starting the MCP server");
+        // The server says where it listens once it does.
+        let stderr = child.stderr.take().unwrap();
+        let (sender, found) = mpsc::channel();
+        thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr).lines() {
+                let Ok(line) = line else { return };
+                if let Some(url) = line.strip_prefix("clawdive mcp: listening on ") {
+                    let _ = sender.send(url.to_string());
+                }
+            }
+        });
+        let url = found.recv_timeout(Duration::from_secs(30)).expect("the server did not start listening");
+        HttpMcp { child, url, next_id: 0 }
+    }
+
+    /// Sends one request as it is. Returns the status, the `www-authenticate`
+    /// header and the body.
+    fn raw(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, Option<String>, String) {
+        let mut request = ureq::request(method, url).timeout(Duration::from_secs(60));
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        let response = match if method == "GET" { request.call() } else { request.send_string(body) } {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => panic!("the request failed: {error}"),
+        };
+        let challenge = response.header("www-authenticate").map(str::to_string);
+        (response.status(), challenge, response.into_string().unwrap_or_default())
+    }
+
+    /// Posts a JSON-RPC message with the token and `headers`.
+    fn post(&self, message: &Value, headers: &[(&str, &str)]) -> (u16, Value) {
+        let bearer = format!("Bearer {MCP_TOKEN}");
+        let mut all = vec![("Authorization", bearer.as_str()), ("Content-Type", "application/json")];
+        all.extend_from_slice(headers);
+        let (status, _, body) = self.raw("POST", &self.url, &all, &message.to_string());
+        (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+    }
+
+    /// Calls a tool as a client of the older protocol and returns the result.
+    fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        self.next_id += 1;
+        let message = json!({
+            "jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        });
+        let (status, answer) = self.post(&message, &[]);
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["id"], self.next_id);
+        answer["result"].clone()
+    }
+
+    /// A request as a client of the stateless protocol revision sends it:
+    /// the body's essentials repeated in headers.
+    fn modern(&self, method: &str, mut params: Value) -> (u16, Value) {
+        params["_meta"] = modern_meta();
+        let name = params["name"].as_str().unwrap_or_default().to_string();
+        let mut headers = vec![("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", method)];
+        if method == "tools/call" {
+            headers.push(("Mcp-Name", name.as_str()));
+        }
+        self.post(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}), &headers)
+    }
+}
+
+impl Drop for HttpMcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn mcp_over_http_answers_nobody_without_the_token() {
+    let (model, seen) = serve(vec![]);
+    let server = HttpMcp::start(&model, &[]);
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    let bearer = format!("Bearer {MCP_TOKEN}");
+    let json = ("Content-Type", "application/json");
+
+    // No token, a wrong one, the right one under another scheme.
+    for authorization in [None, Some("Bearer wrong-token-0123456789abcdef0123456789abcdef"), Some(MCP_TOKEN)]
+    {
+        let mut headers = vec![json];
+        if let Some(value) = authorization {
+            headers.push(("Authorization", value));
+        }
+        let (status, challenge, body) = server.raw("POST", &server.url, &headers, &hello);
+        assert_eq!(status, 401, "{authorization:?}");
+        assert_eq!(challenge.as_deref(), Some("Bearer"));
+        assert!(body.is_empty(), "{body}");
+    }
+    // With it: only POST, only on the one path, and not from a web page.
+    let with_token = [("Authorization", bearer.as_str()), json];
+    assert_eq!(server.raw("POST", &server.url, &with_token, &hello).0, 200);
+    assert_eq!(server.raw("GET", &server.url, &with_token, "").0, 405);
+    assert_eq!(server.raw("DELETE", &server.url, &with_token, "").0, 405);
+    assert_eq!(server.raw("POST", &server.url.replace("/mcp", "/"), &with_token, &hello).0, 404);
+    assert_eq!(server.raw("POST", &server.url.replace("/mcp", "/mcp/x"), &with_token, &hello).0, 404);
+    let from_a_page = [with_token[0], json, ("Origin", "https://evil.example")];
+    assert_eq!(server.raw("POST", &server.url, &from_a_page, &hello).0, 403);
+    let from_this_mac = [with_token[0], json, ("Origin", "http://localhost:3000")];
+    assert_eq!(server.raw("POST", &server.url, &from_this_mac, &hello).0, 200);
+
+    // Bodies that are not a message, or too large to be one.
+    let (status, _, body) = server.raw("POST", &server.url, &with_token, "{ not json");
+    assert_eq!(status, 400);
+    assert!(body.contains("-32700"), "{body}");
+    assert_eq!(server.raw("POST", &server.url, &with_token, "[1, 2]").0, 400);
+    let huge =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"pad": "x".repeat(1 << 20)}});
+    assert_eq!(server.raw("POST", &server.url, &with_token, &huge.to_string()).0, 413);
+    // None of this reached the model.
+    assert_eq!(seen.try_iter().count(), 0);
+}
+
+#[test]
+fn mcp_over_http_runs_a_task_on_both_protocol_generations() {
+    let done = |summary: &str| (200, openai_batch(json!([{"action": "done", "summary": summary}])));
+    let (model, seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "type", "text": "milk", "note": "Type it"}]))),
+        done("Typed the list."),
+        done("Nothing to do."),
+    ]);
+    let mut server = HttpMcp::start(&model, &[]);
+
+    // The older protocol: a handshake, then calls. Errors ride in a
+    // successful response, and a notification gets no body.
+    let (status, hello) = server.post(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"},
+        }}),
+        &[],
+    );
+    assert_eq!((status, &hello["result"]["protocolVersion"]), (200, &json!("2025-11-25")), "{hello}");
+    let (status, nothing) =
+        server.post(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), &[]);
+    assert_eq!((status, nothing), (202, Value::Null));
+    let (status, listed) = server.post(
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        &[("MCP-Protocol-Version", "2025-11-25")],
+    );
+    assert_eq!(status, 200);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 3);
+    assert!(listed["result"].get("resultType").is_none());
+    let (status, unknown) = server.post(&json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}), &[]);
+    assert_eq!((status, &unknown["error"]["code"]), (200, &json!(-32601)));
+    let (status, _) = server.post(
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+        &[("MCP-Protocol-Version", "1999-01-01")],
+    );
+    assert_eq!(status, 400);
+
+    let result = server.call("run_task", json!({"task": "write a grocery list"}));
+    assert_eq!(result["structuredContent"]["state"], "done", "{result}");
+    assert_eq!(result["structuredContent"]["summary"], "Typed the list.");
+    assert!(seen.try_iter().next().unwrap().body.to_string().contains("write a grocery list"));
+
+    // The stateless revision: no handshake, headers that repeat the body.
+    let (status, found) = server.modern("server/discover", json!({}));
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(found["result"]["supportedVersions"][0], "2026-07-28");
+    assert_eq!(found["result"]["resultType"], "complete");
+    let (status, called) =
+        server.modern("tools/call", json!({"name": "run_task", "arguments": {"task": "look at the screen"}}));
+    assert_eq!(status, 200, "{called}");
+    assert_eq!(called["result"]["structuredContent"]["summary"], "Nothing to do.");
+    assert_eq!(called["result"]["resultType"], "complete");
+
+    // There, errors have an HTTP status of their own.
+    let (status, unknown) = server.modern("resources/list", json!({}));
+    assert_eq!((status, &unknown["error"]["code"]), (404, &json!(-32601)), "{unknown}");
+    let mut params = json!({"_meta": modern_meta()});
+    params["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
+    let (status, refused) = server.post(
+        &json!({"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": params}),
+        &[("MCP-Protocol-Version", "2099-01-01"), ("Mcp-Method", "tools/list")],
+    );
+    assert_eq!((status, &refused["error"]["code"]), (400, &json!(-32022)), "{refused}");
+    assert_eq!(refused["error"]["data"]["supported"][0], "2026-07-28");
+
+    // A header that is missing, or says something else than the body, stops
+    // the request before anything acts on it.
+    let call = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+        "name": "run_task", "arguments": {"task": "must not run"}, "_meta": modern_meta(),
+    }});
+    for headers in [
+        vec![("Mcp-Method", "tools/call"), ("Mcp-Name", "run_task")],
+        vec![("MCP-Protocol-Version", "2025-11-25"), ("Mcp-Method", "tools/call"), ("Mcp-Name", "run_task")],
+        vec![("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Name", "run_task")],
+        vec![("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", "tools/list"), ("Mcp-Name", "run_task")],
+        vec![("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", "tools/call")],
+        vec![
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "task_status"),
+        ],
+    ] {
+        let (status, refused) = server.post(&call, &headers);
+        assert_eq!((status, &refused["error"]["code"]), (400, &json!(-32020)), "{headers:?}: {refused}");
+    }
+    // A name sent encoded is decoded before it is compared.
+    let encoded = [
+        ("MCP-Protocol-Version", "2026-07-28"),
+        ("Mcp-Method", "tools/call"),
+        ("Mcp-Name", "=?base64?dGFza19zdGF0dXM=?="),
+    ];
+    let status_call = json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
+        "name": "task_status", "arguments": {"wait_secs": 0}, "_meta": modern_meta(),
+    }});
+    assert_eq!(server.post(&status_call, &encoded).0, 200);
+    // The model was called for the two tasks and nothing else.
+    assert_eq!(seen.try_iter().count(), 2);
+}
+
+#[test]
+fn mcp_over_http_task_outlives_the_request_and_can_be_stopped() {
+    let (model, _seen) = serve(slow_script());
+    let mut server = HttpMcp::start(&model, &[]);
+    let started = server.call("run_task", json!({"task": "wait around", "wait_secs": 1}));
+    assert_eq!(started["structuredContent"]["state"], "running", "{started}");
+    let id = started["structuredContent"]["task_id"].clone();
+    assert_eq!(server.call("run_task", json!({"task": "another"}))["isError"], true);
+    let later = server.call("task_status", json!({"task_id": id, "wait_secs": 1}));
+    assert_eq!(later["structuredContent"]["state"], "running");
+    assert!(later["structuredContent"]["steps"].as_u64().unwrap() >= 1);
+    let stopped = server.call("stop_task", json!({}));
+    assert_eq!(stopped["structuredContent"]["state"], "stopped", "{stopped}");
+    assert_eq!(stopped["structuredContent"]["summary"], "stop_task was called");
+}
+
+#[test]
+fn mcp_over_http_stops_a_task_whose_caller_goes_quiet() {
+    let (model, _seen) = serve(slow_script());
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!("[model]\nbase_url = \"{model}\"\nmodel = \"fake\"\n\n[mcp]\nabandon_after_secs = 2\n"),
+    )
+    .unwrap();
+    let mut server = HttpMcp::start(&model, &["--config", config.to_str().unwrap()]);
+    let started = server.call("run_task", json!({"task": "wait around", "wait_secs": 0}));
+    assert_eq!(started["structuredContent"]["state"], "running");
+
+    // A closed connection cannot be seen over HTTP, so silence stands in
+    // for it: nobody asks after the task, and it is stopped.
+    thread::sleep(Duration::from_millis(3500));
+    let ended = server.call("task_status", json!({"wait_secs": 5}));
+    assert_eq!(ended["structuredContent"]["state"], "stopped", "{ended}");
+    assert_eq!(ended["structuredContent"]["summary"], "the caller made no call for 2 seconds");
+
+    // A caller that keeps asking keeps its task.
+    let started = server.call("run_task", json!({"task": "wait again", "wait_secs": 0}));
+    assert_eq!(started["structuredContent"]["state"], "running");
+    for _ in 0..4 {
+        thread::sleep(Duration::from_millis(900));
+        assert_eq!(
+            server.call("task_status", json!({"wait_secs": 0}))["structuredContent"]["state"],
+            "running"
+        );
+    }
+}
+
+#[test]
+fn mcp_over_http_needs_a_token_and_stays_on_this_machine() {
+    let home = tempfile::tempdir().unwrap();
+    let http = |extra: &[&str]| {
+        let mut command = clawdive();
+        command
+            .env("XDG_CONFIG_HOME", home.path())
+            .args(["mcp", "--http", "--base-url", "http://127.0.0.1:9", "--model", "m"])
+            .args(extra)
+            .stdin(std::process::Stdio::null());
+        command
+    };
+
+    // No token yet: the server does not start.
+    let output = http(&["--listen", "127.0.0.1:0"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("clawdive mcp --new-token"));
+    // Nor with one that is too short to be a secret.
+    let output = http(&["--listen", "127.0.0.1:0"]).env("CLAWDIVE_MCP_TOKEN", "hunter2").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("at least 32 characters"));
+
+    // Making one: printed once, and kept where only its owner can read it.
+    let output =
+        clawdive().env("XDG_CONFIG_HOME", home.path()).args(["mcp", "--new-token"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
+    let file = home.path().join("clawdive/mcp-token");
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // A second one replaces it.
+    let again = clawdive().env("XDG_CONFIG_HOME", home.path()).args(["mcp", "--new-token"]).output().unwrap();
+    assert_ne!(String::from_utf8_lossy(&again.stdout).trim(), token);
+
+    // With a token, an address other machines can reach is still refused.
+    let output = http(&["--listen", "0.0.0.0:0"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("refusing to listen on 0.0.0.0"));
+    // And the gate must be on, as for the other transport.
+    let output = http(&["--listen", "127.0.0.1:0", "--confirm", "never"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not run with confirm = \"never\""));
+}

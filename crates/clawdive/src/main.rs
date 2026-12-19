@@ -71,6 +71,18 @@ enum Command {
         /// running". Keep it below the client's time limit for a tool call.
         #[arg(long, default_value_t = 45)]
         wait_secs: u64,
+        /// Serve over HTTP instead, for an agent that cannot launch programs
+        /// on this Mac (one in a container, say). Start it yourself and
+        /// leave it running. Every request must carry the token.
+        #[arg(long)]
+        http: bool,
+        /// The address to listen on with --http, in place of `[mcp] listen`.
+        #[arg(long, requires = "http")]
+        listen: Option<String>,
+        /// Make a new token for --http, save it and print it. An earlier
+        /// token stops working. Starts no server.
+        #[arg(long, conflicts_with_all = ["http", "listen"])]
+        new_token: bool,
     },
     /// Check permissions, the screenshot pipeline and the model connection.
     Doctor {
@@ -419,12 +431,29 @@ fn command_engine(settings: &Settings, dry_run: bool, trace_dir: Option<PathBuf>
     Ok(ExitCode::SUCCESS)
 }
 
+/// How `clawdive mcp` was asked to serve.
+struct McpTransport {
+    http: bool,
+    listen: Option<String>,
+    new_token: bool,
+}
+
 fn command_mcp(
     settings: &Settings,
     dry_run: bool,
     trace_dir: Option<PathBuf>,
     wait_secs: u64,
+    transport: &McpTransport,
 ) -> Result<ExitCode> {
+    if transport.new_token {
+        let (token, path) = clawdive::mcp::new_token()?;
+        println!("{token}");
+        eprintln!("Saved to {} for `clawdive mcp --http` to read.", path.display());
+        eprintln!("Treat it as a password: whoever has it can start tasks on this Mac.");
+        eprintln!("A client sends it with every request, as the header");
+        eprintln!("   Authorization: Bearer <token>");
+        return Ok(ExitCode::SUCCESS);
+    }
     let config = settings.resolve()?;
     config.validate()?;
     // Here the tasks come from another program, which may itself be acting
@@ -439,7 +468,11 @@ fn command_mcp(
     // A bad key or address should show when the server starts, not on the
     // first task.
     let model = llm::build(&config.model)?;
-    eprintln!("clawdive mcp: {}; serving on standard input and output", model.describe());
+    if transport.http {
+        eprintln!("clawdive mcp: {}", model.describe());
+    } else {
+        eprintln!("clawdive mcp: {}; serving on standard input and output", model.describe());
+    }
     drop(model);
 
     let typing = config.agent.typing;
@@ -451,6 +484,17 @@ fn command_mcp(
         open_desktop(typing)
     });
     let options = clawdive::mcp::Options { run: RunOptions { dry_run, trace_dir }, wait_secs };
+    if transport.http {
+        let http = clawdive::mcp::HttpOptions {
+            listen: transport.listen.clone().unwrap_or_else(|| config.mcp.listen.clone()),
+            token: clawdive::mcp::read_token()?,
+            allow_lan: config.mcp.allow_lan,
+            abandon_after: (config.mcp.abandon_after_secs > 0)
+                .then(|| Duration::from_secs(config.mcp.abandon_after_secs)),
+        };
+        clawdive::mcp::serve_http(&config, options, open, &http)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let input = Box::new(std::io::BufReader::new(std::io::stdin()));
     let output = Box::new(std::io::stdout());
     clawdive::mcp::serve(&config, options, open, input, output)?;
@@ -685,8 +729,9 @@ fn main() -> ExitCode {
         Command::Engine { settings, dry_run, trace_dir } => {
             command_engine(settings, *dry_run, trace_dir.clone())
         }
-        Command::Mcp { settings, dry_run, trace_dir, wait_secs } => {
-            command_mcp(settings, *dry_run, trace_dir.clone(), *wait_secs)
+        Command::Mcp { settings, dry_run, trace_dir, wait_secs, http, listen, new_token } => {
+            let transport = McpTransport { http: *http, listen: listen.clone(), new_token: *new_token };
+            command_mcp(settings, *dry_run, trace_dir.clone(), *wait_secs, &transport)
         }
         Command::Approval { command } => command_approval(command),
         Command::Doctor { settings } => command_doctor(settings),

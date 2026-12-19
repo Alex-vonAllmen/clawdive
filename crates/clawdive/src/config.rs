@@ -352,6 +352,32 @@ pub fn check_shortcut(shortcut: &str) -> Result<()> {
     Ok(())
 }
 
+/// How other agents reach the MCP server (`clawdive mcp`).
+///
+/// There are two ways, and both stay available whatever is set here. An
+/// agent that runs on this Mac launches `clawdive mcp` itself and talks to
+/// it over standard input and output; nothing here applies to that. An
+/// agent that cannot launch programs here, such as one in a container,
+/// connects over HTTP to `clawdive mcp --http`, which these settings shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct McpConfig {
+    /// The address `clawdive mcp --http` listens on.
+    pub listen: String,
+    /// Allow an address that other machines can reach. Traffic is not
+    /// encrypted, so this is for a network the user trusts.
+    pub allow_lan: bool,
+    /// Over HTTP, stop a running task when its caller has made no call for
+    /// this many seconds. 0 never stops it for that.
+    pub abandon_after_secs: u64,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        McpConfig { listen: "127.0.0.1:7777".into(), allow_lan: false, abandon_after_secs: 300 }
+    }
+}
+
 /// The whole configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -366,6 +392,8 @@ pub struct Config {
     pub approval: ApprovalConfig,
     /// Settings of the Mac app.
     pub app: AppConfig,
+    /// How other agents reach the MCP server.
+    pub mcp: McpConfig,
 }
 
 /// A named starting point for [`ModelConfig`].
@@ -488,6 +516,17 @@ impl Config {
             bail!("agent.max_steps must be at least 1");
         }
         check_shortcut(&self.app.shortcut)?;
+        if self
+            .mcp
+            .listen
+            .rsplit_once(':')
+            .is_none_or(|(host, port)| host.is_empty() || port.parse::<u16>().is_err())
+        {
+            bail!(
+                "mcp.listen must be an address and a port, like 127.0.0.1:7777 (got {:?})",
+                self.mcp.listen
+            );
+        }
         if self.approval.ask != AskWhere::Screen {
             let ntfy = &self.approval.ntfy;
             if !(ntfy.server.starts_with("http://") || ntfy.server.starts_with("https://")) {
@@ -640,6 +679,23 @@ audit_log = ""
 # ctrl, alt (Option), cmd and shift; it needs ctrl, alt or cmd. Examples:
 # "ctrl+alt+c", "cmd+shift+space", "ctrl+alt+f5". Restart the app after a change.
 shortcut = "ctrl+alt+c"
+
+# Other agents can hand ClawDive tasks through its MCP server, in two ways.
+# An agent that runs on this Mac launches `clawdive mcp` itself; nothing below
+# applies to that. An agent that cannot launch programs here, such as one in a
+# Docker container, connects over HTTP: start `clawdive mcp --http` on this
+# Mac and leave it running. Make the token it requires with
+# `clawdive mcp --new-token`.
+[mcp]
+# Where `clawdive mcp --http` listens. 127.0.0.1 is this Mac only; a container
+# on Docker Desktop reaches it as http://host.docker.internal:7777/mcp.
+listen = "127.0.0.1:7777"
+# Addresses that other machines can reach are refused unless this is true.
+# Traffic, the token included, is not encrypted.
+allow_lan = false
+# Over HTTP, a running task is stopped when its caller has made no call for
+# this many seconds. 0 never stops it for that.
+abandon_after_secs = 300
 "#,
             base_url = m.base_url,
             api_key_env = m.api_key_env,
