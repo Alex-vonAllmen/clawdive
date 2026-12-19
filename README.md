@@ -71,7 +71,7 @@ scripts/build-app.sh
 open build/ClawDive.app
 ```
 
-- **Shortcut.** Control-Option-C opens the task window from any app. Type a task and press Return. Escape closes the window. To change it, set `shortcut` under `[app]` in `~/.config/clawdive/config.toml`, for example `shortcut = "cmd+shift+space"`, and restart the app. It needs Control, Option or Command. The menu shows the shortcut in use.
+- **Shortcut.** Control-Option-C opens the task window from any app. Type a task and press Return. Escape closes the window. To change it, open Settings, click the shortcut and press the new one; it needs Control, Option or Command. The menu shows the shortcut in use. (In the config file it is `shortcut` under `[app]`, spelled out as in `"cmd+shift+space"`.)
 - **Menu-bar icon.** A pointer with rays when idle, with motion lines while a task runs, and a warning triangle when something is wrong. Its menu's first line says what.
 - **Stopping.** Press Escape twice quickly, or choose Stop Task in the ClawDive menu.
 - **Settings.** Settings… in the menu opens a window for the shortcut, when to ask, the models for the screen and for commands, the command-line tools ClawDive may use, approval on your phone, and what is kept on the Mac. It changes the same `~/.config/clawdive/config.toml` the command line uses, keeps what else is in that file, and shows the engine's reason when a change is refused. The first time ClawDive finds tools you have not been asked about, the window opens on them by itself; nothing is used until you switch it on.

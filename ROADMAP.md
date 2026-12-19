@@ -246,7 +246,7 @@ A first version exists (see the decision below) with the shortcut and the text w
 - It has had one hands-on session (a browser task that ended in a posted comment, with two approval dialogs). Stopping with Escape, a shortcut set in the config file, and a prompt withdrawn after an answer from the phone are untried.
 - Voice input is not started.
 - A settings window and a menu-bar icon exist, and have not been seen on a Mac: they compile and their logic is unit-tested, but layout, wording and behaviour are untried. The window asks the engine for the settings and hands changes back to it, so it never parses the config file itself.
-- The shortcut is typed as text (`ctrl+alt+c`). A field that records the keys pressed would be friendlier.
+- The shortcut is set by clicking it and pressing the keys, and shown the way a Mac writes it (⌃⌥C). Letters, digits, Space, Return, Tab, arrows and function keys can be recorded; punctuation keys cannot.
 - An API key entered in the window goes into a plain file readable only by the user, as before. The Keychain is the right place.
 - The window covers the settings most people change. The rest (screenshot size, step limit, MCP, extra request headers) is in the config file only.
 - API keys are read from a plain file, `~/.config/clawdive/env`. They belong in the Keychain.

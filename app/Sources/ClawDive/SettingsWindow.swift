@@ -27,6 +27,11 @@ final class SettingsModel: ObservableObject {
     @Published var tab = SettingsTab.general
     /// Whether the window opened by itself to ask about tools.
     @Published var offeringTools = false
+    /// Whether the next key press is taken as the new shortcut.
+    @Published var recordingShortcut = false
+    /// Why the last key press could not be a shortcut, if it could not.
+    @Published var shortcutNote = ""
+    private var shortcutMonitor: Any?
 
     /// Called after a successful save, so that the app can restart the
     /// engine with the new settings.
@@ -89,7 +94,52 @@ final class SettingsModel: ObservableObject {
         }
     }
 
+    // MARK: The shortcut
+
+    /// Takes the next key press in this window as the new shortcut. The
+    /// press is swallowed, so that it does nothing else.
+    func recordShortcut() {
+        guard !recordingShortcut else {
+            stopRecording()
+            return
+        }
+        recordingShortcut = true
+        shortcutNote = ""
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            // Escape, with nothing held, gives up.
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if event.keyCode == 53, flags.isDisjoint(with: [.control, .option, .command, .shift]) {
+                self.stopRecording()
+                return nil
+            }
+            var held: KeyModifiers = []
+            if flags.contains(.control) { held.insert(.control) }
+            if flags.contains(.option) { held.insert(.option) }
+            if flags.contains(.shift) { held.insert(.shift) }
+            if flags.contains(.command) { held.insert(.command) }
+            if let recorded = ShortcutText.config(
+                held: held, keyCode: event.keyCode, characters: event.charactersIgnoringModifiers) {
+                self.draft.shortcut = recorded
+                self.stopRecording()
+            } else {
+                self.shortcutNote = "That cannot be a shortcut. Hold Control (⌃), Option (⌥) or Command (⌘) and "
+                    + "press a letter, a digit, Space, an arrow or a function key."
+            }
+            return nil
+        }
+    }
+
+    func stopRecording() {
+        if let shortcutMonitor {
+            NSEvent.removeMonitor(shortcutMonitor)
+        }
+        shortcutMonitor = nil
+        recordingShortcut = false
+    }
+
     func revert() {
+        stopRecording()
         draft = saved
         tools = savedTools
         patternsText = saved.patterns.joined(separator: "\n")
@@ -104,6 +154,7 @@ final class SettingsModel: ObservableObject {
             note("The engine was not found, so nothing was saved.", failed: true)
             return
         }
+        stopRecording()
         draft.patterns = typedPatterns
         let (draft, saved, tools, savedTools, apiKey, envFile) =
             (self.draft, self.saved, self.tools, self.savedTools, self.apiKey, self.envFile)
@@ -271,9 +322,15 @@ struct SettingsView: View {
     private var general: some View {
         Form {
             Section {
-                TextField("Shortcut for a new task", text: $model.draft.shortcut)
-                hint("Modifiers and a key, joined by +. The modifiers are ctrl, alt (Option), cmd and shift, and it "
-                    + "needs ctrl, alt or cmd. For example ctrl+alt+c or cmd+shift+space.")
+                LabeledContent("Shortcut for a new task") {
+                    Button(model.recordingShortcut ? "Press the keys…" : ShortcutText.display(model.draft.shortcut)) {
+                        model.recordShortcut()
+                    }
+                }
+                hint(model.shortcutNote.isEmpty
+                    ? "Click it, then press the new shortcut. It needs Control (⌃), Option (⌥) or Command (⌘). "
+                        + "Escape leaves it as it is."
+                    : model.shortcutNote)
             }
             Section {
                 Picker("Ask before acting", selection: $model.draft.confirm) {

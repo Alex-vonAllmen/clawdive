@@ -337,3 +337,40 @@ final class SettingsTests: XCTestCase {
         XCTAssertFalse(missing.succeeded)
     }
 }
+
+final class ShortcutTextTests: XCTestCase {
+    func testAShortcutIsShownTheWayAMacWritesIt() {
+        XCTAssertEqual(ShortcutText.display("ctrl+alt+c"), "⌃⌥C")
+        XCTAssertEqual(ShortcutText.display("cmd+shift+space"), "⇧⌘Space")
+        XCTAssertEqual(ShortcutText.display("Control+Option+K"), "⌃⌥K")
+        XCTAssertEqual(ShortcutText.display("alt+f5"), "⌥F5")
+        XCTAssertEqual(ShortcutText.display("cmd+ctrl+left"), "⌃⌘←")
+        XCTAssertEqual(ShortcutText.display("ctrl+alt+shift+cmd+7"), "⌃⌥⇧⌘7")
+        // Not a shortcut: left as it is rather than guessed at.
+        XCTAssertEqual(ShortcutText.display("hyper+c"), "hyper+c")
+        XCTAssertEqual(ShortcutText.display(""), "")
+    }
+
+    func testAKeyPressBecomesTheConfigFilesSpelling() {
+        // Control-Option-C: the C key, which reports "c" whatever is held.
+        XCTAssertEqual(ShortcutText.config(held: [.control, .option], keyCode: 8, characters: "c"), "ctrl+alt+c")
+        // Shift makes the character a capital; the spelling stays lower case.
+        XCTAssertEqual(ShortcutText.config(held: [.command, .shift], keyCode: 40, characters: "K"), "shift+cmd+k")
+        XCTAssertEqual(ShortcutText.config(held: [.command, .shift], keyCode: 49, characters: " "), "shift+cmd+space")
+        XCTAssertEqual(ShortcutText.config(held: [.option], keyCode: 96, characters: nil), "alt+f5")
+        XCTAssertEqual(ShortcutText.config(held: [.control], keyCode: 18, characters: "1"), "ctrl+1")
+        // What is recorded reads back the same way.
+        XCTAssertEqual(ShortcutText.display("shift+cmd+k"), "⇧⌘K")
+    }
+
+    func testWhatCannotBeAShortcutIsNotRecorded() {
+        // A key alone, or with Shift alone, belongs to typing.
+        XCTAssertNil(ShortcutText.config(held: [], keyCode: 8, characters: "c"))
+        XCTAssertNil(ShortcutText.config(held: [.shift], keyCode: 8, characters: "c"))
+        XCTAssertNil(ShortcutText.config(held: [.function, .control], keyCode: 8, characters: "c"))
+        // Keys the config file has no plain name for.
+        XCTAssertNil(ShortcutText.config(held: [.control], keyCode: 27, characters: "-"))
+        XCTAssertNil(ShortcutText.config(held: [.control], keyCode: 41, characters: "ö"))
+        XCTAssertNil(ShortcutText.config(held: [.control], keyCode: 0, characters: nil))
+    }
+}
