@@ -30,7 +30,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 230 tests on Linux and macOS in CI |
+| Everything else | 233 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -167,7 +167,7 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 - Over HTTP a vanished caller cannot be seen, so silence stands in for it: a task is stopped after 300 seconds without a call. A caller that starts a task and comes back much later finds it stopped. Whether that default suits how OpenClaw's agent actually polls is unknown.
 - Two servers at once (one launched by a local agent, one on HTTP), or a server and the command line, can each run a task on the same desktop at the same time. Nothing stops that yet; it needs a lock that all of them share.
 - Starting the HTTP server at login, without a terminal, is untried: macOS would ask for Screen Recording and Accessibility for `clawdive` itself.
-- **Approvals through the caller.** A user who talks to OpenClaw in a chat channel wants the approval prompt there too. The way that keeps a person in the loop is a fourth tool that answers the open prompt, configured in OpenClaw so that each call to it is put to the operator by OpenClaw's own approval prompt (buttons its gateway delivers, not text its model writes). ClawDive cannot check that a person was asked: with this on, the gate is as strong as the caller's approval settings. It has to be off by default, logged as its own channel, and raced against the screen and the phone like they are raced against each other. Not built.
+- **Approvals through the agent** are built as an option, off by default (`[mcp] agent_may_approve`): one more tool passes the user's answer on, raced against the screen and the phone, logged as the agent's answer and announced on the owner's phone. It is untried with a real agent. Its weakness is by design and cannot be closed from this side: ClawDive sees a tool call, not a person. What would close it is the calling agent requiring its operator's confirmation for that one tool; whether OpenClaw can do that per tool, rather than per server, has not been worked out.
 - The first task that needed approval, started by OpenClaw's agent, showed its prompt on the Mac mini and nowhere else: the caller was told only when its wait ran out, and the server's log said nothing. Both are fixed (a waiting call is answered as soon as a prompt has been open for a moment, and the log says what is waiting and how it ended), but what OpenClaw's model then does with that answer has not been seen.
 - The prompt in that run cut the typed text short. Prompts now show typed text whole up to 2,000 characters and say what they leave out beyond that.
 - macOS grants Screen Recording and Accessibility per app. Which app that is when OpenClaw's gateway launches the server has not been checked.
