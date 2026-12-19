@@ -57,6 +57,27 @@ macOS grants these to the app that launches ClawDive, usually your terminal, und
 
 Behind a corporate proxy, ClawDive follows `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. Model servers on this machine are always reached directly.
 
+## The Mac app (preview)
+
+There is also a menu-bar app that puts a task window on a keyboard shortcut, in place of the terminal. It runs the same engine underneath. It has had one hands-on session on a MacBook: tasks ran from the task window, including a comment posted on a GitHub issue through a browser, with the approval dialog raised before the post. Stopping a task, a changed shortcut and approval from a phone have not been tried in the app.
+
+Build it (this also builds the engine and puts it inside the app):
+
+```bash
+scripts/build-app.sh
+```
+
+```bash
+open build/ClawDive.app
+```
+
+- **Shortcut.** Control-Option-C opens the task window from any app. Type a task and press Return. Escape closes the window. To change it, set `shortcut` under `[app]` in `~/.config/clawdive/config.toml`, for example `shortcut = "cmd+shift+space"`, and restart the app. It needs Control, Option or Command. The menu shows the shortcut in use.
+- **Stopping.** Press Escape twice quickly, or choose Stop Task in the ClawDive menu.
+- **Permissions.** Grant Screen Recording and Accessibility to ClawDive itself, not to your terminal, then quit and reopen it. The menu's Check Permissions shows what is granted. Each rebuild changes the app's signature, and macOS then asks again, unless you sign with a stable identity (see the comment at the top of `scripts/build-app.sh`).
+- **API key.** An app started from Finder does not see variables set in a shell. Put the key in `~/.config/clawdive/env` as a `NAME=value` line, for example `ANTHROPIC_API_KEY=...`, and keep that file private (`chmod 600`). If you signed in with `ant auth login` instead of using a key, the app has to be able to find `ant`, which Finder's short `PATH` usually does not include: put your shell's `PATH` in that file with `printf 'PATH=%s\n' "$PATH" > ~/.config/clawdive/env`. The rest of the configuration is the same `~/.config/clawdive/config.toml` the command line uses.
+
+Approval prompts are native Allow/Deny dialogs, and pasted text restores everything that was on the clipboard, including images and files.
+
 ## Models
 
 Two protocols cover nearly everything:
@@ -456,7 +477,7 @@ cargo kani -p clawdive-core
 See [ROADMAP.md](ROADMAP.md) for the intended end state, what comes next and what is open.
 
 - No voice input. Tasks are typed.
-- No graphical interface. It is a command-line tool with system dialogs for approval.
+- The graphical app is a first preview with one hands-on session behind it (see above). The command-line tool is the better-tested path.
 - Screenshots only. It does not read the accessibility tree, so it sees what a person sees and nothing more.
 - Main display only.
 - Replies are not streamed, and each model call carries a full screenshot. This is slower than a real-time agent that streams video and audio; the timing line after each run shows where the seconds go.

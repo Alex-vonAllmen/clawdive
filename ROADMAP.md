@@ -197,7 +197,7 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 - **Starting tasks remotely** through ntfy is not built and should not be: the topic name would become a remote control for the Mac. Tasks from elsewhere come in through the MCP server instead (next section), where the caller is a program the user configured.
 - Other channels (a Telegram bot, Signal, a phone app of our own) are not built. The code is written so that one can be added beside ntfy.
 - The approval log is a plain file owned by the user. It is not signed or chained, so it does not prove anything against someone who can act as that user. The log also does not say who tapped the button: ntfy answers carry no identity, only the one-time code.
-- The app on the `swift-app` branch acts on the engine's `cancel` event, but that has only been compiled and unit-tested, not tried.
+- The app acts on the engine's `cancel` event, but that has only been compiled and unit-tested, not tried.
 
 ## Tasks from another agent
 
@@ -240,7 +240,15 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 
 ### The app: shortcut, text window, voice
 
-Not started. It is a Swift app (see the decision below): a menu-bar process, a global shortcut, a floating text window, microphone capture and its own permission grants, plus signing so those grants survive updates. It drives the engine through the protocol in [docs/engine-protocol.md](docs/engine-protocol.md).
+A first version exists (see the decision below) with the shortcut and the text window. Still open:
+
+- It has had one hands-on session (a browser task that ended in a posted comment, with two approval dialogs). Stopping with Escape, a shortcut set in the config file, and a prompt withdrawn after an answer from the phone are untried.
+- Voice input is not started.
+- There is no settings window. Everything is set in the config file, and a change needs a restart.
+- The menu bar shows the word "ClawDive" where an icon belongs.
+- API keys are read from a plain file, `~/.config/clawdive/env`. They belong in the Keychain.
+- The app is signed ad hoc, so macOS asks for its permissions again after every rebuild. A stable signing identity and a notarised release would fix that.
+- There is no settings window; configuration is the same file the command line uses.
 
 ### A separate agent pointer
 
@@ -263,7 +271,7 @@ The end state is a Swift app for everything the user sees and every call into ma
 
 **Built so far:** the interface between the two. `clawdive engine` runs the agent as a child process of a host app and exchanges JSON lines with it ([docs/engine-protocol.md](docs/engine-protocol.md)). The engine decides and gates; the host captures the screen, performs approved actions and talks to the user. It is tested with a scripted host, including that a declined action is never sent to the host.
 
-**Not started:** the Swift app itself.
+**A first version of the Swift app** (`app/`): a menu-bar item, Control-Option-C for a Spotlight-style task window, a status line that is left out of screenshots, native approval dialogs, in-process screen capture and input, and Escape twice to stop. It compiles and passes its unit tests on a macOS runner in CI. It has had one hands-on session on a MacBook, in which tasks ran from the task window and the approval dialog appeared.
 
 ### Streaming audio and video
 
