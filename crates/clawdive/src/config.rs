@@ -1021,6 +1021,23 @@ mod tests {
         for good in ["ctrl+alt+c", "cmd+shift+space", "alt+f5", "Control+Option+K"] {
             assert!(check_shortcut(good).is_ok(), "{good}");
         }
+        // Punctuation, by its name where it has one and as itself otherwise,
+        // and letters beyond the English ones.
+        for good in [
+            "ctrl+alt+comma",
+            "ctrl+alt+period",
+            "cmd+shift+slash",
+            "ctrl+minus",
+            "ctrl+plus",
+            "ctrl+alt+;",
+            "ctrl+alt+[",
+            "cmd+alt+\\",
+            "ctrl+alt+=",
+            "ctrl+alt+ö",
+            "ctrl+alt+home",
+        ] {
+            assert!(check_shortcut(good).is_ok(), "{good}");
+        }
         // Not a key combination, a key that typing needs, and a modifier
         // macOS does not offer for this.
         for bad in ["", "ctrl+alt", "c", "shift+c", "space", "fn+ctrl+c", "ctrl+alt+nosuchkey"] {
