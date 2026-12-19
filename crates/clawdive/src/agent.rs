@@ -1,5 +1,9 @@
-//! The agent loop: screenshot, ask the model, gate the action, act, repeat.
+//! The agent loop. A task starts with command-line tools where the user has
+//! listed any (ask the model, gate the command, run it, repeat), and moves to
+//! the screen when they cannot do it (screenshot, ask the model, gate the
+//! action, act, repeat).
 
+use crate::commands::CommandRunner;
 use crate::config::{Config, ToolMode};
 use crate::desktop::{prepare, Desktop, Frame, Shot};
 use crate::llm::pricing::{CallUsage, Totals};
@@ -12,7 +16,7 @@ use clawdive_core::batch::{self, Held, Kind};
 use clawdive_core::budget::Budget;
 use clawdive_core::extract;
 use clawdive_core::geometry::{in_stop_corner, CoordSpace, ScreenPoint};
-use clawdive_core::policy::{authorize, Authorization, ConfirmMode};
+use clawdive_core::policy::{authorize, authorize_in, Authorization, ConfirmMode};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -80,6 +84,9 @@ pub struct Timings {
     pub settle: Duration,
     /// Waiting for the user to approve an action or answer a question.
     pub user: Duration,
+    /// The first reply of the command-line stage: how long it took to learn
+    /// whether the task needs the screen. Part of `model`.
+    pub decision: Duration,
 }
 
 fn seconds(duration: Duration) -> String {
@@ -104,6 +111,9 @@ impl Timings {
         } else {
             format!("model {}", seconds(self.model))
         }];
+        if !self.decision.is_zero() {
+            parts.push(format!("of which the first decision {}", seconds(self.decision)));
+        }
         parts.push(format!("screenshots {}", seconds(self.capture)));
         parts.push(format!("actions {}", seconds(self.action)));
         parts.push(format!("pauses {}", seconds(self.settle)));
@@ -130,6 +140,20 @@ pub struct Agent<'a> {
     pub totals: Totals,
     /// Where the time went. Filled in by [`Agent::run`].
     pub timings: Timings,
+    /// The model for the command-line stage, and how it is asked for
+    /// actions. `None` without [`Agent::with_commands`].
+    commander: Option<(&'a dyn Model, ToolMode)>,
+    /// What runs commands. `None` without [`Agent::with_commands`].
+    runner: Option<&'a mut dyn CommandRunner>,
+}
+
+/// How the command-line stage ended.
+enum Stage {
+    /// The task is over.
+    Finished(Outcome),
+    /// The screen takes over. The note tells the screen stage what was
+    /// tried; `None` if the command-line stage did not run.
+    Screen(Option<String>),
 }
 
 /// What one model call used.
@@ -174,7 +198,32 @@ impl<'a> Agent<'a> {
         config: &'a Config,
         options: RunOptions,
     ) -> Agent<'a> {
-        Agent { model, desktop, ui, config, options, totals: Totals::default(), timings: Timings::default() }
+        Agent {
+            model,
+            desktop,
+            ui,
+            config,
+            options,
+            totals: Totals::default(),
+            timings: Timings::default(),
+            commander: None,
+            runner: None,
+        }
+    }
+
+    /// Lets the agent try command-line tools before the screen. `commander`
+    /// is the model for that stage, asked for actions in `mode`; it may be
+    /// the same model that drives the screen. With no tools in `runner` the
+    /// stage is skipped.
+    pub fn with_commands(
+        mut self,
+        commander: &'a dyn Model,
+        mode: ToolMode,
+        runner: &'a mut dyn CommandRunner,
+    ) -> Agent<'a> {
+        self.commander = Some((commander, mode));
+        self.runner = Some(runner);
+        self
     }
 
     fn shoot(&mut self, label: &str) -> Result<Shot> {
@@ -235,6 +284,327 @@ impl<'a> Agent<'a> {
     }
 
     fn run_steps(&mut self, task: &str) -> Outcome {
+        let mut budget = Budget::new(self.config.agent.max_steps);
+        // Command-line tools first, where there are any. The screen only if
+        // they cannot do the task.
+        let stage = match (self.commander, self.runner.take()) {
+            (Some((commander, mode)), Some(runner)) if !runner.tools().is_empty() => {
+                let stage = self.command_stage(task, &mut budget, commander, mode, &mut *runner);
+                self.runner = Some(runner);
+                stage
+            }
+            (_, runner) => {
+                self.runner = runner;
+                Stage::Screen(None)
+            }
+        };
+        match stage {
+            Stage::Finished(outcome) => outcome,
+            Stage::Screen(tried) => self.screen_stage(task, budget, tried),
+        }
+    }
+
+    /// Asks `model` for its next actions and books the call.
+    fn ask_model(
+        &mut self,
+        model: &dyn Model,
+        request: &Request<'_>,
+        request_bytes: u64,
+    ) -> std::result::Result<(AssistantTurn, CallStats), String> {
+        let asked = Instant::now();
+        let result = model.complete(request);
+        let model_time = asked.elapsed();
+        self.timings.model += model_time;
+        self.timings.slowest_call = self.timings.slowest_call.max(model_time);
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.totals.record(None);
+                return Err(error.to_string());
+            }
+        };
+        self.totals.record(reply.usage.as_ref());
+        for notice in model.notices() {
+            self.ui.report(&Report::Info(notice));
+        }
+        let call = CallStats { usage: reply.usage, model_time, request_bytes };
+        self.ui.report(&Report::ModelText(reply.text.clone()));
+        Ok((reply, call))
+    }
+
+    /// The command-line stage: no screenshot is taken. The model runs the
+    /// user's listed tools until the task is done or it says that the
+    /// screen is needed.
+    fn command_stage(
+        &mut self,
+        task: &str,
+        budget: &mut Budget,
+        commander: &dyn Model,
+        tool_mode: ToolMode,
+        runner: &mut dyn CommandRunner,
+    ) -> Stage {
+        let mode: ConfirmMode = self.config.agent.confirm.into();
+        let native = tool_mode == ToolMode::Native;
+        let system = prompt::commander_prompt(tool_mode, runner.tools());
+        let tools = if native { vec![prompt::commander_tool_spec()] } else { Vec::new() };
+        let mut turns = vec![Turn::User(vec![Part::Text(format!("Task: {task}"))])];
+        // What was run and how it went, for the screen stage if it comes to that.
+        let mut tried: Vec<String> = Vec::new();
+        let mut strikes = 0u32;
+        let mut plain_text_replies = 0u32;
+
+        loop {
+            if self.desktop.stop_requested() {
+                return Stage::Finished(Outcome::Stopped {
+                    reason: "stopped by the user".into(),
+                    steps: budget.used(),
+                });
+            }
+            let number = match budget.tick() {
+                Ok(number) => number,
+                Err(_) => return Stage::Finished(Outcome::StepLimit { steps: budget.used() }),
+            };
+            let steps_before = number - 1;
+
+            let request = Request { system: &system, turns: &turns, tools: &tools };
+            let (reply, call) = match self.ask_model(commander, &request, 0) {
+                Ok(answer) => answer,
+                Err(error) => return Stage::Finished(Outcome::Failed { error, steps: steps_before }),
+            };
+            if number == 1 {
+                self.timings.decision = call.model_time;
+            }
+            turns.push(Turn::Assistant(reply.clone()));
+
+            let arguments: Option<Value> = if native {
+                reply.tool_calls.first().map(|call| call.arguments.clone())
+            } else {
+                extract::json_object(&reply.text)
+            };
+            let Some(arguments) = arguments else {
+                self.report_call(number, &call);
+                plain_text_replies += 1;
+                if plain_text_replies >= 2 && !reply.text.trim().is_empty() {
+                    return Stage::Finished(Outcome::Done {
+                        summary: reply.text.trim().to_string(),
+                        steps: number,
+                    });
+                }
+                strikes += 1;
+                if strikes >= MAX_STRIKES {
+                    return Stage::Finished(Outcome::Failed {
+                        error: "the model did not produce an action".into(),
+                        steps: number,
+                    });
+                }
+                let nudge = if native {
+                    "No action was taken. Call the `terminal` tool with your next actions, with the single \
+                     action \"done\" to finish, or with \"use_screen\" if the tools cannot do the task."
+                } else {
+                    "No action was taken. Reply with one JSON object of the form {\"actions\": [...]}."
+                };
+                turns.push(feedback_turn(
+                    &reply,
+                    Feedback { text: nudge.into(), is_error: true, follow_up: Vec::new() },
+                ));
+                continue;
+            };
+            let steps = match Step::list_from_json(&arguments) {
+                Ok(steps) => steps,
+                Err(error) => {
+                    self.report_call(number, &call);
+                    strikes += 1;
+                    self.ui.report(&Report::Result { ok: false, text: format!("invalid action: {error}") });
+                    if strikes >= MAX_STRIKES {
+                        return Stage::Finished(Outcome::Failed {
+                            error: format!(
+                                "the model sent {MAX_STRIKES} invalid actions in a row; last error: {error}"
+                            ),
+                            steps: number,
+                        });
+                    }
+                    turns.push(feedback_turn(
+                        &reply,
+                        Feedback {
+                            text: format!("Invalid action: {error}"),
+                            is_error: true,
+                            follow_up: Vec::new(),
+                        },
+                    ));
+                    continue;
+                }
+            };
+            strikes = 0;
+            plain_text_replies = 0;
+
+            let kinds: Vec<Kind> = steps.iter().map(|step| step.action.kind()).collect();
+            let planned = batch::plan(&kinds);
+            let mut results: Vec<ActionResult> = Vec::with_capacity(steps.len());
+            let mut stopped: Option<&'static str> = None;
+
+            for (index, step) in steps.iter().take(planned.run).enumerate() {
+                self.ui.report(&Report::Step {
+                    number,
+                    max: budget.max(),
+                    note: step.note.clone(),
+                    action: match &step.action {
+                        Action::Done { .. } => "done".to_string(),
+                        action => action.describe(),
+                    },
+                });
+                self.trace(&format!("{number}\t{}", step.action.describe()));
+                if index == 0 {
+                    self.report_call(number, &call);
+                }
+
+                match &step.action {
+                    Action::Done { summary } => {
+                        return Stage::Finished(Outcome::Done { summary: summary.clone(), steps: number });
+                    }
+                    Action::UseScreen { reason } => {
+                        let mut note = String::new();
+                        if !tried.is_empty() {
+                            note.push_str("Before the screen, command-line tools were tried:\n");
+                            for line in &tried {
+                                note.push_str(&format!("- {line}\n"));
+                            }
+                        }
+                        if !reason.trim().is_empty() {
+                            note.push_str(&format!("Why the screen is needed: {}", reason.trim()));
+                        }
+                        self.ui.report(&Report::Info("continuing on the screen".into()));
+                        return Stage::Screen(Some(note));
+                    }
+                    Action::Ask { question } => {
+                        let asked = Instant::now();
+                        let answer = self.ui.ask(question).filter(|answer| !answer.trim().is_empty());
+                        self.timings.user += asked.elapsed();
+                        results.push(ActionResult::ok(match answer {
+                            Some(answer) => format!("The user answered: {answer}"),
+                            None => "The user did not answer.".to_string(),
+                        }));
+                    }
+                    Action::Wait { ms } => {
+                        std::thread::sleep(Duration::from_millis(*ms));
+                        self.timings.settle += Duration::from_millis(*ms);
+                        results.push(ActionResult::ok(format!("Waited {ms} ms.")));
+                    }
+                    Action::Run { program, args } => {
+                        if self.desktop.stop_requested() {
+                            return Stage::Finished(Outcome::Stopped {
+                                reason: "stopped by the user".into(),
+                                steps: steps_before,
+                            });
+                        }
+                        // A program that is not on the user's list is not
+                        // put to the user at all: it could not run anyway.
+                        if !runner.tools().iter().any(|tool| &tool.name == program) {
+                            let text = format!(
+                                "{program:?} is not one of the tools you may run. Use a listed tool, or \
+                                 \"use_screen\"."
+                            );
+                            self.ui.report(&Report::Result { ok: false, text: "not a listed tool".into() });
+                            tried.push(format!("{}: not a listed tool", step.action.describe()));
+                            results.push(ActionResult::failed(text));
+                            stopped = Some("an earlier action in this call failed");
+                            break;
+                        }
+                        // The gate, as for every action. The user's own mark
+                        // on this command is the only thing that spares it
+                        // the question.
+                        let marked_safe = runner.is_safe(program, args);
+                        let ui = &mut *self.ui;
+                        let mut asked = false;
+                        let mut user_time = Duration::ZERO;
+                        let authorization = authorize_in(mode, step.clone(), marked_safe, |step, reason| {
+                            asked = true;
+                            let prompted = Instant::now();
+                            let answer = ui.confirm(step, reason);
+                            user_time += prompted.elapsed();
+                            answer
+                        });
+                        self.timings.user += user_time;
+                        let approved = match authorization {
+                            Authorization::Declined(_) => {
+                                self.ui.report(&Report::Result {
+                                    ok: false,
+                                    text: "declined by the user".into(),
+                                });
+                                self.trace(&format!("{number}\tdeclined"));
+                                tried.push(format!("{}: the user declined it", step.action.describe()));
+                                results.push(ActionResult::failed(
+                                    "The user declined this command. Do not try to reach the same result \
+                                     another way; continue with the rest of the task or finish.",
+                                ));
+                                stopped = Some("an earlier action in this call was declined");
+                                break;
+                            }
+                            Authorization::Approved(approved) => approved,
+                        };
+                        // A stop that arrived while the prompt was open wins.
+                        if asked && self.desktop.stop_requested() {
+                            return Stage::Finished(Outcome::Stopped {
+                                reason: "stopped by the user".into(),
+                                steps: steps_before,
+                            });
+                        }
+                        let acting = Instant::now();
+                        let (short, text, failed) = if self.options.dry_run {
+                            let text = "Dry run: the command was not run.".to_string();
+                            (text.clone(), text, false)
+                        } else {
+                            match runner.run(&approved) {
+                                Ok(output) => {
+                                    let text = output.for_model();
+                                    let short = text.lines().next().unwrap_or_default().to_string();
+                                    (short, text, !output.succeeded())
+                                }
+                                Err(error) => {
+                                    let text = format!("The command could not be run: {error:#}");
+                                    (text.clone(), text, true)
+                                }
+                            }
+                        };
+                        self.timings.action += acting.elapsed();
+                        self.ui.report(&Report::Result { ok: !failed, text: short.clone() });
+                        tried.push(format!("{}: {short}", step.action.describe()));
+                        if failed {
+                            results.push(ActionResult::failed(text));
+                            stopped = Some("an earlier action in this call failed");
+                            break;
+                        }
+                        results.push(ActionResult::ok(text));
+                    }
+                    _ => {
+                        self.ui
+                            .report(&Report::Result { ok: false, text: "the screen is not in use".into() });
+                        results.push(ActionResult::failed(
+                            "This stage cannot see or touch the screen. If the task needs it, send \
+                             \"use_screen\".",
+                        ));
+                        stopped = Some("an earlier action in this call failed");
+                        break;
+                    }
+                }
+            }
+
+            let not_run = stopped.or_else(|| planned.held.map(|held| held_reason(held, true)));
+            if let Some(reason) = not_run {
+                for step in steps.iter().skip(results.len()) {
+                    self.ui
+                        .report(&Report::Skipped { action: step.action.describe(), reason: reason.into() });
+                    self.trace(&format!("{number}\tnot run: {}", step.action.describe()));
+                }
+            }
+            let text = batch_feedback(&steps, &results, not_run);
+            let is_error = results.iter().any(|result| result.failed);
+            turns.push(feedback_turn(&reply, Feedback { text, is_error, follow_up: Vec::new() }));
+        }
+    }
+
+    /// The screen stage. `tried` says what the command-line stage did, if it
+    /// ran; `budget` carries the steps it used.
+    fn screen_stage(&mut self, task: &str, mut budget: Budget, tried: Option<String>) -> Outcome {
         let space: CoordSpace = self.config.model.coordinates.into();
         let mode: ConfirmMode = self.config.agent.confirm.into();
         let native = self.config.model.tool_mode == ToolMode::Native;
@@ -247,12 +617,11 @@ impl<'a> Agent<'a> {
         let mut frame = Frame { space, image: first.image.size, screen: first.screen };
         let system = prompt::system_prompt(self.config.model.tool_mode, space, first.image.size);
         let tools = if native { vec![prompt::tool_spec()] } else { Vec::new() };
-        let mut turns = vec![Turn::User(vec![
-            Part::Text(format!("Task: {task}\n\nThe current screen:")),
-            Part::Image(first.image),
-        ])];
-
-        let mut budget = Budget::new(self.config.agent.max_steps);
+        let opening = match tried.as_deref().map(str::trim).filter(|tried| !tried.is_empty()) {
+            Some(tried) => format!("Task: {task}\n\n{tried}\n\nThe current screen:"),
+            None => format!("Task: {task}\n\nThe current screen:"),
+        };
+        let mut turns = vec![Turn::User(vec![Part::Text(opening), Part::Image(first.image)])];
         let mut strikes = 0u32;
         let mut plain_text_replies = 0u32;
         let mut agent_pointer: Option<ScreenPoint> = None;
@@ -269,24 +638,10 @@ impl<'a> Agent<'a> {
 
             let request = Request { system: &system, turns: &turns, tools: &tools };
             let request_bytes = image_bytes(&turns, self.config.model.keep_images);
-            let asked = Instant::now();
-            let result = self.model.complete(&request);
-            let model_time = asked.elapsed();
-            self.timings.model += model_time;
-            self.timings.slowest_call = self.timings.slowest_call.max(model_time);
-            let reply = match result {
-                Ok(reply) => reply,
-                Err(error) => {
-                    self.totals.record(None);
-                    return Outcome::Failed { error: error.to_string(), steps: steps_before };
-                }
+            let (reply, call) = match self.ask_model(self.model, &request, request_bytes) {
+                Ok(answer) => answer,
+                Err(error) => return Outcome::Failed { error, steps: steps_before },
             };
-            self.totals.record(reply.usage.as_ref());
-            for notice in self.model.notices() {
-                self.ui.report(&Report::Info(notice));
-            }
-            let call = CallStats { usage: reply.usage, model_time, request_bytes };
-            self.ui.report(&Report::ModelText(reply.text.clone()));
             turns.push(Turn::Assistant(reply.clone()));
 
             // Find the actions: the first tool call, or a JSON object in the text.
@@ -401,6 +756,18 @@ impl<'a> Agent<'a> {
                         screen_may_have_changed = true;
                         results.push(ActionResult::ok(format!("Waited {ms} ms.")));
                     }
+                    Action::Run { .. } | Action::UseScreen { .. } => {
+                        self.ui.report(&Report::Result {
+                            ok: false,
+                            text: "not available on the screen".into(),
+                        });
+                        results.push(ActionResult::failed(
+                            "Commands belong to the stage before the screen, which is over. Work with \
+                             the screen.",
+                        ));
+                        stopped = Some("an earlier action in this call failed");
+                        break;
+                    }
                     _ => {
                         if self.desktop.stop_requested() {
                             return Outcome::Stopped {
@@ -511,21 +878,7 @@ impl<'a> Agent<'a> {
             }
 
             // Everything that did not run, and why.
-            let not_run = match stopped {
-                Some(reason) => Some(reason),
-                None => planned.held.map(|held| match held {
-                    Held::ScreenChanged => {
-                        "earlier actions in this call changed the screen; look at the new screenshot \
-                         and send it again if it is still needed"
-                    }
-                    Held::TerminalNotFirst => {
-                        "\"done\" and \"ask\" only run in a call of their own, after you have seen \
-                         the result of your actions"
-                    }
-                    Held::AfterTerminal => "nothing runs after \"ask\" in the same call",
-                    Held::TooMany => "a call runs at most 8 actions",
-                }),
-            };
+            let not_run = stopped.or_else(|| planned.held.map(|held| held_reason(held, false)));
             if let Some(reason) = not_run {
                 for step in steps.iter().skip(results.len()) {
                     self.ui
@@ -564,6 +917,26 @@ impl<'a> Agent<'a> {
             is_error,
             follow_up: vec![Part::Text("The screen now:".into()), Part::Image(shot.image)],
         })
+    }
+}
+
+/// Why the rest of a call was not run, in words for the model.
+fn held_reason(held: Held, commands: bool) -> &'static str {
+    match held {
+        Held::ScreenChanged => {
+            "earlier actions in this call changed the screen; look at the new screenshot and send it \
+             again if it is still needed"
+        }
+        Held::TerminalNotFirst if commands => {
+            "\"done\", \"ask\" and \"use_screen\" only run in a call of their own, after you have seen \
+             the result of your commands"
+        }
+        Held::TerminalNotFirst => {
+            "\"done\" and \"ask\" only run in a call of their own, after you have seen the result of \
+             your actions"
+        }
+        Held::AfterTerminal => "nothing runs after \"ask\" in the same call",
+        Held::TooMany => "a call runs at most 8 actions",
     }
 }
 

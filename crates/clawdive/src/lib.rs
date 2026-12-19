@@ -10,12 +10,16 @@
 //! * [`mcp`]: the same loop offered to other agents as an MCP server.
 //! * [`ui`]: progress, confirmations and questions.
 //! * [`approval`]: approval prompts that reach the user's phone.
+//! * [`commands`]: command-line tools used in place of the screen.
+//! * [`catalogue`]: the tools ClawDive knows, and the user's choice among them.
 //!
 //! The safety gate, coordinate mapping and action parsing live in the
 //! separate, I/O-free `clawdive-core` crate.
 
 pub mod agent;
 pub mod approval;
+pub mod catalogue;
+pub mod commands;
 pub mod config;
 pub mod desktop;
 pub mod engine;

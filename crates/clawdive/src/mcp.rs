@@ -439,7 +439,13 @@ fn run_job(
             progress: progress.clone(),
             events: events.clone(),
         };
-        let mut agent = Agent::new(model.as_ref(), &mut desktop, &mut tracker, config, options);
+        let mut commands = crate::commands::Setup::from_config(config)?;
+        for notice in commands.notices() {
+            eprintln!("clawdive: {notice}");
+        }
+        let commander = commands.commander.as_deref().unwrap_or(model.as_ref());
+        let mut agent = Agent::new(model.as_ref(), &mut desktop, &mut tracker, config, options)
+            .with_commands(commander, commands.mode, &mut commands.tools);
         let outcome = agent.run(task);
         let totals = agent.totals;
         notify_finished(&config.approval, &outcome);

@@ -956,3 +956,250 @@ fn a_stop_that_arrives_while_a_prompt_is_open_wins_over_the_approval() {
     assert_eq!(desktop.performed(), vec![&Action::Type { text: "Dear Sam".into() }]);
     assert_eq!(model.calls(), 1);
 }
+
+// --- The command-line stage ---------------------------------------------------
+
+use clawdive::commands::{CommandRunner, ToolBox};
+use clawdive::config::ToolConfig;
+
+/// Two harmless real programs as the user's tools: `echo`, with everything
+/// that starts with "hello" marked safe, and `false`, which always fails.
+fn toolbox() -> ToolBox {
+    let mut listed = std::collections::BTreeMap::new();
+    listed.insert(
+        "echo".to_string(),
+        ToolConfig {
+            path: "/bin/echo".into(),
+            about: "Prints its arguments.".into(),
+            safe: vec!["hello **".into()],
+            ..ToolConfig::default()
+        },
+    );
+    let failing =
+        if std::path::Path::new("/usr/bin/false").exists() { "/usr/bin/false" } else { "/bin/false" };
+    listed.insert(
+        "false".to_string(),
+        ToolConfig { path: failing.into(), safe: vec!["**".into()], ..ToolConfig::default() },
+    );
+    let tools = ToolBox::from_config(&listed);
+    assert!(tools.missing.is_empty(), "{:?}", tools.missing);
+    tools
+}
+
+/// Runs a task with a commander and an operator that are separate models.
+fn run_with_tools(
+    commander: &ScriptedModel,
+    operator: &ScriptedModel,
+    desktop: &mut MockDesktop,
+    ui: &mut ScriptedUi,
+    tools: &mut ToolBox,
+    options: RunOptions,
+) -> Outcome {
+    let config = config();
+    Agent::new(operator, desktop, ui, &config, options)
+        .with_commands(commander, ToolMode::Native, tools)
+        .run("do the thing")
+}
+
+fn run_command(words: &[&str]) -> Value {
+    json!({"action": "run", "command": words})
+}
+
+/// The text the model was sent as the result of its previous turn.
+fn result_text(model: &ScriptedModel, request: usize) -> String {
+    match model.turn(request, request * 2) {
+        Turn::ToolResults { results, .. } => results[0].text.clone(),
+        other => panic!("expected tool results, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_task_done_with_commands_never_looks_at_the_screen() {
+    let commander = ScriptedModel::new(vec![
+        call(json!({"actions": [run_command(&["echo", "hello", "two words", "$HOME"])]})),
+        call(json!({"action": "done", "summary": "Said hello."})),
+    ]);
+    let operator = ScriptedModel::new(vec![]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome =
+        run_with_tools(&commander, &operator, &mut desktop, &mut ui, &mut toolbox(), RunOptions::default());
+
+    assert_eq!(outcome, Outcome::Done { summary: "Said hello.".into(), steps: 2 });
+    // No screenshot, no call to the screen's model, nothing done on the desktop.
+    assert_eq!(desktop.captures(), 0);
+    assert_eq!(operator.calls(), 0);
+    assert!(desktop.performed().is_empty());
+    // Marked safe by the user, so not asked about.
+    assert!(ui.confirmations.is_empty());
+    // The first request is the task alone, with no image.
+    assert_eq!(image_count(&commander.requests.borrow()[0]), 0);
+    assert!(commander.systems.borrow()[0].contains("- `echo`: Prints its arguments."));
+    assert_eq!(commander.tool_counts.borrow()[0], 1);
+    // The output came back as it was printed: no shell touched the words.
+    assert_eq!(result_text(&commander, 1), "The command succeeded.\n\nOutput:\nhello two words $HOME");
+}
+
+#[test]
+fn a_command_the_user_did_not_mark_safe_is_asked_about_and_a_no_means_it_does_not_run() {
+    let commander = ScriptedModel::new(vec![
+        call(json!({"actions": [
+            run_command(&["echo", "send", "the mail"]),
+            run_command(&["echo", "hello"])
+        ]})),
+        call(json!({"action": "done", "summary": "Not sent."})),
+    ]);
+    let operator = ScriptedModel::new(vec![]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: vec![false].into(), ..ScriptedUi::default() };
+    let outcome =
+        run_with_tools(&commander, &operator, &mut desktop, &mut ui, &mut toolbox(), RunOptions::default());
+
+    assert_eq!(outcome, Outcome::Done { summary: "Not sent.".into(), steps: 2 });
+    assert_eq!(ui.confirmations, vec![("run echo send \"the mail\"".to_string(), Reason::Command)]);
+    let told = result_text(&commander, 1);
+    assert!(told.contains("1. run echo send \"the mail\": The user declined this command."), "{told}");
+    // The command after the declined one was not run either.
+    assert!(
+        told.contains("2. run echo hello: Not run: an earlier action in this call was declined."),
+        "{told}"
+    );
+}
+
+#[test]
+fn an_approved_command_runs_and_a_failing_one_is_reported() {
+    let commander = ScriptedModel::new(vec![
+        call(json!({"actions": [run_command(&["echo", "send", "it"])]})),
+        call(json!({"actions": [run_command(&["false"]), run_command(&["echo", "hello"])]})),
+        call(json!({"actions": [run_command(&["rm", "-rf", "x"])]})),
+        call(json!({"actions": [{"action": "click", "x": 1, "y": 1}]})),
+        call(json!({"action": "done", "summary": "Tried."})),
+    ]);
+    let operator = ScriptedModel::new(vec![]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: vec![true].into(), ..ScriptedUi::default() };
+    let outcome =
+        run_with_tools(&commander, &operator, &mut desktop, &mut ui, &mut toolbox(), RunOptions::default());
+
+    assert_eq!(outcome, Outcome::Done { summary: "Tried.".into(), steps: 5 });
+    // Asked once, for the one command that was neither marked safe nor refused outright.
+    assert_eq!(ui.confirmations.len(), 1);
+    assert_eq!(result_text(&commander, 1), "The command succeeded.\n\nOutput:\nsend it");
+    let failed = result_text(&commander, 2);
+    assert!(failed.contains("1. run false: The command failed with exit status 1."), "{failed}");
+    assert!(
+        failed.contains("2. run echo hello: Not run: an earlier action in this call failed."),
+        "{failed}"
+    );
+    // A program that is not listed is refused without troubling the user.
+    assert!(result_text(&commander, 3).contains("\"rm\" is not one of the tools you may run"));
+    // This stage has no screen to click on.
+    assert!(result_text(&commander, 4).contains("cannot see or touch the screen"));
+    assert_eq!(desktop.captures(), 0);
+    assert!(desktop.performed().is_empty());
+}
+
+#[test]
+fn the_screen_takes_over_when_the_tools_cannot_do_the_task() {
+    let commander = ScriptedModel::new(vec![
+        call(json!({"actions": [run_command(&["echo", "hello"])]})),
+        call(json!({"action": "use_screen", "reason": "The note has to be made in the Notes app."})),
+    ]);
+    let operator = ScriptedModel::new(vec![
+        call(json!({"action": "open_app", "app": "Notes"})),
+        call(json!({"action": "done", "summary": "Made the note."})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome =
+        run_with_tools(&commander, &operator, &mut desktop, &mut ui, &mut toolbox(), RunOptions::default());
+
+    // The steps of both stages count against one budget.
+    assert_eq!(outcome, Outcome::Done { summary: "Made the note.".into(), steps: 4 });
+    assert_eq!(commander.calls(), 2);
+    assert_eq!(operator.calls(), 2);
+    assert_eq!(desktop.performed(), vec![&Action::OpenApp { app: "Notes".into() }]);
+    // The screen's model is told what was tried and why it has the task now.
+    let Turn::User(parts) = operator.turn(0, 0) else { panic!("expected the opening turn") };
+    let Part::Text(opening) = &parts[0] else { panic!("expected text first") };
+    assert!(
+        opening.starts_with("Task: do the thing\n\nBefore the screen, command-line tools were tried:"),
+        "{opening}"
+    );
+    assert!(opening.contains("- run echo hello: The command succeeded."), "{opening}");
+    assert!(opening.contains("Why the screen is needed: The note has to be made in the Notes app."));
+    assert!(opening.ends_with("The current screen:"));
+    assert!(ui.reports.contains(&Report::Info("continuing on the screen".into())));
+}
+
+#[test]
+fn the_screen_stage_does_not_run_commands_and_both_stages_share_the_step_limit() {
+    let commander = ScriptedModel::new(vec![call(json!({"action": "use_screen"}))]);
+    let operator = ScriptedModel::new(vec![
+        call(json!({"actions": [run_command(&["echo", "hello"])]})),
+        call(json!({"action": "wait", "ms": 1})),
+        call(json!({"action": "wait", "ms": 1})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut config = config();
+    config.agent.max_steps = 3;
+    let mut tools = toolbox();
+    let outcome = Agent::new(&operator, &mut desktop, &mut ui, &config, RunOptions::default())
+        .with_commands(&commander, ToolMode::Native, &mut tools)
+        .run("do the thing");
+
+    // One step went to the command-line stage, two to the screen.
+    assert_eq!(outcome, Outcome::StepLimit { steps: 3 });
+    assert_eq!(operator.calls(), 2);
+    assert!(result_text(&operator, 1).contains("Commands belong to the stage before the screen"));
+    // An empty handover adds nothing to the opening.
+    let Turn::User(parts) = operator.turn(0, 0) else { panic!("expected the opening turn") };
+    assert_eq!(parts[0], Part::Text("Task: do the thing\n\nThe current screen:".into()));
+}
+
+#[test]
+fn without_listed_tools_a_task_starts_on_the_screen_at_once() {
+    let commander = ScriptedModel::new(vec![]);
+    let operator = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "Looked."}))]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut none = ToolBox::default();
+    let outcome =
+        run_with_tools(&commander, &operator, &mut desktop, &mut ui, &mut none, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "Looked.".into(), steps: 1 });
+    assert_eq!(commander.calls(), 0);
+    assert_eq!(desktop.captures(), 1);
+}
+
+#[test]
+fn a_dry_run_runs_no_command_and_always_mode_asks_about_safe_ones_too() {
+    let script = || {
+        ScriptedModel::new(vec![
+            call(json!({"actions": [run_command(&["false"])]})),
+            call(json!({"action": "done", "summary": "ok"})),
+        ])
+    };
+    let operator = ScriptedModel::new(vec![]);
+
+    // `false` would fail if it ran.
+    let commander = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let options = RunOptions { dry_run: true, ..RunOptions::default() };
+    run_with_tools(&commander, &operator, &mut desktop, &mut ui, &mut toolbox(), options);
+    assert_eq!(result_text(&commander, 1), "Dry run: the command was not run.");
+
+    // Marked safe, but the user asked to be asked about everything.
+    let commander = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: vec![false].into(), ..ScriptedUi::default() };
+    let mut config = config();
+    config.agent.confirm = Confirm::Always;
+    let mut tools = toolbox();
+    Agent::new(&operator, &mut desktop, &mut ui, &config, RunOptions::default())
+        .with_commands(&commander, ToolMode::Native, &mut tools)
+        .run("do the thing");
+    assert_eq!(ui.confirmations, vec![("run false".to_string(), Reason::EveryAction)]);
+    assert!(tools.tools().len() == 2);
+}

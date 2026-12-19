@@ -2597,3 +2597,256 @@ fn a_screen_prompt_nobody_answers_is_recorded_as_timed_out_not_as_a_no() {
     assert_eq!(records[1]["event"], "timed_out", "{records:?}");
     assert_eq!(records[1]["answered_on"], Value::Null);
 }
+
+// --- Command-line tools in place of the screen ---------------------------------
+
+/// A folder with a stand-in `gog` on it, an empty home, and a config folder.
+struct ToolBench {
+    directory: tempfile::TempDir,
+}
+
+impl ToolBench {
+    fn new() -> ToolBench {
+        let directory = tempfile::tempdir().unwrap();
+        for folder in ["bin", "home", "config/clawdive"] {
+            std::fs::create_dir_all(directory.path().join(folder)).unwrap();
+        }
+        let bench = ToolBench { directory };
+        let gog = bench.path("bin/gog");
+        std::fs::write(&gog, "#!/bin/sh\necho \"gog was run with: $*\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&gog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bench
+    }
+
+    fn path(&self, relative: &str) -> std::path::PathBuf {
+        self.directory.path().join(relative)
+    }
+
+    fn config_file(&self) -> std::path::PathBuf {
+        self.path("config/clawdive/config.toml")
+    }
+
+    /// `clawdive` as a user of this bench would run it.
+    fn clawdive(&self) -> Command {
+        let mut command = clawdive();
+        command
+            .env("PATH", self.path("bin"))
+            .env("HOME", self.path("home"))
+            .env("XDG_CONFIG_HOME", self.path("config"));
+        command
+    }
+
+    /// The config as the program loads it.
+    fn config(&self) -> clawdive::config::Config {
+        clawdive::config::Config::load(&self.config_file()).unwrap()
+    }
+}
+
+/// Runs a command with `input` on its standard input.
+fn with_input(mut command: Command, input: &str) -> std::process::Output {
+    use std::io::Write;
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn the_user_chooses_which_tools_may_be_used_and_nothing_is_used_before() {
+    let bench = ToolBench::new();
+    std::fs::write(
+        bench.config_file(),
+        "# Mine.\n[model]\nbase_url = \"http://127.0.0.1:9\"\nmodel = \"m\"\n",
+    )
+    .unwrap();
+    let tools = |arguments: &[&str]| {
+        let mut command = bench.clawdive();
+        command.arg("tools").args(arguments);
+        command
+    };
+
+    // Looking changes nothing.
+    let listed = tools(&["--list"]).output().unwrap();
+    let text = String::from_utf8_lossy(&listed.stdout).to_string();
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    assert!(text.contains("gog        Google Workspace"), "{text}");
+    assert!(text.contains("(not used)"), "{text}");
+    assert!(bench.config().tools.is_empty());
+
+    // Return alone changes nothing either.
+    let nothing = with_input(tools(&[]), "\n");
+    assert!(String::from_utf8_lossy(&nothing.stdout).contains("Nothing changed."));
+    assert!(bench.config().tools.is_empty());
+
+    // Yes to the tool, and yes to letting it read without asking.
+    let chosen = with_input(tools(&[]), "gog\ny\n");
+    let text = String::from_utf8_lossy(&chosen.stdout).to_string();
+    assert!(chosen.status.success(), "{text}{}", String::from_utf8_lossy(&chosen.stderr));
+    assert!(text.contains("Nothing is used until you say so."), "{text}");
+    assert!(text.contains("gog can also read without asking: searching mail"), "{text}");
+    assert!(
+        text.contains("gog        in use. Reading runs without asking; everything else asks first."),
+        "{text}"
+    );
+    let config = bench.config();
+    assert!(config.tools["gog"].safe.contains(&"gmail search **".to_string()));
+    assert!(!config.tools["gog"].safe.iter().any(|pattern| pattern.contains("send")));
+    // The rest of the file is as the user left it.
+    assert!(std::fs::read_to_string(bench.config_file()).unwrap().starts_with("# Mine.\n[model]"));
+    assert!(String::from_utf8_lossy(&tools(&["--list"]).output().unwrap().stdout).contains("(in use)"));
+
+    // Asked again, and this time no to reading freely: every command asks.
+    with_input(tools(&[]), "gog\nn\n");
+    assert!(bench.config().tools["gog"].safe.is_empty());
+    // The same without questions, for scripts.
+    assert!(tools(&["--allow", "gog", "--read-freely"]).output().unwrap().status.success());
+    assert!(!bench.config().tools["gog"].safe.is_empty());
+    assert!(tools(&["--remove", "gog"]).output().unwrap().status.success());
+    assert!(bench.config().tools.is_empty());
+
+    // A name that was not on the list is an error, and nothing is written.
+    let unknown = tools(&["--allow", "rm"]).output().unwrap();
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(bench.config().tools.is_empty());
+}
+
+#[test]
+fn a_task_a_tool_can_do_is_done_by_command_with_a_model_of_its_own_and_no_screenshot() {
+    let bench = ToolBench::new();
+    // Two model servers: the commander's, and the one that drives the screen.
+    let (commander, commander_seen) = serve(vec![
+        (
+            200,
+            openai_batch(
+                json!([{"action": "run", "command": ["gog", "gmail", "search", "from:sam is:unread"], "note": "Look for the mail"}]),
+            ),
+        ),
+        (200, openai_batch(json!([{"action": "done", "summary": "One unread mail from Sam."}]))),
+    ]);
+    let (operator, operator_seen) = serve(vec![]);
+    std::fs::write(
+        bench.config_file(),
+        format!(
+            "[model]\nbase_url = \"{operator}\"\nmodel = \"screen-model\"\n\n\
+             [models.commander]\nbase_url = \"{commander}\"\nmodel = \"small-model\"\n\n\
+             [tools.gog]\nabout = \"Google Workspace.\"\nsafe = [\"gmail search **\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let output = bench
+        .clawdive()
+        .args(["run", "is there mail from Sam?", "--confirm-ui", "terminal"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("run gog gmail search \"from:sam is:unread\""), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "One unread mail from Sam.");
+    assert!(stderr.contains("of which the first decision"), "{stderr}");
+    assert!(stderr.contains("command-line tools: gog (decided by openai-compatible:small-model"), "{stderr}");
+
+    // The screen's model was never called: no screenshot went anywhere.
+    assert_eq!(operator_seen.try_iter().count(), 0);
+    let requests: Vec<Seen> = commander_seen.try_iter().collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body["model"], "small-model");
+    let first = requests[0].body.to_string();
+    assert!(
+        first.contains("is there mail from Sam?") && first.contains("`gog`: Google Workspace."),
+        "{first}"
+    );
+    assert!(!first.contains("image_url"), "{first}");
+    // The words reached the tool as they were, and its output came back.
+    assert!(requests[1].body.to_string().contains("gog was run with: gmail search from:sam is:unread"));
+}
+
+#[test]
+fn a_command_that_changes_something_waits_for_approval_and_the_screen_takes_over_when_asked() {
+    let bench = ToolBench::new();
+    let (model, seen) = serve(vec![
+        (
+            200,
+            openai_batch(
+                json!([{"action": "run", "command": ["gog", "gmail", "send", "--to", "sam@example.com"]}]),
+            ),
+        ),
+        (
+            200,
+            openai_batch(
+                json!([{"action": "use_screen", "reason": "Sending was declined; nothing else to try here."}]),
+            ),
+        ),
+        (200, openai_batch(json!([{"action": "done", "summary": "Left it unsent."}]))),
+    ]);
+    std::fs::write(
+        bench.config_file(),
+        format!("[model]\nbase_url = \"{model}\"\nmodel = \"one-model\"\n\n[tools.gog]\nsafe = [\"gmail search **\"]\n"),
+    )
+    .unwrap();
+    let log = bench.path("approvals.jsonl");
+
+    // Nobody at the terminal: the send is declined, not run.
+    let output = bench
+        .clawdive()
+        .env("CLAWDIVE_AUDIT_LOG", &log)
+        .args(["run", "mail Sam", "--confirm-ui", "terminal"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("declined by the user"), "{stderr}");
+    assert!(stderr.contains("continuing on the screen"), "{stderr}");
+
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert_eq!(requests.len(), 3);
+    // Without a commander of its own, the main model does both jobs.
+    assert!(requests.iter().all(|request| request.body["model"] == "one-model"));
+    assert!(requests[1].body.to_string().contains("The user declined this command."));
+    assert!(!requests[1].body.to_string().contains("gog was run with"));
+    // The screen stage starts with a screenshot and what was tried.
+    let third = requests[2].body.to_string();
+    assert!(third.contains("image_url") && third.contains("command-line tools were tried"), "{third}");
+    assert!(third.contains("the user declined it"), "{third}");
+
+    // The prompt is on the record like any other, with the exact command.
+    let records = audit_records(&log);
+    assert_eq!(records[0]["action"], "run gog gmail send --to sam@example.com");
+    assert_eq!(records[0]["reason"], "commands are asked about unless you marked them as safe");
+    assert_eq!(records[1]["event"], "declined");
+}
+
+#[test]
+fn mcp_tasks_use_the_tools_too() {
+    let bench = ToolBench::new();
+    let (model, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "run", "command": ["gog", "gmail", "search", "from:sam"]}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Found it."}]))),
+    ]);
+    let config = bench.config_file();
+    std::fs::write(
+        &config,
+        format!(
+            "[model]\nbase_url = \"{model}\"\nmodel = \"fake\"\n\n[tools.gog]\npath = \"{}\"\nsafe = [\"gmail search **\"]\n",
+            bench.path("bin/gog").display()
+        ),
+    )
+    .unwrap();
+    let mut client = McpClient::connected(&model, &["--config", config.to_str().unwrap()], &[]);
+    let result = client.call("run_task", json!({"task": "find Sam's mail"}));
+    let content = &result["structuredContent"];
+    assert_eq!(content["state"], "done", "{result}");
+    assert_eq!(content["summary"], "Found it.");
+    assert_eq!(content["activity"], "done");
+    assert_eq!(content["approvals"], json!({"asked": 0, "approved": 0, "declined": 0}));
+}

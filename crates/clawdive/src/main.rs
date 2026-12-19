@@ -111,6 +111,34 @@ enum Command {
         #[command(flatten)]
         settings: Settings,
     },
+    /// Choose which command-line tools ClawDive may use in place of the
+    /// screen. Shows the tools it knows that are installed on this Mac and
+    /// asks which it may use; nothing is used until you say so.
+    Tools {
+        #[command(flatten)]
+        settings: Settings,
+        /// Show what is installed and what is allowed, and change nothing.
+        #[arg(long)]
+        list: bool,
+        /// Allow these tools without being asked, by name, separated by
+        /// commas; "all" for every one that was found.
+        #[arg(long, value_delimiter = ',')]
+        allow: Vec<String>,
+        /// With --allow: let their reading commands run without approval.
+        #[arg(long, requires = "allow")]
+        read_freely: bool,
+        /// Stop using these tools, by name, separated by commas.
+        #[arg(long, value_delimiter = ',')]
+        remove: Vec<String>,
+    },
+}
+
+/// What `clawdive tools` was asked to do without questions.
+struct ToolChoice {
+    list: bool,
+    allow: Vec<String>,
+    read_freely: bool,
+    remove: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -334,6 +362,18 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
             "to stop: move the pointer into the top-left corner, or press Ctrl-C here".into(),
         ));
     }
+    // Tools the user has not been asked about yet. A hint, not a question:
+    // a task should not wait on it.
+    if config.tools.is_empty() && std::io::stdin().is_terminal() && !use_mock_desktop() {
+        let names: Vec<&str> = clawdive::catalogue::found().iter().map(|tool| tool.known.name).collect();
+        if !names.is_empty() {
+            ui.report(&Report::Info(format!(
+                "installed here: {}. Run `clawdive tools` to let ClawDive use them in place of the screen, \
+                 which is much faster",
+                names.join(", ")
+            )));
+        }
+    }
     if countdown {
         for remaining in (1..=flags.delay).rev() {
             eprint!("\rstarting in {remaining}s ");
@@ -357,7 +397,27 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
     let ui: &mut dyn Ui = &mut approvals;
 
     let options = RunOptions { dry_run: flags.dry_run, trace_dir: flags.trace_dir.clone() };
-    let mut agent = Agent::new(model.as_ref(), desktop.as_mut(), ui, config, options);
+    let mut commands = clawdive::commands::Setup::from_config(config)?;
+    for notice in commands.notices() {
+        ui.report(&Report::Info(notice));
+    }
+    let commander = commands.commander.as_deref().unwrap_or(model.as_ref());
+    {
+        use clawdive::commands::CommandRunner;
+        let names: Vec<&str> = commands.tools.tools().iter().map(|tool| tool.name.as_str()).collect();
+        if !names.is_empty() {
+            ui.report(&Report::Info(format!(
+                "command-line tools: {} (decided by {})",
+                names.join(", "),
+                commander.describe()
+            )));
+        }
+    }
+    let mut agent = Agent::new(model.as_ref(), desktop.as_mut(), ui, config, options).with_commands(
+        commander,
+        commands.mode,
+        &mut commands.tools,
+    );
     let outcome = agent.run(task);
     let (totals, timings) = (agent.totals, agent.timings);
     approval::notify_finished(&config.approval, &outcome);
@@ -609,6 +669,139 @@ fn command_init(preset: Preset, path: Option<PathBuf>, force: bool) -> Result<Ex
     Ok(ExitCode::SUCCESS)
 }
 
+/// Reads one answer from standard input. `None` at its end.
+fn answer(question: &str) -> Option<String> {
+    print!("{question}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim().to_string()),
+    }
+}
+
+fn command_tools(settings: &Settings, choice: &ToolChoice) -> Result<ExitCode> {
+    use clawdive::catalogue::{self, Found};
+    let file = settings
+        .config
+        .clone()
+        .or_else(config::default_path)
+        .context("cannot tell where the config file is: HOME is not set")?;
+    let config = settings.resolve()?;
+    let found = catalogue::found();
+    let allowed = |name: &str| config.tools.contains_key(name);
+
+    println!("ClawDive can use command-line tools in place of the screen. Where one of them can do");
+    println!("a task, the task takes seconds, not a minute, and no screenshot leaves this Mac.");
+    println!();
+    if found.is_empty() {
+        let known: Vec<&str> = catalogue::KNOWN.iter().map(|known| known.name).collect();
+        println!("None of the tools ClawDive knows is installed here. It knows: {}.", known.join(", "));
+        println!("Any other program can be added by hand under [tools] in {}.", file.display());
+    } else {
+        println!("Installed on this Mac:");
+        println!();
+        for (index, Found { known, path }) in found.iter().enumerate() {
+            let state = if allowed(known.name) { "in use" } else { "not used" };
+            println!("  {}. {:<10} {}", index + 1, known.name, known.about);
+            println!("     {:<10} {} ({state})", "", path.display());
+        }
+    }
+    let by_hand: Vec<&String> = config
+        .tools
+        .keys()
+        .filter(|name| !catalogue::KNOWN.iter().any(|known| known.name == *name))
+        .collect();
+    if !by_hand.is_empty() {
+        let names: Vec<&str> = by_hand.iter().map(|name| name.as_str()).collect();
+        println!();
+        println!("Also in use, added by hand: {}.", names.join(", "));
+    }
+    if choice.list || (found.is_empty() && choice.remove.is_empty()) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!();
+
+    // Which tools, and whether each may read without asking.
+    let pick = |words: &[String]| -> Result<Vec<&Found>> {
+        if words.iter().any(|word| word.eq_ignore_ascii_case("all")) {
+            return Ok(found.iter().collect());
+        }
+        let mut picked = Vec::new();
+        for word in words {
+            let by_number = word.parse::<usize>().ok().and_then(|number| found.get(number.wrapping_sub(1)));
+            let tool = by_number.or_else(|| found.iter().find(|tool| tool.known.name == word.as_str()));
+            match tool {
+                Some(tool) if !picked.iter().any(|seen: &&Found| seen.known.name == tool.known.name) => {
+                    picked.push(tool)
+                }
+                Some(_) => {}
+                None => bail!("{word:?} is not one of the tools listed above"),
+            }
+        }
+        Ok(picked)
+    };
+    let questions = choice.allow.is_empty() && choice.remove.is_empty();
+    let picked = if questions {
+        println!("Nothing is used until you say so. Before a tool does anything, ClawDive shows you the");
+        println!("exact command and waits for your yes, on this Mac or on your phone.");
+        println!();
+        let reply = answer(
+            "Which may ClawDive use? Numbers or names separated by spaces, \"all\", or just Return to change nothing: ",
+        )
+        .unwrap_or_default();
+        let words: Vec<String> =
+            reply.split([' ', ',']).filter(|word| !word.is_empty()).map(str::to_string).collect();
+        pick(&words)?
+    } else {
+        pick(&choice.allow)?
+    };
+
+    let mut entries = Vec::new();
+    let mut summary = Vec::new();
+    for Found { known, .. } in &picked {
+        let read_freely = if known.reads.is_empty() {
+            false
+        } else if questions {
+            println!();
+            println!("{} can also read without asking: {}.", known.name, known.reads_in_words);
+            let reply = answer("Let it? Everything else it does is still put to you first. [y/N] ")
+                .unwrap_or_default();
+            matches!(reply.to_ascii_lowercase().as_str(), "y" | "yes")
+        } else {
+            choice.read_freely
+        };
+        entries.push((known.name.to_string(), catalogue::entry(known, read_freely)));
+        summary.push(if read_freely {
+            format!("  {:<10} in use. Reading runs without asking; everything else asks first.", known.name)
+        } else {
+            format!("  {:<10} in use. Every command asks first.", known.name)
+        });
+    }
+    for name in &choice.remove {
+        if !allowed(name) {
+            bail!("{name:?} is not in use");
+        }
+        summary.push(format!("  {name:<10} no longer used."));
+    }
+    if entries.is_empty() && choice.remove.is_empty() {
+        println!();
+        println!("Nothing changed.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    catalogue::save(&file, &entries, &choice.remove)?;
+    println!();
+    println!("Saved to {}:", file.display());
+    for line in summary {
+        println!("{line}");
+    }
+    println!();
+    println!(
+        "Change this any time: `clawdive tools` to add, `clawdive tools --remove NAME` to stop using one."
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 fn command_config(settings: &Settings) -> Result<ExitCode> {
     let config = settings.resolve()?;
     print!("{}", toml::to_string_pretty(&config).context("serialising the configuration")?);
@@ -701,6 +894,17 @@ fn command_doctor(settings: &Settings) -> Result<ExitCode> {
         }),
     );
 
+    if let Some(config) = config.as_ref() {
+        let tools = clawdive::commands::ToolBox::from_config(&config.tools);
+        use clawdive::commands::CommandRunner;
+        for tool in tools.tools() {
+            check(&format!("tool {}", tool.name), Ok(tool.path.display().to_string()));
+        }
+        for missing in &tools.missing {
+            check("tool", Err(anyhow::anyhow!("{missing}")));
+        }
+    }
+
     if let Some(config) = config.as_ref().filter(|c| c.validate().is_ok()) {
         check(
             "model",
@@ -743,6 +947,15 @@ fn main() -> ExitCode {
         Command::Doctor { settings } => command_doctor(settings),
         Command::Init { preset, path, force } => command_init(*preset, path.clone(), *force),
         Command::Config { settings } => command_config(settings),
+        Command::Tools { settings, list, allow, read_freely, remove } => {
+            let choice = ToolChoice {
+                list: *list,
+                allow: allow.clone(),
+                read_freely: *read_freely,
+                remove: remove.clone(),
+            };
+            command_tools(settings, &choice)
+        }
     };
     match result {
         Ok(code) => code,

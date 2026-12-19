@@ -100,6 +100,47 @@ pub enum Action {
         /// What was accomplished, or why the task stopped.
         summary: String,
     },
+    /// Run a command-line program the user has listed. It is started
+    /// directly with these arguments, never through a shell.
+    Run {
+        /// The program's name, as the user listed it.
+        program: String,
+        /// Its arguments, one per element.
+        args: Vec<String>,
+    },
+    /// Give up on command-line tools for this task and continue on the
+    /// screen.
+    UseScreen {
+        /// Why the screen is needed, and what was done so far.
+        reason: String,
+    },
+}
+
+/// Most arguments one command may have.
+pub const MAX_RUN_ARGS: usize = 64;
+/// Most characters in one command, program and arguments together.
+pub const MAX_RUN_CHARS: usize = 16_000;
+
+/// One word of a command as a person would write it: bare where that is
+/// unambiguous, quoted otherwise.
+fn shown(word: &str) -> String {
+    let plain =
+        !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c));
+    if plain {
+        word.to_string()
+    } else {
+        format!("{word:?}")
+    }
+}
+
+/// A command as a person would write it.
+fn command_line(program: &str, args: &[String]) -> String {
+    let mut line = shown(program);
+    for arg in args {
+        line.push(' ');
+        line.push_str(&shown(arg));
+    }
+    line
 }
 
 impl Action {
@@ -108,7 +149,10 @@ impl Action {
     /// `Wait`, `Ask` and `Done` never reach the desktop, and `Move` only moves
     /// the pointer.
     pub fn touches_desktop(&self) -> bool {
-        !matches!(self, Action::Wait { .. } | Action::Ask { .. } | Action::Done { .. })
+        !matches!(
+            self,
+            Action::Wait { .. } | Action::Ask { .. } | Action::Done { .. } | Action::UseScreen { .. }
+        )
     }
 
     /// A one-line description for logs and confirmation prompts.
@@ -140,6 +184,8 @@ impl Action {
             Action::Wait { ms } => format!("wait {ms} ms"),
             Action::Ask { question } => format!("ask the user: {}", truncate(question, 200)),
             Action::Done { summary } => format!("done: {}", truncate(summary, 200)),
+            Action::Run { program, args } => format!("run {}", truncate(&command_line(program, args), 160)),
+            Action::UseScreen { reason } => format!("continue on the screen: {}", truncate(reason, 200)),
         }
     }
 
@@ -159,6 +205,15 @@ impl Action {
                 }
                 let shown: String = text.chars().take(max_chars).collect();
                 format!("type {shown:?} and {} more characters that are NOT shown here", total - max_chars)
+            }
+            Action::Run { program, args } => {
+                let line = command_line(program, args);
+                let total = line.chars().count();
+                if total <= max_chars {
+                    return format!("run {line}");
+                }
+                let shown: String = line.chars().take(max_chars).collect();
+                format!("run {shown} and {} more characters that are NOT shown here", total - max_chars)
             }
             other => other.describe(),
         }
@@ -310,10 +365,20 @@ impl Step {
                     _ => String::new(),
                 },
             },
+            "run" => {
+                let (program, args) = command(value)?;
+                Action::Run { program, args }
+            }
+            "use_screen" => Action::UseScreen {
+                reason: match value.get("reason") {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => String::new(),
+                },
+            },
             other => {
                 return err(format!(
                     "unknown action {other:?}; use one of: click, move, drag, scroll, type, key, \
-                     open_app, wait, ask, done"
+                     open_app, wait, ask, done, run, use_screen"
                 ))
             }
         };
@@ -336,6 +401,50 @@ impl Step {
 }
 
 /// Reads an integer from a JSON number or a numeric string, rounding floats.
+/// Reads the `command` of a `run` action: a list of strings, the program
+/// first. A single string is refused rather than split, because splitting
+/// is what a shell does, and no shell is involved.
+fn command(value: &Value) -> Result<(String, Vec<String>), ParseError> {
+    let words = match value.get("command") {
+        Some(Value::Array(words)) => words,
+        Some(Value::String(_)) => {
+            return err(
+                "\"command\" must be a list of strings, the program first and one argument per element, \
+                 such as [\"gog\", \"gmail\", \"search\", \"from:sam\"]. No shell runs it, so a single \
+                 string is not split",
+            )
+        }
+        _ => return err("\"run\" needs \"command\": a list of strings, the program first"),
+    };
+    let mut parts = Vec::with_capacity(words.len());
+    for word in words {
+        match word {
+            Value::String(text) if !text.contains('\0') => parts.push(text.clone()),
+            _ => return err("every element of \"command\" must be a string"),
+        }
+    }
+    if parts.is_empty() {
+        return err("\"command\" must not be empty");
+    }
+    let program = parts.remove(0);
+    // A name from the user's list, not a path and not an option.
+    let plain = !program.is_empty()
+        && program.len() <= 64
+        && !program.starts_with('-')
+        && program.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+".contains(c));
+    if !plain {
+        return err("the first element of \"command\" must be the name of a listed program, not a path");
+    }
+    if parts.len() > MAX_RUN_ARGS {
+        return err(format!("a command takes at most {MAX_RUN_ARGS} arguments"));
+    }
+    let total = program.chars().count() + parts.iter().map(|part| part.chars().count()).sum::<usize>();
+    if total > MAX_RUN_CHARS {
+        return err(format!("the command is longer than {MAX_RUN_CHARS} characters"));
+    }
+    Ok((program, parts))
+}
+
 fn integer(value: &Value) -> Option<i64> {
     match value {
         Value::Number(n) => {
@@ -604,5 +713,66 @@ mod tests {
         // Other actions read as they always do.
         let key = Action::Key { keys: "cmd+return".into() };
         assert_eq!(key.describe_for_approval(2000), key.describe());
+    }
+
+    #[test]
+    fn a_command_is_a_list_of_words_and_never_a_line_for_a_shell() {
+        let parse = |value: Value| Step::from_json(&value).map(|step| step.action);
+        assert_eq!(
+            parse(json!({"action": "run", "command": ["gog", "gmail", "search", "from:sam is:unread"]})),
+            Ok(Action::Run {
+                program: "gog".into(),
+                args: vec!["gmail".into(), "search".into(), "from:sam is:unread".into()]
+            })
+        );
+        assert_eq!(
+            parse(json!({"action": "run", "command": ["gog"]})),
+            Ok(Action::Run { program: "gog".into(), args: vec![] })
+        );
+        // Not a line to be split, not a path, not an option, not empty.
+        for bad in [
+            json!({"action": "run", "command": "gog gmail search x"}),
+            json!({"action": "run"}),
+            json!({"action": "run", "command": []}),
+            json!({"action": "run", "command": ["/bin/rm", "-rf", "x"]}),
+            json!({"action": "run", "command": ["../gog"]}),
+            json!({"action": "run", "command": ["-rf"]}),
+            json!({"action": "run", "command": ["gog", 5]}),
+            json!({"action": "run", "command": ["gog", "a\u{0}b"]}),
+            json!({"action": "run", "command": ["go g"]}),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+        let many: Vec<String> =
+            std::iter::once("gog".to_string()).chain((0..65).map(|n| n.to_string())).collect();
+        assert!(parse(json!({"action": "run", "command": many})).is_err());
+        assert!(parse(json!({"action": "run", "command": ["gog", "x".repeat(MAX_RUN_CHARS)]})).is_err());
+    }
+
+    #[test]
+    fn a_command_is_shown_as_a_person_would_write_it() {
+        let run = Action::Run {
+            program: "gog".into(),
+            args: vec![
+                "gmail".into(),
+                "send".into(),
+                "--to".into(),
+                "sam@example.com".into(),
+                "Hello there".into(),
+                String::new(),
+            ],
+        };
+        assert_eq!(run.describe(), r#"run gog gmail send --to sam@example.com "Hello there" """#);
+        assert!(run.touches_desktop());
+        // A prompt shows all of it, or says what it leaves out.
+        let long = Action::Run { program: "gog".into(), args: vec!["x".repeat(500)] };
+        assert!(long.describe().chars().count() < 180);
+        assert_eq!(long.describe_for_approval(2000), format!("run gog {}", "x".repeat(500)));
+        assert!(long.describe_for_approval(100).ends_with("more characters that are NOT shown here"));
+
+        let handover =
+            Step::from_json(&json!({"action": "use_screen", "reason": "no tool for Notes"})).unwrap();
+        assert_eq!(handover.action, Action::UseScreen { reason: "no tool for Notes".into() });
+        assert!(!handover.action.touches_desktop());
     }
 }

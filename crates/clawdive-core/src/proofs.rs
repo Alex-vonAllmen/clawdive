@@ -10,7 +10,7 @@ use crate::action::{Action, Button, ModelPoint, Step};
 use crate::batch::{plan, Held, Kind, MAX_BATCH};
 use crate::budget::Budget;
 use crate::geometry::{in_stop_corner, map_point, CoordSpace, Size};
-use crate::policy::{authorize, decide, Authorization, ConfirmMode, Decision, Reason, Risk};
+use crate::policy::{authorize, command_risk, decide, Authorization, ConfirmMode, Decision, Reason, Risk};
 
 fn any_mode() -> ConfirmMode {
     match kani::any::<u8>() % 3 {
@@ -21,13 +21,14 @@ fn any_mode() -> ConfirmMode {
 }
 
 fn any_reason() -> Reason {
-    match kani::any::<u8>() % 7 {
+    match kani::any::<u8>() % 8 {
         0 => Reason::DeclaredByModel,
         1 => Reason::DeleteShortcut,
         2 => Reason::SendShortcut,
         3 => Reason::SessionShortcut,
         4 => Reason::ShellCommand,
         5 => Reason::LineBreak,
+        6 => Reason::Command,
         _ => Reason::EveryAction,
     }
 }
@@ -97,6 +98,12 @@ fn gate_is_well_formed() {
     }
 }
 
+// The token harnesses carry `#[kani::unwind(2)]`. An action can hold a
+// command's list of arguments, and dropping a list is a loop. In these
+// harnesses the action is never a command, so the loop never turns; the
+// bound tells the model checker so, and it checks the claim: were the loop
+// to run longer, the harness would fail, not pass.
+
 /// Checks `authorize` end to end for one action: the user is asked exactly
 /// when the mode and the model's declaration require it, a token is issued
 /// only after a yes, and a no never yields a token.
@@ -128,12 +135,45 @@ fn check_token(action: Action) {
     }
 }
 
+/// The rule for commands, for every mode, declaration, mark and answer.
+///
+/// A command is asked about unless confirmation is off, or the user marked
+/// it as safe and neither the model's declaration nor `Always` mode asks
+/// anyway. It runs unasked in exactly those cases, runs after a question
+/// only on a yes, and never after a no.
+///
+/// This proves the rule. That [`crate::policy::authorize_in`] applies it to
+/// a `run` action is covered by tests rather than a proof, as for typed text
+/// and key presses: the model checker does not get through the variants of
+/// an action that carry strings.
+#[kani::proof]
+fn a_command_runs_unasked_only_where_the_user_marked_it_safe() {
+    let mode = any_mode();
+    let declared: bool = kani::any();
+    let marked_safe: bool = kani::any();
+    let risk = command_risk(declared, marked_safe);
+
+    let must_ask = match mode {
+        ConfirmMode::Always => true,
+        ConfirmMode::Risky => declared || !marked_safe,
+        ConfirmMode::Never => false,
+    };
+    assert!(matches!(decide(mode, risk, true, None), Decision::Ask(_)) == must_ask);
+    if must_ask {
+        assert!(decide(mode, risk, true, Some(true)) == Decision::Execute);
+        assert!(decide(mode, risk, true, Some(false)) == Decision::Decline);
+    } else {
+        assert!(decide(mode, risk, true, None) == Decision::Execute);
+    }
+}
+
 fn any_point() -> ModelPoint {
     ModelPoint { x: kani::any(), y: kani::any() }
 }
 
 /// The token rule for every click.
 #[kani::proof]
+#[kani::unwind(2)]
 fn token_requires_approval_for_clicks() {
     let button = match kani::any::<u8>() % 3 {
         0 => Button::Left,
@@ -147,18 +187,21 @@ fn token_requires_approval_for_clicks() {
 
 /// The token rule for every pointer move.
 #[kani::proof]
+#[kani::unwind(2)]
 fn token_requires_approval_for_moves() {
     check_token(Action::Move { at: any_point() });
 }
 
 /// The token rule for every drag.
 #[kani::proof]
+#[kani::unwind(2)]
 fn token_requires_approval_for_drags() {
     check_token(Action::Drag { from: any_point(), to: any_point() });
 }
 
 /// The token rule for every scroll.
 #[kani::proof]
+#[kani::unwind(2)]
 fn token_requires_approval_for_scrolls() {
     check_token(Action::Scroll { at: any_point(), dx: kani::any(), dy: kani::any() });
 }

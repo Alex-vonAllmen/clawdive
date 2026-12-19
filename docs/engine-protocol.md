@@ -159,6 +159,8 @@ Events have no `id` and need no reply.
 | `cancel` | `id` | The `confirm` request with this `id` no longer needs an answer, because the user answered on their phone or the time ran out. Take the prompt down. A reply sent anyway is ignored. |
 | `finished` | `outcome`, `steps`, `text`, `usage`, `timings_ms` | The task ended. |
 
-`finished.outcome` is `done`, `step_limit`, `stopped` or `failed`. `text` is the model's summary, or the reason. `usage` holds `calls`, token counts, `dollars` and a ready-made `summary`; `timings_ms` holds `total`, `model`, `slowest_call`, `capture`, `action`, `pauses` and `user`.
+Where the user has listed command-line tools, a task starts with them. Commands run in the engine, not in the host: the host sees their `step` and `result` events and any `confirm` request, and is asked to `capture` only if the task moves on to the screen.
+
+`finished.outcome` is `done`, `step_limit`, `stopped` or `failed`. `text` is the model's summary, or the reason. `usage` holds `calls`, token counts, `dollars` and a ready-made `summary`; `timings_ms` holds `total`, `model`, `slowest_call`, `capture`, `action`, `pauses`, `user` and `decision` (the first reply of the command-line stage, part of `model`; zero when that stage did not run).
 
 A host should ignore event types and fields it does not know, so that the engine can add more.

@@ -30,9 +30,9 @@ What has been confirmed, and how:
 | Claude on the Anthropic API | Used for all hands-on runs (Claude Opus 5.5) |
 | OpenRouter | Four models completed a short task against the live service, with the mock desktop |
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
-| Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
+| Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 235 tests on Linux and macOS in CI |
+| Everything else | 257 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -46,52 +46,49 @@ The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
 It cost about $0.15 at list prices. A prompt problem, since fixed, made that task take ten steps where five would do, so treat the totals as an upper bound and the shares as the useful part.
 
-## Next: the command line before the screen
+## The command line before the screen
 
-**Status: planned, not started.**
+**Status: built; tried with a real model against a stand-in tool, not yet with a real tool on a Mac.**
 
-Sending a mail through Gmail's web page took ClawDive about ten model calls with a screenshot each, three approval prompts, and most of a minute. `gog gmail send` does it in one command. Whenever a command-line tool the user has installed can do the task, that is the faster, cheaper and more private route: no screenshot leaves the Mac at all.
+Sending a mail through Gmail's web page took ClawDive about ten model calls with a screenshot each, three approval prompts, and most of a minute. `gog gmail send` does it in one command. Where a command-line tool the user has installed can do the task, that is the faster, cheaper and more private route: no screenshot leaves the Mac at all. See "Command-line tools before the screen" in the README.
 
-### How a task runs
+What exists:
 
-1. **Inventory.** ClawDive knows which tools it may use: those the user has listed, that are installed. If there are none, it goes straight to the screen, with no added delay.
-2. **A first call without a screenshot.** The task and the tool list go to the *commander*, a text-only model. It answers with commands to run, or says that the task needs the screen and why. This one reply is the decision; there is no separate routing call in front of it. A screenshot is taken on the Mac at the same moment and kept there, so that nothing is lost if the screen is needed after all.
-3. **The command phase.** Commands run, their output goes back to the commander, until it reports the task done or hands over to the screen.
-4. **The screen phase**, as today, with the *operator*, a vision model. It is told what was already tried.
+- **The user's list.** `clawdive tools` finds the tools ClawDive knows on this Mac (seven so far: gog, gh, remindctl, things, himalaya, memo, shortcuts), asks which may be used, and for each whether its reading commands may run unasked. Nothing is used before that. Other programs can be added by hand.
+- **A first call without a screenshot.** The task and the tool list go to the *commander*. Its first reply runs a command or hands over to the screen; there is no separate routing call.
+- **The gate covers commands.** A command asks unless the user marked it safe; the rule is in the core and proved for every mode, flag and answer. Commands run without a shell, only from the list, with a time limit, an output limit and a small environment.
+- **Handover.** The screen stage is told what was tried and why it has the task.
+- **One model per job**, so far two: `[models.commander]` for this stage, `[model]` for the screen.
 
-### One model per job
+What one live run showed, with a small hosted model (Claude Haiku 5.5 through OpenRouter) as commander, a stand-in `gog` and the mock desktop:
 
-| Job | Needs | Default |
+| Task | Result | Time | Model calls |
+|---|---|---|---|
+| "Do I have unread mail from Sam?" | Searched by command, read the tool's help once, answered. No screenshot. | 5.4 s | 4 |
+| "Open Notes and make a note" | Handed over to the screen on its first reply. | 1.4 s to decide | 1 |
+| "Send Sam a mail" | One command, flagged as consequential, put to the user. | 3.7 s | 2 |
+
+The first decision took 1.2 to 2.1 seconds, not the half second hoped for. That is what a screen task now pays when tools are listed. Turning the commander's reasoning down, or a faster model, should shorten it; neither has been measured.
+
+### Jobs and their models
+
+| Job | Needs | State |
 |---|---|---|
-| Commander | text only, fast | the main model, until `[models.commander]` names another |
-| Operator | vision | `[model]`, as today |
-| Privacy check | runs on the Mac | not built; see below |
+| Commander | text only, fast | built; `[models.commander]`, else the main model |
+| Operator | vision | built; `[model]` |
+| Privacy check | runs on the Mac | not built; see "Keeping sensitive data on the Mac" |
+| Voice | speech to text for dictated tasks, and speech back if replies are spoken | not built; belongs with the app's voice input |
 
-A commander in the class of a small hosted model answers in about half a second. That half second is what a screen task pays for the detour; a command task saves the whole screen loop. Each run's timing line will show the decision's share, so that this is measured and not assumed.
+### Still open
 
-### Safety
-
-Running a command is a bigger capability than clicking, so it gets tighter rules than the screen has:
-
-- **Only listed tools.** A command names a program from the user's list. Nothing else on the `PATH` can be run.
-- **No shell.** The program is started directly with its arguments: no pipes, no redirection, no expansion, no chaining.
-- **Asked by default.** A command needs approval unless it matches a pattern the user marked as safe for that tool (reading a calendar, searching mail). A tool's own help is free. The prompt shows the exact program and arguments.
-- **The same gate.** A command is an action like a click: the desktop layer runs only what carries the gate's approval, the rule is part of the machine-checked core, and prompts go to the screen, the phone or the agent as configured, and into the approval log.
-- **Bounded.** A time limit and an output limit per command.
-- **Output is data.** What a command prints goes to a hosted model like a screenshot does. Because it is text, secrets in it can be found and blanked on the Mac far more reliably than in an image; that redaction is part of this work, not a later extra.
-
-### Order of work
-
-1. The `run` action in the core with its gate rule and proof; the tool list in the config; the command phase with the handover to the screen; the commander as a separate model. All three front ends get it at once, since it lives in the engine.
-2. `clawdive tools`: find installed tools from a short built-in catalogue, show what would be added, and store each tool's usage summary so that the commander need not read `--help` on every task.
-3. Redaction of command output before it leaves the Mac.
-
-### Open questions
-
-- How well a small model uses a tool it has only a usage summary for. If it needs several calls to find the right subcommand, the saving shrinks.
+- **Blanking secrets in command output** before it goes to a hosted model. Output is text, which makes this far more tractable than for screenshots, and it is the next step here.
+- **The first-start question in the app.** The command line has `clawdive tools`, and hints at it when tools are installed but none is listed. The Mac app should ask the same question in a window on first start; that belongs with its settings window.
+- How well a small model uses a tool it has only a usage summary for. In the live run it read the tool's help once and then guessed a subcommand that was not in the summary.
 - Whether asking by default produces too many prompts in practice. The line-break rule did, and was loosened only after real use showed it.
-- Tools that need their own sign-in, and where their credentials live when ClawDive is started by another agent.
-- Whether to fire the screen model's first call in parallel with the commander's, trading a wasted call and a screenshot sent for nothing against half a second.
+- Tools that need their own sign-in, and where their credentials live when ClawDive is started by another agent. A tool gets only the environment variables named for it.
+- The screenshot for the screen stage is taken when that stage starts, not in parallel with the first decision. Doing both at once would save about a third of a second on screen tasks.
+- Whether to fire the screen model's first call in parallel with the commander's, trading a wasted call and a screenshot sent for nothing against the decision's delay.
+- More tools in the catalogue, each with its reading commands checked against its documentation.
 
 ## Next: three things to borrow from OpenDive
 
@@ -275,6 +272,10 @@ Not started, and it conflicts with "any model": only providers with a real-time 
 - The one local model tested (`qwen3-vl:2b`) wrote 1,000 to 6,600 tokens of reasoning per step, and none of four request settings turned that off through Ollama's OpenAI-compatible endpoint. At that volume a step takes minutes even on fast hardware.
 - Ollama's own API has a switch for reasoning. Using it means a third model adapter.
 - No local model has been tried on a real screen, so accuracy is unknown.
+
+### Windows
+
+Not started, and not next. The engine, the gate, the model adapters, the MCP server and the command-line stage have nothing Mac-specific in them. What is Mac-only is screen capture, input events, the approval dialog and the app; each needs a Windows counterpart, and the tool catalogue needs Windows tools.
 
 ### Not yet tried on a real Mac
 
