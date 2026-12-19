@@ -1,0 +1,441 @@
+import AppKit
+import ClawDiveKit
+import SwiftUI
+
+/// The tabs of the settings window.
+enum SettingsTab: Hashable {
+    case general, models, tools, approval, privacy
+}
+
+/// What the settings window shows and edits.
+///
+/// The window never reads or writes the config file itself. It asks the
+/// engine for the settings and hands changes back to it, so every change
+/// passes the engine's own checks, and the file keeps its comments.
+final class SettingsModel: ObservableObject {
+    @Published var draft = SettingsSnapshot()
+    @Published var saved = SettingsSnapshot()
+    @Published var tools: [ToolInfo] = []
+    @Published var savedTools: [ToolInfo] = []
+    /// The user's own patterns as typed, one per line.
+    @Published var patternsText = ""
+    /// A new API key. Never read back from the file, only written to it.
+    @Published var apiKey = ""
+    @Published var message = ""
+    @Published var failed = false
+    @Published var busy = false
+    @Published var tab = SettingsTab.general
+    /// Whether the window opened by itself to ask about tools.
+    @Published var offeringTools = false
+
+    /// Called after a successful save, so that the app can restart the
+    /// engine with the new settings.
+    var onSaved: (() -> Void)?
+
+    private let cli: () -> EngineCLI?
+    private let envFile: URL
+
+    init(cli: @escaping () -> EngineCLI?, envFile: URL) {
+        self.cli = cli
+        self.envFile = envFile
+    }
+
+    private var typedPatterns: [String] {
+        patternsText.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    var changed: Bool {
+        draft != saved || tools != savedTools || !apiKey.isEmpty || typedPatterns != saved.patterns
+    }
+
+    private func note(_ text: String, failed: Bool = false) {
+        message = text
+        self.failed = failed
+    }
+
+    /// Reads the settings and the tools from the engine.
+    func load(keepingMessage: Bool = false) {
+        guard let cli = cli() else {
+            note("The engine was not found, so the settings cannot be read.", failed: true)
+            return
+        }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let described = cli.run(["config", "--json"])
+            let listed = cli.run(["tools", "--json"])
+            let clean = { (text: String) in text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let snapshot = Wire.decode(clean(described.stdout)).flatMap(SettingsSnapshot.init(json:))
+            let tools = Wire.decode(clean(listed.stdout)).map(ToolInfo.list(json:)) ?? []
+            DispatchQueue.main.async {
+                self.busy = false
+                guard let snapshot else {
+                    self.note("The settings could not be read: \(described.problem)", failed: true)
+                    return
+                }
+                self.saved = snapshot
+                self.draft = snapshot
+                self.tools = tools
+                self.savedTools = tools
+                self.patternsText = snapshot.patterns.joined(separator: "\n")
+                self.apiKey = ""
+                if let problem = snapshot.problem {
+                    self.note("These settings cannot be used yet: \(problem)", failed: true)
+                } else if !keepingMessage {
+                    self.note("")
+                }
+            }
+        }
+    }
+
+    func revert() {
+        draft = saved
+        tools = savedTools
+        patternsText = saved.patterns.joined(separator: "\n")
+        apiKey = ""
+        note("")
+    }
+
+    /// Hands every change to the engine. Nothing is kept from a change the
+    /// engine refuses; its reason is shown.
+    func save() {
+        guard let cli = cli() else {
+            note("The engine was not found, so nothing was saved.", failed: true)
+            return
+        }
+        draft.patterns = typedPatterns
+        let (draft, saved, tools, savedTools, apiKey, envFile) =
+            (self.draft, self.saved, self.tools, self.savedTools, self.apiKey, self.envFile)
+        busy = true
+        note("Saving…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var problem: String?
+            if !apiKey.isEmpty {
+                // The variable the chosen service reads its key from.
+                let name = draft.preset(draft.modelPreset)?.apiKeyEnv ?? draft.apiKeyEnv
+                if name.isEmpty {
+                    problem = "this model needs no API key"
+                } else {
+                    do {
+                        try EnvFile.write(name, apiKey, to: envFile)
+                    } catch {
+                        problem = "the API key could not be saved: \(error.localizedDescription)"
+                    }
+                }
+            }
+            if problem == nil, let arguments = draft.arguments(changingFrom: saved) {
+                let result = cli.run(arguments)
+                if !result.succeeded {
+                    problem = result.problem
+                }
+            }
+            if problem == nil {
+                for (tool, old) in zip(tools, savedTools) {
+                    guard let arguments = tool.arguments(changingFrom: old) else { continue }
+                    let result = cli.run(arguments)
+                    if !result.succeeded {
+                        problem = result.problem
+                        break
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                self.busy = false
+                if let problem {
+                    self.note("Not saved: \(problem)", failed: true)
+                    return
+                }
+                self.offeringTools = false
+                self.note("Saved. ClawDive is using the new settings.")
+                self.onSaved?()
+                self.load(keepingMessage: true)
+            }
+        }
+    }
+
+    /// Fills in what a newly chosen service brings with it.
+    func modelPresetChanged() {
+        if draft.modelPreset == saved.modelPreset {
+            draft.modelName = saved.modelName
+        } else if let preset = draft.preset(draft.modelPreset) {
+            draft.modelName = preset.model
+        }
+    }
+
+    func commanderToggled() {
+        if draft.commanderEnabled, draft.commanderPreset.isEmpty {
+            draft.commanderPreset = draft.modelPreset.isEmpty ? "anthropic" : draft.modelPreset
+        }
+    }
+
+    /// The hint under the API key field.
+    var keyHint: String {
+        let name = draft.preset(draft.modelPreset)?.apiKeyEnv ?? draft.apiKeyEnv
+        if name.isEmpty {
+            return "This service runs on your Mac and needs no key."
+        }
+        return "Kept in \(envFile.path) as \(name), readable only by you. Leave empty to keep the key in use, "
+            + "or if you signed in another way."
+    }
+
+    // MARK: Approval on the phone
+
+    func newTopic() {
+        guard let cli = cli() else { return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = cli.run(["approval", "new-topic"])
+            let topic = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                self.busy = false
+                guard result.succeeded, !topic.isEmpty else {
+                    self.note("No topic could be made: \(result.problem)", failed: true)
+                    return
+                }
+                self.draft.ntfyTopic = topic
+                self.note("A new topic is filled in. Subscribe to it in the ntfy app on your phone, then save.")
+            }
+        }
+    }
+
+    func copyTopic() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(draft.ntfyTopic, forType: .string)
+        note("Copied. Paste it into the ntfy app, and treat it as a password.")
+    }
+
+    func testPhone() {
+        guard !changed else {
+            note("Save first; the test uses the saved settings.", failed: true)
+            return
+        }
+        guard let cli = cli() else { return }
+        busy = true
+        note("A test prompt is on its way to your phone. Answer it there…")
+        let wait = TimeInterval(saved.timeoutSecs) + 30
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = cli.run(["approval", "test"], timeout: wait)
+            let answer = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                self.busy = false
+                if result.succeeded {
+                    self.note("It works: your phone answered \"\(answer)\".")
+                } else {
+                    self.note("The test did not work: \(result.problem)", failed: true)
+                }
+            }
+        }
+    }
+}
+
+/// The settings window's contents.
+struct SettingsView: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TabView(selection: $model.tab) {
+                general.tabItem { Label("General", systemImage: "gearshape") }.tag(SettingsTab.general)
+                models.tabItem { Label("Models", systemImage: "cpu") }.tag(SettingsTab.models)
+                toolList.tabItem { Label("Tools", systemImage: "terminal") }.tag(SettingsTab.tools)
+                approval.tabItem { Label("Approval", systemImage: "hand.raised") }.tag(SettingsTab.approval)
+                privacy.tabItem { Label("Privacy", systemImage: "lock") }.tag(SettingsTab.privacy)
+            }
+            .padding(12)
+            Divider()
+            HStack(alignment: .center, spacing: 12) {
+                if model.busy {
+                    ProgressView().controlSize(.small)
+                }
+                Text(model.message)
+                    .font(.callout)
+                    .foregroundStyle(model.failed ? Color.red : Color.secondary)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Revert") { model.revert() }
+                    .disabled(!model.changed || model.busy)
+                Button("Save") { model.save() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!model.changed || model.busy)
+            }
+            .padding(12)
+        }
+        .frame(width: 660, height: 560)
+    }
+
+    private func hint(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var general: some View {
+        Form {
+            Section {
+                TextField("Shortcut for a new task", text: $model.draft.shortcut)
+                hint("Modifiers and a key, joined by +. The modifiers are ctrl, alt (Option), cmd and shift, and it "
+                    + "needs ctrl, alt or cmd. For example ctrl+alt+c or cmd+shift+space.")
+            }
+            Section {
+                Picker("Ask before acting", selection: $model.draft.confirm) {
+                    Text("Before actions that send, delete or run commands").tag("risky")
+                    Text("Before every action").tag("always")
+                    Text("Never (not recommended)").tag("never")
+                }
+                Picker("Entering text", selection: $model.draft.typing) {
+                    Text("Paste it: fast and exact").tag("paste")
+                    Text("Type it key by key").tag("keys")
+                }
+            }
+            Section {
+                LabeledContent("Config file", value: model.saved.file)
+                hint("Everything here is kept in that file, which can also be edited by hand.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var models: some View {
+        Form {
+            Section("The model that works the screen") {
+                Picker("Service", selection: $model.draft.modelPreset) {
+                    if model.draft.modelPreset.isEmpty {
+                        Text("Custom, set in the config file").tag("")
+                    }
+                    ForEach(model.draft.presets) { preset in
+                        Text(preset.title).tag(preset.name)
+                    }
+                }
+                TextField("Model", text: $model.draft.modelName, prompt: Text("its name, as the service spells it"))
+                SecureField("API key", text: $model.apiKey, prompt: Text("leave empty to keep the one in use"))
+                hint(model.keyHint)
+            }
+            Section("The model that decides and runs commands") {
+                Toggle("Use a separate, faster model for this", isOn: $model.draft.commanderEnabled)
+                if model.draft.commanderEnabled {
+                    Picker("Service", selection: $model.draft.commanderPreset) {
+                        if model.draft.commanderPreset.isEmpty {
+                            Text("Choose…").tag("")
+                        }
+                        ForEach(model.draft.presets) { preset in
+                            Text(preset.title).tag(preset.name)
+                        }
+                    }
+                    TextField(
+                        "Model", text: $model.draft.commanderModel, prompt: Text("for example claude-haiku-5-5"))
+                }
+                hint("This job reads no screenshots, so a small model is enough and much quicker. Without it, the "
+                    + "model above does both jobs.")
+            }
+        }
+        .formStyle(.grouped)
+        .onChange(of: model.draft.modelPreset) { model.modelPresetChanged() }
+        .onChange(of: model.draft.commanderEnabled) { model.commanderToggled() }
+    }
+
+    private var toolList: some View {
+        Form {
+            Section {
+                if model.offeringTools {
+                    Text("ClawDive found command-line tools on this Mac. Which may it use?").font(.headline)
+                }
+                hint("Where one of these tools can do a task, ClawDive uses it in place of the screen: the task "
+                    + "takes seconds, and no screenshot is sent anywhere. Before a tool changes anything, ClawDive "
+                    + "shows you the exact command and waits for your yes. Nothing is used until you switch it on.")
+            }
+            if model.tools.isEmpty {
+                Section {
+                    Text("None of the tools ClawDive knows is installed on this Mac.")
+                    hint("It knows gog, gh, remindctl, things, himalaya, memo and shortcuts. Any other program can "
+                        + "be added by hand in the config file.")
+                }
+            }
+            ForEach($model.tools) { $tool in
+                Section {
+                    Toggle(isOn: $tool.inUse) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(tool.name).font(.headline)
+                            Text(tool.about)
+                            Text(tool.path).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if tool.canReadFreely {
+                        Toggle("May read without asking: \(tool.readsInWords)", isOn: $tool.readsFreely)
+                            .disabled(!tool.inUse)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var approval: some View {
+        Form {
+            Section {
+                Picker("Ask for approval", selection: $model.draft.ask) {
+                    Text("On this Mac").tag("screen")
+                    Text("On my phone").tag("remote")
+                    Text("On both; the first answer counts").tag("both")
+                }
+                TextField("Give up after (seconds)", value: $model.draft.timeoutSecs, format: .number)
+                hint("An action nobody answers in that time is not carried out.")
+            }
+            Section("Your phone, through the ntfy app") {
+                TextField("Topic", text: $model.draft.ntfyTopic, prompt: Text("clawdive-…"))
+                TextField("Server", text: $model.draft.ntfyServer)
+                HStack {
+                    Button("Make a new topic") { model.newTopic() }
+                    Button("Copy the topic") { model.copyTopic() }
+                        .disabled(model.draft.ntfyTopic.isEmpty)
+                    Button("Send a test to my phone") { model.testPhone() }
+                }
+                .disabled(model.busy)
+                hint("The topic works as a password: whoever knows it can read the prompts and answer them. "
+                    + "Subscribe to it in the ntfy app on your phone. The prompts pass through the ntfy server.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var privacy: some View {
+        Form {
+            Section {
+                Toggle("Blank secrets in what command-line tools print", isOn: $model.draft.redact)
+                hint("Before a tool's output is sent to the model, keys and tokens, private keys, passwords written "
+                    + "as a name and a value, one-time codes and card numbers are replaced with a note. This goes "
+                    + "by shape: a secret written in a sentence is not caught, and screenshots are sent as they are.")
+            }
+            Section("Also blank whatever matches these patterns, one per line") {
+                TextEditor(text: $model.patternsText)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(height: 90)
+                hint("Regular expressions. An account number, for example: CH\\d{2}(?: ?\\d{4}){4} ?\\d")
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// Owns the settings window.
+final class SettingsWindowController {
+    private var window: NSWindow?
+
+    /// Shows the window on `tab`, with freshly read settings.
+    func show(_ model: SettingsModel, tab: SettingsTab? = nil) {
+        if let tab {
+            model.tab = tab
+        }
+        if window == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: model)))
+            window.title = "ClawDive Settings"
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            self.window = window
+        }
+        if window?.isVisible != true {
+            model.load()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}

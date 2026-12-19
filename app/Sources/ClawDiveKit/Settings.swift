@@ -1,0 +1,290 @@
+import Foundation
+
+/// The engine's command line. The settings window reads and changes the
+/// config file through it, so that only the engine has to understand the
+/// file, and every change gets the engine's own checks.
+public struct EngineCLI {
+    /// What a command printed and how it ended.
+    public struct Output: Equatable {
+        public let status: Int32
+        public let stdout: String
+        public let stderr: String
+
+        public var succeeded: Bool { status == 0 }
+
+        /// The last line of what went wrong, without the `error:` in front.
+        public var problem: String {
+            let line = stderr.split(whereSeparator: \.isNewline).last.map(String.init) ?? "the engine gave no reason"
+            return line.hasPrefix("error: ") ? String(line.dropFirst("error: ".count)) : line
+        }
+    }
+
+    public let executable: URL
+    public let environment: [String: String]
+
+    public init(executable: URL, environment: [String: String]) {
+        self.executable = executable
+        self.environment = environment
+    }
+
+    /// Filled in by one thread and read by another after it has finished.
+    private final class Collected: @unchecked Sendable {
+        var data = Data()
+    }
+
+    /// Runs the engine with `arguments` and waits for it, for at most
+    /// `timeout` seconds. Call it off the main thread.
+    public func run(_ arguments: [String], timeout: TimeInterval = 30) -> Output {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.environment = environment
+        let (out, err) = (Pipe(), Pipe())
+        process.standardOutput = out
+        process.standardError = err
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return Output(status: -1, stdout: "", stderr: error.localizedDescription)
+        }
+        // Both pipes are read as the process writes, so that it never
+        // stalls on a full one.
+        let (printed, complained) = (Collected(), Collected())
+        let reading = DispatchGroup()
+        DispatchQueue.global().async(group: reading) {
+            printed.data = out.fileHandleForReading.readDataToEndOfFile()
+        }
+        DispatchQueue.global().async(group: reading) {
+            complained.data = err.fileHandleForReading.readDataToEndOfFile()
+        }
+        if reading.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            _ = reading.wait(timeout: .now() + 2)
+            return Output(status: -1, stdout: "", stderr: "the engine did not answer in time")
+        }
+        process.waitUntilExit()
+        return Output(
+            status: process.terminationStatus,
+            stdout: String(decoding: printed.data, as: UTF8.self),
+            stderr: String(decoding: complained.data, as: UTF8.self))
+    }
+}
+
+/// A named starting point for a model's settings.
+public struct ModelPreset: Equatable, Identifiable {
+    public let name: String
+    public let title: String
+    /// The preset's own model, or empty where the user has to name one.
+    public let model: String
+    /// The environment variable its API key is read from, or empty.
+    public let apiKeyEnv: String
+
+    public var id: String { name }
+}
+
+/// The settings the window shows, as read from `clawdive config --json`.
+public struct SettingsSnapshot: Equatable {
+    public var file = ""
+    /// Why the config cannot be used as it is, if it cannot.
+    public var problem: String?
+    public var presets: [ModelPreset] = []
+
+    /// The preset the model's settings come from, or empty if none matches.
+    public var modelPreset = ""
+    public var modelName = ""
+    public var apiKeyEnv = ""
+    public var commanderEnabled = false
+    public var commanderPreset = ""
+    public var commanderModel = ""
+
+    public var shortcut = "ctrl+alt+c"
+    public var confirm = "risky"
+    public var typing = "paste"
+
+    public var ask = "screen"
+    public var ntfyServer = "https://ntfy.sh"
+    public var ntfyTopic = ""
+    public var timeoutSecs = 300
+
+    public var redact = true
+    public var patterns: [String] = []
+
+    public init() {}
+
+    /// Reads the engine's description. `nil` if it is not one.
+    public init?(json: JSONObject) {
+        guard let config = json["config"] as? JSONObject else { return nil }
+        func section(_ name: String) -> JSONObject {
+            config[name] as? JSONObject ?? [:]
+        }
+        func text(_ object: JSONObject, _ key: String, _ fallback: String = "") -> String {
+            object[key] as? String ?? fallback
+        }
+        file = json["file"] as? String ?? ""
+        problem = json["problem"] as? String
+        presets = (json["presets"] as? [JSONObject] ?? []).compactMap { preset in
+            guard let name = preset["name"] as? String else { return nil }
+            return ModelPreset(
+                name: name, title: text(preset, "title", name), model: text(preset, "model"),
+                apiKeyEnv: text(preset, "api_key_env"))
+        }
+
+        let model = section("model")
+        modelPreset = json["model_preset"] as? String ?? ""
+        modelName = text(model, "model")
+        apiKeyEnv = text(model, "api_key_env")
+        if let commander = section("models")["commander"] as? JSONObject {
+            commanderEnabled = true
+            commanderPreset = json["commander_preset"] as? String ?? ""
+            commanderModel = text(commander, "model")
+        }
+
+        shortcut = text(section("app"), "shortcut", shortcut)
+        let agent = section("agent")
+        confirm = text(agent, "confirm", confirm)
+        typing = text(agent, "typing", typing)
+
+        let approval = section("approval")
+        ask = text(approval, "ask", ask)
+        timeoutSecs = (approval["timeout_secs"] as? NSNumber)?.intValue ?? timeoutSecs
+        let ntfy = approval["ntfy"] as? JSONObject ?? [:]
+        ntfyServer = text(ntfy, "server", ntfyServer)
+        ntfyTopic = text(ntfy, "topic")
+
+        let privacy = section("privacy")
+        redact = (privacy["redact"] as? NSNumber)?.boolValue ?? redact
+        patterns = privacy["patterns"] as? [String] ?? []
+    }
+
+    /// The preset with this name.
+    public func preset(_ name: String) -> ModelPreset? {
+        presets.first { $0.name == name }
+    }
+
+    /// The arguments for `clawdive set` that turn `old` into these settings,
+    /// or `nil` if nothing changed. Only what changed is named, so that
+    /// whatever else is in the file stays as the user wrote it.
+    public func arguments(changingFrom old: SettingsSnapshot) -> [String]? {
+        var arguments = ["set"]
+        var set: JSONObject = [:]
+
+        if modelPreset != old.modelPreset, !modelPreset.isEmpty {
+            // A preset replaces the model's settings, so its name goes with it.
+            arguments += ["--model-preset", modelPreset]
+            set["model.model"] = modelName
+        } else if modelName != old.modelName {
+            set["model.model"] = modelName
+        }
+        if commanderEnabled {
+            if !old.commanderEnabled || commanderPreset != old.commanderPreset {
+                arguments += ["--commander-preset", commanderPreset.isEmpty ? "anthropic" : commanderPreset]
+                set["models.commander.model"] = commanderModel
+            } else if commanderModel != old.commanderModel {
+                set["models.commander.model"] = commanderModel
+            }
+        } else if old.commanderEnabled {
+            set["models.commander"] = NSNull()
+        }
+
+        if shortcut != old.shortcut { set["app.shortcut"] = shortcut }
+        if confirm != old.confirm { set["agent.confirm"] = confirm }
+        if typing != old.typing { set["agent.typing"] = typing }
+        // The phone's details before the choice to use it, which needs them.
+        if ntfyServer != old.ntfyServer { set["approval.ntfy.server"] = ntfyServer }
+        if ntfyTopic != old.ntfyTopic { set["approval.ntfy.topic"] = ntfyTopic }
+        if ask != old.ask { set["approval.ask"] = ask }
+        if timeoutSecs != old.timeoutSecs { set["approval.timeout_secs"] = timeoutSecs }
+        if redact != old.redact { set["privacy.redact"] = redact }
+        if patterns != old.patterns { set["privacy.patterns"] = patterns }
+
+        if !set.isEmpty {
+            guard let json = Wire.encode(set) else { return nil }
+            arguments += ["--json", json]
+        }
+        return arguments.count > 1 ? arguments : nil
+    }
+}
+
+/// A command-line tool found on this Mac, and what ClawDive may do with it.
+public struct ToolInfo: Equatable, Identifiable {
+    public let name: String
+    public let about: String
+    public let path: String
+    /// Whether the tool has commands that only read.
+    public let canReadFreely: Bool
+    /// What those commands are, in words.
+    public let readsInWords: String
+    /// Whether ClawDive may use the tool at all.
+    public var inUse: Bool
+    /// Whether its reading commands run without asking.
+    public var readsFreely: Bool
+
+    public var id: String { name }
+
+    /// Reads the tools from `clawdive tools --json`.
+    public static func list(json: JSONObject) -> [ToolInfo] {
+        (json["found"] as? [JSONObject] ?? []).compactMap { tool in
+            guard let name = tool["name"] as? String else { return nil }
+            return ToolInfo(
+                name: name,
+                about: tool["about"] as? String ?? "",
+                path: tool["path"] as? String ?? "",
+                canReadFreely: (tool["can_read_freely"] as? NSNumber)?.boolValue ?? false,
+                readsInWords: tool["reads_in_words"] as? String ?? "",
+                inUse: (tool["in_use"] as? NSNumber)?.boolValue ?? false,
+                readsFreely: (tool["reads_freely"] as? NSNumber)?.boolValue ?? false)
+        }
+    }
+
+    /// The arguments for `clawdive tools` that turn `old` into this, or
+    /// `nil` if nothing changed.
+    public func arguments(changingFrom old: ToolInfo) -> [String]? {
+        if inUse == old.inUse, readsFreely == old.readsFreely || !inUse {
+            return nil
+        }
+        if !inUse {
+            return ["tools", "--remove", name]
+        }
+        return ["tools", "--allow", name] + (readsFreely && canReadFreely ? ["--read-freely"] : [])
+    }
+}
+
+/// The file the app reads environment variables from, `~/.config/clawdive/env`.
+/// An app started from the Finder does not see what a shell sets, so an API
+/// key has to come from here.
+public enum EnvFile {
+    /// `text` with `name` set to `value`: its line is replaced if there is
+    /// one, added if not. Other lines stay as they are.
+    public static func setting(_ name: String, to value: String, in text: String) -> String {
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.last == "" {
+            lines.removeLast()
+        }
+        let line = "\(name)=\(value)"
+        let names = [name + "=", "export " + name + "="]
+        if let index = lines.firstIndex(where: { existing in
+            let trimmed = existing.trimmingCharacters(in: .whitespaces)
+            return names.contains { trimmed.hasPrefix($0) }
+        }) {
+            lines[index] = line
+        } else {
+            lines.append(line)
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Writes `name=value` into the file at `url`, readable by its owner
+    /// alone.
+    public static func write(_ name: String, _ value: String, to url: URL) throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let before = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let after = setting(name, to: value, in: before)
+        if !manager.fileExists(atPath: url.path) {
+            manager.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        try after.write(to: url, atomically: false, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}

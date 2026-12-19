@@ -191,3 +191,149 @@ final class ShortcutTests: XCTestCase {
         XCTAssertNil(shortcut(#"{"modifiers":["ctrl"],"key":{"char":"c"}}"#))
     }
 }
+
+final class SettingsTests: XCTestCase {
+    private let described = #"""
+        {"file": "/Users/x/.config/clawdive/config.toml", "exists": true, "problem": null,
+         "model_preset": "anthropic", "commander_preset": null,
+         "presets": [{"name": "anthropic", "title": "Anthropic (Claude)", "model": "claude-opus-5-5", "api_key_env": "ANTHROPIC_API_KEY"},
+                     {"name": "openai", "title": "OpenAI", "model": "", "api_key_env": "OPENAI_API_KEY"}],
+         "config": {"model": {"model": "claude-opus-5-5", "api_key_env": "ANTHROPIC_API_KEY"},
+                    "models": {"commander": null},
+                    "app": {"shortcut": "ctrl+alt+c"},
+                    "agent": {"confirm": "risky", "typing": "paste"},
+                    "approval": {"ask": "screen", "timeout_secs": 300, "ntfy": {"server": "https://ntfy.sh", "topic": ""}},
+                    "privacy": {"redact": true, "patterns": []}}}
+        """#
+
+    private func snapshot() throws -> SettingsSnapshot {
+        try XCTUnwrap(Wire.decode(described.replacingOccurrences(of: "\n", with: " ")).flatMap(SettingsSnapshot.init(json:)))
+    }
+
+    private func changes(_ arguments: [String]?) throws -> JSONObject {
+        let arguments = try XCTUnwrap(arguments)
+        let index = try XCTUnwrap(arguments.firstIndex(of: "--json"))
+        return try XCTUnwrap(Wire.decode(arguments[index + 1]))
+    }
+
+    func testReadsTheEnginesDescription() throws {
+        let settings = try snapshot()
+        XCTAssertEqual(settings.modelPreset, "anthropic")
+        XCTAssertEqual(settings.modelName, "claude-opus-5-5")
+        XCTAssertEqual(settings.apiKeyEnv, "ANTHROPIC_API_KEY")
+        XCTAssertFalse(settings.commanderEnabled)
+        XCTAssertEqual(settings.shortcut, "ctrl+alt+c")
+        XCTAssertEqual(settings.confirm, "risky")
+        XCTAssertEqual(settings.ask, "screen")
+        XCTAssertEqual(settings.timeoutSecs, 300)
+        XCTAssertTrue(settings.redact)
+        XCTAssertNil(settings.problem)
+        XCTAssertEqual(settings.presets.map(\.name), ["anthropic", "openai"])
+        XCTAssertEqual(settings.preset("openai")?.apiKeyEnv, "OPENAI_API_KEY")
+        XCTAssertNil(SettingsSnapshot(json: ["file": "x"]))
+    }
+
+    func testNamesOnlyWhatChanged() throws {
+        let saved = try snapshot()
+        XCTAssertNil(saved.arguments(changingFrom: saved))
+
+        var draft = saved
+        draft.confirm = "always"
+        draft.redact = false
+        draft.patterns = ["ACC-\\d+"]
+        let arguments = try XCTUnwrap(draft.arguments(changingFrom: saved))
+        XCTAssertEqual(Array(arguments.prefix(2)), ["set", "--json"])
+        let set = try changes(arguments)
+        XCTAssertEqual(set.keys.sorted(), ["agent.confirm", "privacy.patterns", "privacy.redact"])
+        XCTAssertEqual(set["agent.confirm"] as? String, "always")
+        XCTAssertEqual(set["privacy.redact"] as? Bool, false)
+        XCTAssertEqual(set["privacy.patterns"] as? [String], ["ACC-\\d+"])
+    }
+
+    func testAModelIsChangedByPresetAndACommanderIsAddedAndRemoved() throws {
+        let saved = try snapshot()
+        var draft = saved
+        draft.modelPreset = "openai"
+        draft.modelName = "gpt-6-luna"
+        draft.commanderEnabled = true
+        draft.commanderPreset = "anthropic"
+        draft.commanderModel = "claude-haiku-5-5"
+        let arguments = try XCTUnwrap(draft.arguments(changingFrom: saved))
+        XCTAssertEqual(Array(arguments.prefix(5)), ["set", "--model-preset", "openai", "--commander-preset", "anthropic"])
+        let set = try changes(arguments)
+        XCTAssertEqual(set["model.model"] as? String, "gpt-6-luna")
+        XCTAssertEqual(set["models.commander.model"] as? String, "claude-haiku-5-5")
+
+        // Only the commander's model changed: no preset is applied again.
+        var renamed = draft
+        renamed.commanderModel = "claude-sonnet-5-5"
+        XCTAssertEqual(try XCTUnwrap(renamed.arguments(changingFrom: draft)).first { $0.hasPrefix("--") }, "--json")
+        XCTAssertEqual(try changes(renamed.arguments(changingFrom: draft)).keys.sorted(), ["models.commander.model"])
+
+        // Switched off, the section is removed.
+        var without = draft
+        without.commanderEnabled = false
+        XCTAssertTrue(try changes(without.arguments(changingFrom: draft))["models.commander"] is NSNull)
+    }
+
+    func testToolsAreAllowedAndRemovedOneByOne() {
+        let json = Wire.decode(#"""
+            {"found": [{"name": "gog", "about": "Google Workspace.", "path": "/opt/homebrew/bin/gog", "in_use": false,
+                        "can_read_freely": true, "reads_freely": false, "reads_in_words": "searching mail"},
+                       {"name": "memo", "about": "Apple Notes.", "path": "/usr/local/bin/memo", "in_use": true,
+                        "can_read_freely": false, "reads_freely": false, "reads_in_words": ""}],
+             "by_hand": []}
+            """#.replacingOccurrences(of: "\n", with: " ")) ?? [:]
+        let tools = ToolInfo.list(json: json)
+        XCTAssertEqual(tools.map(\.name), ["gog", "memo"])
+        XCTAssertEqual(tools[0].readsInWords, "searching mail")
+        XCTAssertNil(tools[0].arguments(changingFrom: tools[0]))
+
+        var gog = tools[0]
+        gog.inUse = true
+        XCTAssertEqual(gog.arguments(changingFrom: tools[0]), ["tools", "--allow", "gog"])
+        var reading = gog
+        reading.readsFreely = true
+        XCTAssertEqual(reading.arguments(changingFrom: gog), ["tools", "--allow", "gog", "--read-freely"])
+        XCTAssertEqual(gog.arguments(changingFrom: reading), ["tools", "--allow", "gog"])
+
+        var memo = tools[1]
+        memo.inUse = false
+        XCTAssertEqual(memo.arguments(changingFrom: tools[1]), ["tools", "--remove", "memo"])
+        // A tool that is not in use has nothing to change about its reading.
+        var unused = tools[0]
+        unused.readsFreely = true
+        XCTAssertNil(unused.arguments(changingFrom: tools[0]))
+    }
+
+    func testAnAPIKeyReplacesItsOwnLineAndLeavesTheOthers() throws {
+        XCTAssertEqual(EnvFile.setting("A", to: "1", in: ""), "A=1\n")
+        XCTAssertEqual(EnvFile.setting("B", to: "2", in: "# keys\nA=1\n"), "# keys\nA=1\nB=2\n")
+        XCTAssertEqual(EnvFile.setting("A", to: "9", in: "A=1\nB=2\n"), "A=9\nB=2\n")
+        XCTAssertEqual(EnvFile.setting("A", to: "9", in: "export A=1\nAB=2"), "A=9\nAB=2\n")
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("clawdive/env")
+        try EnvFile.write("OPENAI_API_KEY", "sk-test", to: file)
+        try EnvFile.write("PATH", "/usr/bin", to: file)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "OPENAI_API_KEY=sk-test\nPATH=/usr/bin\n")
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600)
+    }
+
+    func testTheEngineIsRunAndItsComplaintIsPassedOn() {
+        let shell = EngineCLI(executable: URL(fileURLWithPath: "/bin/sh"), environment: [:])
+        let fine = shell.run(["-c", "echo out; echo 'warning' >&2"])
+        XCTAssertTrue(fine.succeeded)
+        XCTAssertEqual(fine.stdout, "out\n")
+        let failed = shell.run(["-c", "echo 'saved nothing' >&2; echo 'error: no model selected' >&2; exit 1"])
+        XCTAssertFalse(failed.succeeded)
+        XCTAssertEqual(failed.problem, "no model selected")
+        let slow = shell.run(["-c", "sleep 30"], timeout: 1)
+        XCTAssertFalse(slow.succeeded)
+        XCTAssertEqual(slow.problem, "the engine did not answer in time")
+        let missing = EngineCLI(executable: URL(fileURLWithPath: "/nonexistent/engine"), environment: [:]).run([])
+        XCTAssertFalse(missing.succeeded)
+    }
+}

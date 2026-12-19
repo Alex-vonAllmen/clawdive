@@ -89,7 +89,7 @@ Across these runs the first decision took 1.2 to 2.6 seconds with the small mode
 
 - Secrets in command output are blanked by shape before the output goes to the model (keys and tokens, private keys, passwords as name and value, one-time codes, card numbers, and the user's own patterns). It does not understand content: a password in a sentence or a private message passes. Closing that gap needs the local model described under "Keeping sensitive data on the Mac", which for text is a far lighter job than for screenshots.
 - The same blanking could run over text recognised in a screenshot. That is the second layer of the screenshot design and is not built.
-- **The first-start question in the app.** The command line has `clawdive tools`, and hints at it when tools are installed but none is listed. The Mac app should ask the same question in a window on first start; that belongs with its settings window.
+- The Mac app asks the tools question in its settings window, which opens by itself the first time tools are found. Like the rest of that window it has not been seen on a Mac.
 - How well a small model uses a tool it has only a usage summary for. In the live run it read the tool's help once and then guessed a subcommand that was not in the summary.
 - Whether asking by default produces too many prompts in practice. The line-break rule did, and was loosened only after real use showed it.
 - Tools that need their own sign-in, and where their credentials live when ClawDive is started by another agent. A tool gets only the environment variables named for it.
@@ -245,8 +245,10 @@ A first version exists (see the decision below) with the shortcut and the text w
 
 - It has had one hands-on session (a browser task that ended in a posted comment, with two approval dialogs). Stopping with Escape, a shortcut set in the config file, and a prompt withdrawn after an answer from the phone are untried.
 - Voice input is not started.
-- There is no settings window. Everything is set in the config file, and a change needs a restart.
-- The menu bar shows the word "ClawDive" where an icon belongs.
+- A settings window and a menu-bar icon exist, and have not been seen on a Mac: they compile and their logic is unit-tested, but layout, wording and behaviour are untried. The window asks the engine for the settings and hands changes back to it, so it never parses the config file itself.
+- The shortcut is typed as text (`ctrl+alt+c`). A field that records the keys pressed would be friendlier.
+- An API key entered in the window goes into a plain file readable only by the user, as before. The Keychain is the right place.
+- The window covers the settings most people change. The rest (screenshot size, step limit, MCP, extra request headers) is in the config file only.
 - API keys are read from a plain file, `~/.config/clawdive/env`. They belong in the Keychain.
 - The app is signed ad hoc, so macOS asks for its permissions again after every rebuild. A stable signing identity and a notarised release would fix that.
 - There is no settings window; configuration is the same file the command line uses.

@@ -59,7 +59,7 @@ Behind a corporate proxy, ClawDive follows `HTTPS_PROXY`, `HTTP_PROXY` and `NO_P
 
 ## The Mac app (preview)
 
-There is also a menu-bar app that puts a task window on a keyboard shortcut, in place of the terminal. It runs the same engine underneath. It has had one hands-on session on a MacBook: tasks ran from the task window, including a comment posted on a GitHub issue through a browser, with the approval dialog raised before the post. Stopping a task, a changed shortcut and approval from a phone have not been tried in the app.
+There is also a menu-bar app that puts a task window on a keyboard shortcut, in place of the terminal. It runs the same engine underneath. It has had one hands-on session on a MacBook: tasks ran from the task window, including a comment posted on a GitHub issue through a browser, with the approval dialog raised before the post. Stopping a task, a changed shortcut and approval from a phone have not been tried in the app. The settings window and the menu-bar icon have been compiled and unit-tested in CI and not yet seen on a Mac.
 
 Build it (this also builds the engine and puts it inside the app):
 
@@ -72,7 +72,9 @@ open build/ClawDive.app
 ```
 
 - **Shortcut.** Control-Option-C opens the task window from any app. Type a task and press Return. Escape closes the window. To change it, set `shortcut` under `[app]` in `~/.config/clawdive/config.toml`, for example `shortcut = "cmd+shift+space"`, and restart the app. It needs Control, Option or Command. The menu shows the shortcut in use.
+- **Menu-bar icon.** A pointer with rays when idle, with motion lines while a task runs, and a warning triangle when something is wrong. Its menu's first line says what.
 - **Stopping.** Press Escape twice quickly, or choose Stop Task in the ClawDive menu.
+- **Settings.** Settings… in the menu opens a window for the shortcut, when to ask, the models for the screen and for commands, the command-line tools ClawDive may use, approval on your phone, and what is kept on the Mac. It changes the same `~/.config/clawdive/config.toml` the command line uses, keeps what else is in that file, and shows the engine's reason when a change is refused. The first time ClawDive finds tools you have not been asked about, the window opens on them by itself; nothing is used until you switch it on.
 - **Permissions.** Grant Screen Recording and Accessibility to ClawDive itself, not to your terminal, then quit and reopen it. The menu's Check Permissions shows what is granted. Each rebuild changes the app's signature, and macOS then asks again, unless you sign with a stable identity (see the comment at the top of `scripts/build-app.sh`).
 - **API key.** An app started from Finder does not see variables set in a shell. Put the key in `~/.config/clawdive/env` as a `NAME=value` line, for example `ANTHROPIC_API_KEY=...`, and keep that file private (`chmod 600`). If you signed in with `ant auth login` instead of using a key, the app has to be able to find `ant`, which Finder's short `PATH` usually does not include: put your shell's `PATH` in that file with `printf 'PATH=%s\n' "$PATH" > ~/.config/clawdive/env`. The rest of the configuration is the same `~/.config/clawdive/config.toml` the command line uses.
 

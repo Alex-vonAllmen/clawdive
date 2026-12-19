@@ -32,10 +32,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var engineReady = false
     /// The id of the engine's `confirm` request whose dialog is on screen.
     private var openConfirmID: Int?
+    /// Set while the engine is being restarted on purpose, after a change
+    /// of settings, so that its exit is not reported as a problem.
+    private var restarting = false
+    /// A restart that has to wait for the running task to end.
+    private var restartWhenIdle = false
+
+    private let settingsWindow = SettingsWindowController()
+    private lazy var settings: SettingsModel = {
+        let model = SettingsModel(cli: { [weak self] in self?.engineCLI() }, envFile: envFileURL)
+        model.onSaved = { [weak self] in self?.restartEngine() }
+        return model
+    }()
+    private var envFileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/clawdive/env")
+    }
+
+    /// What the menu-bar icon says about the app.
+    private enum Mood {
+        case idle, working, problem
+    }
 
     // MARK: Launch
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMainMenu()
         buildMenu()
         layout = KeyMap.currentLayout()
         input = InputDriver(layout: layout)
@@ -58,9 +79,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine?.terminate()
     }
 
+    /// The app has no menu bar of its own, but the standard editing
+    /// shortcuts only work where a menu defines them. Without this, a topic
+    /// or a key could not be pasted into the settings window.
+    private func buildMainMenu() {
+        let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        let app = NSMenu()
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        app.addItem(settingsItem)
+        app.addItem(.separator())
+        app.addItem(NSMenuItem(title: "Quit ClawDive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appItem.submenu = app
+        main.addItem(appItem)
+
+        let fileItem = NSMenuItem()
+        let file = NSMenu(title: "File")
+        file.addItem(NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        fileItem.submenu = file
+        main.addItem(fileItem)
+
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"))
+        edit.addItem(NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z"))
+        edit.addItem(.separator())
+        edit.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        edit.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        edit.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        edit.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        NSApp.mainMenu = main
+    }
+
+    /// Shows the app's state in the menu bar as an icon. Template images
+    /// follow the menu bar's own colour, light or dark.
+    private func setMood(_ mood: Mood) {
+        let (symbol, description): (String, String) = {
+            switch mood {
+            case .idle: return ("cursorarrow.rays", "ClawDive")
+            case .working: return ("cursorarrow.motionlines", "ClawDive is working")
+            case .problem: return ("exclamationmark.triangle", "ClawDive has a problem")
+            }
+        }()
+        guard let button = statusItem.button else { return }
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description) {
+            image.isTemplate = true
+            button.image = image
+            button.title = ""
+        } else {
+            // A system without that symbol still gets something to click.
+            button.image = nil
+            button.title = "ClawDive"
+        }
+        button.toolTip = description
+    }
+
     private func buildMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "ClawDive"
+        setMood(.idle)
 
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -73,6 +154,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopItem.isEnabled = false
         menu.addItem(stopItem)
         menu.addItem(.separator())
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
         let permissions = NSMenuItem(title: "Check Permissions…", action: #selector(showPermissions), keyEquivalent: "")
         permissions.target = self
         menu.addItem(permissions)
@@ -132,6 +216,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: Settings
+
+    @objc private func showSettings() {
+        settingsWindow.show(settings)
+    }
+
+    /// The engine's command line, for reading and changing the settings.
+    private func engineCLI() -> EngineCLI? {
+        engineURL().map { EngineCLI(executable: $0, environment: engineEnvironment()) }
+    }
+
+    /// Starts the engine afresh so that it reads the changed settings. A
+    /// running task is left to finish first.
+    private func restartEngine() {
+        if taskRunning {
+            restartWhenIdle = true
+            return
+        }
+        restartWhenIdle = false
+        guard let engine, engine.isRunning else {
+            startEngine()
+            return
+        }
+        restarting = true
+        engineReady = false
+        setState("Restarting…")
+        engine.terminate()
+    }
+
+    /// The first time tools are found that the user has not been asked
+    /// about, the settings window opens on them. Nothing is used before the
+    /// user has switched it on there.
+    private func offerToolsOnce() {
+        let key = "toolsOffered"
+        guard !UserDefaults.standard.bool(forKey: key), let cli = engineCLI() else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let listed = cli.run(["tools", "--json"])
+            let text = listed.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tools = Wire.decode(text).map(ToolInfo.list(json:)) ?? []
+            DispatchQueue.main.async {
+                guard !tools.isEmpty, !tools.contains(where: \.inUse), !self.taskRunning else { return }
+                UserDefaults.standard.set(true, forKey: key)
+                self.settings.offeringTools = true
+                self.settingsWindow.show(self.settings, tab: .tools)
+            }
+        }
+    }
+
     // MARK: Engine
 
     /// Where the engine binary is: beside this executable in the app bundle,
@@ -154,8 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// not see variables set in a shell, so API keys can be put there.
     private func engineEnvironment() -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
-        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/clawdive/env")
-        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return environment }
+        guard let text = try? String(contentsOf: envFileURL, encoding: .utf8) else { return environment }
         for line in text.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), let equals = trimmed.firstIndex(of: "=") else { continue }
@@ -177,6 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startEngine() {
         guard let url = engineURL() else {
             setState("Engine not found")
+            setMood(.problem)
             report(problem: "The ClawDive engine was not found.",
                    detail: "Install it with `cargo install`, or set CLAWDIVE_ENGINE to its path.")
             return
@@ -187,6 +319,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.engineReady = false
             self.finishTask()
+            if self.restarting {
+                self.restarting = false
+                self.startEngine()
+                return
+            }
+            self.setMood(.problem)
             if self.stateItem.title.hasPrefix("Engine problem") { return }
             self.setState("Engine stopped (status \(status))")
         }
@@ -195,6 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.engine = engine
         } catch {
             setState("Engine could not start")
+            setMood(.problem)
             report(problem: "The ClawDive engine could not be started.", detail: error.localizedDescription)
         }
     }
@@ -211,7 +350,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             engineReady = true
+            setMood(.idle)
             setState("Ready · \(message["model"] as? String ?? "model unknown")")
+            offerToolsOnce()
             // The shortcut from the config file, `[app] shortcut`.
             if let wire = message["shortcut"] as? JSONObject {
                 if let chosen = Shortcut(wire: wire, layout: layout) {
@@ -225,7 +366,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case "fatal":
             let error = message["error"] as? String ?? "unknown error"
-            setState("Engine problem: see alert")
+            setState("Engine problem: see Settings")
+            setMood(.problem)
             report(problem: "The engine could not start.", detail: error)
 
         case "capture":
@@ -341,14 +483,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         taskRunning = true
+        setMood(.working)
         stopItem.isEnabled = true
         overlay.show("Starting…")
         engine.send(["type": "run", "task": task])
     }
 
     private func finishTask() {
+        let wasRunning = taskRunning
         taskRunning = false
         stopItem.isEnabled = false
+        if wasRunning {
+            setMood(.idle)
+        }
+        if restartWhenIdle {
+            restartEngine()
+        }
     }
 
     @objc private func stopTask() {
