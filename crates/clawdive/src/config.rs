@@ -294,11 +294,19 @@ pub struct ApprovalConfig {
     pub timeout_secs: u64,
     /// The ntfy service, used when `ask` is `remote` or `both`.
     pub ntfy: NtfyConfig,
+    /// Where the record of approval prompts is kept. Empty for the default
+    /// place, `off` to keep none, or a file path.
+    pub audit_log: String,
 }
 
 impl Default for ApprovalConfig {
     fn default() -> Self {
-        ApprovalConfig { ask: AskWhere::Screen, timeout_secs: 300, ntfy: NtfyConfig::default() }
+        ApprovalConfig {
+            ask: AskWhere::Screen,
+            timeout_secs: 300,
+            ntfy: NtfyConfig::default(),
+            audit_log: String::new(),
+        }
     }
 }
 
@@ -576,6 +584,11 @@ typing = "paste"
 ask = "screen"
 # Seconds to wait for an answer from your phone. No answer declines.
 timeout_secs = 300
+# Every approval prompt is recorded: when it was raised, how it was settled,
+# when, and on which channel. Leave empty for the default file
+# (~/Library/Logs/ClawDive/approvals.jsonl on macOS), give a path, or "off".
+# While the record is on, an approval that cannot be written to it is declined.
+audit_log = ""
 
 # Remote prompts go through ntfy (https://ntfy.sh, or a server of your own).
 # Run `clawdive approval new-topic` for a topic, subscribe to it in the ntfy

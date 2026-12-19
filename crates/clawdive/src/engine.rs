@@ -21,7 +21,6 @@
 
 use crate::agent::{Agent, Outcome, RunOptions, Timings};
 use crate::approval::{notify_finished, ApprovalUi};
-use crate::config::AskWhere;
 use crate::config::{Config, Typing};
 use crate::desktop::keymap;
 use crate::desktop::{Desktop, Frame, RawCapture};
@@ -499,26 +498,19 @@ pub fn serve(
                 host.borrow_mut().stop_requested = false;
                 let mut desktop = RemoteDesktop { host: host.clone(), typing: config.agent.typing };
                 let mut screen = RemoteUi { host: host.clone() };
-                // With remote approval on, prompts also or only go to the
-                // user's phone; everything else still goes to the host.
-                let mut phone;
-                let ui: &mut dyn Ui = if config.approval.ask == AskWhere::Screen {
-                    &mut screen
-                } else {
-                    match ApprovalUi::new(&mut screen, &config.approval) {
-                        Ok(wrapped) => {
-                            phone = wrapped;
-                            &mut phone
-                        }
-                        Err(error) => {
-                            let text = format!("remote approval is not available: {error:#}");
-                            host.borrow_mut().send(
-                                json!({"type": "finished", "outcome": "failed", "steps": 0, "text": text}),
-                            );
-                            continue;
-                        }
+                // Every approval prompt goes through the approval interface,
+                // which delivers it to the host, the user's phone or both,
+                // and records it. Everything else still goes to the host.
+                let mut approvals = match ApprovalUi::new(&mut screen, &config.approval, &task) {
+                    Ok(approvals) => approvals,
+                    Err(error) => {
+                        let text = format!("approvals are not available: {error:#}");
+                        host.borrow_mut()
+                            .send(json!({"type": "finished", "outcome": "failed", "steps": 0, "text": text}));
+                        continue;
                     }
                 };
+                let ui: &mut dyn Ui = &mut approvals;
                 let mut agent = Agent::new(model, &mut desktop, ui, config, options.clone());
                 let outcome = agent.run(&task);
                 let message = finished(&outcome, &agent.totals, &agent.timings);

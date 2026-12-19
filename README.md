@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (198 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (204 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -147,6 +147,35 @@ What you should know before turning this on:
 - **The public server has limits.** It allows 250 messages a day and 60 requests per five minutes from one network address. ClawDive uses one message and one connection per prompt, so this is ample on a home connection, but an address shared with many others can run out. A prompt that cannot be sent is declined.
 
 Each prompt carries a random code made for it alone, and only an answer with that code counts. An answer to an earlier prompt, or a stray message on the topic, does nothing.
+
+## Approval log
+
+Every approval prompt is recorded, whichever channel it went to: when it was raised, for which task and action, why, how it was settled, when, and where the answer came from.
+
+```bash
+clawdive approval log
+```
+
+```
+2026-12-19T08:14:02Z  approved      phone     6.4s  press cmd+return  (this shortcut sends or submits in many apps)
+2026-12-19T08:15:40Z  timed_out     -       300.0s  press cmd+delete  (this shortcut deletes things)
+```
+
+The file is `~/Library/Logs/ClawDive/approvals.jsonl`, one JSON object per line, appended and never rewritten. A prompt writes a `requested` line when it is raised and a second line when it is settled, joined by `id`:
+
+```json
+{"event":"requested","id":"5f0c…","at":"2026-12-19T08:14:02Z","task":"reply to Sam","action":"press cmd+return","reason":"this shortcut sends or submits in many apps","note":"Send it","asked_on":["phone","screen"],"timeout_secs":300}
+{"event":"approved","id":"5f0c…","at":"2026-12-19T08:14:08Z","answered_on":"phone","waited_ms":6412}
+```
+
+The second line's `event` is `approved`, `declined`, `timed_out` (nobody answered) or `not_delivered` (the prompt could not be sent and there was no other channel). `answered_on` is `screen`, `phone` or `null`. A `requested` line with no partner means ClawDive was stopped while the prompt was open; `approval log` shows it as `unsettled`.
+
+- **Nothing is approved off the record.** If the log cannot be written, the prompt is not raised and the action is declined.
+- **It records prompts, not every action.** Actions that needed no approval are not in it. For a full record of one run, use `--trace-dir`.
+- **It is not tamper-proof.** The file is readable and writable only by your account (mode 600), but anyone acting as you can edit it. For an audit that has to hold against that, ship the file elsewhere as it grows.
+- **It quotes actions**, text about to be typed included, the same as the prompt did.
+
+To move it, set `audit_log` under `[approval]` to a path, or set `CLAWDIVE_AUDIT_LOG`. `audit_log = "off"` keeps no record.
 
 ## Cost and latency
 

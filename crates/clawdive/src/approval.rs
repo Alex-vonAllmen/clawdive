@@ -26,10 +26,11 @@ use anyhow::{anyhow, Context, Result};
 use clawdive_core::action::{Action, Step};
 use clawdive_core::policy::Reason;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long to wait before listening again after the connection to the
 /// reply topic closes or fails. Public ntfy servers limit how often a client
@@ -274,6 +275,226 @@ impl Drop for RemoteQuestion {
     }
 }
 
+/// Seconds since 1970 as an RFC 3339 timestamp in UTC.
+fn rfc3339_utc(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let second_of_day = seconds.rem_euclid(86_400);
+    // Days to a calendar date (Howard Hinnant's civil-from-days algorithm).
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        second_of_day / 3_600,
+        second_of_day % 3_600 / 60,
+        second_of_day % 60
+    )
+}
+
+fn now_rfc3339() -> String {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+    rfc3339_utc(i64::try_from(seconds).unwrap_or(i64::MAX))
+}
+
+/// Where the approval log is kept, or `None` if it is turned off.
+///
+/// `CLAWDIVE_AUDIT_LOG` overrides the configuration. The value `off` turns
+/// the log off; empty means the default place: `~/Library/Logs/ClawDive` on
+/// macOS, and the XDG state directory elsewhere.
+pub fn audit_log_path(config: &ApprovalConfig) -> Option<PathBuf> {
+    let setting = std::env::var("CLAWDIVE_AUDIT_LOG").unwrap_or_else(|_| config.audit_log.clone());
+    let setting = setting.trim();
+    if setting == "off" {
+        return None;
+    }
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+    if !setting.is_empty() {
+        // A path written by hand in the config file may start at the home
+        // directory.
+        return Some(match (setting.strip_prefix("~/"), &home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => PathBuf::from(setting),
+        });
+    }
+    let home = home?;
+    if cfg!(target_os = "macos") {
+        return Some(home.join("Library/Logs/ClawDive/approvals.jsonl"));
+    }
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home.join(".local/state"), PathBuf::from);
+    Some(state.join("clawdive/approvals.jsonl"))
+}
+
+/// The record of every approval prompt: when it was raised, how it was
+/// settled, when, and over which channel.
+///
+/// One JSON object per line, appended and never rewritten. A prompt gets a
+/// `requested` line when it is raised and a second line when it is settled,
+/// so a prompt that was never answered still shows.
+///
+/// The file is plain and belongs to the user: it records what happened, but
+/// someone with access to the account can edit it.
+pub struct AuditLog {
+    path: Option<PathBuf>,
+}
+
+impl AuditLog {
+    /// A log at `path`, or one that records nothing for `None`.
+    pub fn new(path: Option<PathBuf>) -> AuditLog {
+        AuditLog { path }
+    }
+
+    fn append(&self, record: &Value) -> Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            // The log quotes actions, text to be typed included.
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path).with_context(|| format!("opening {}", path.display()))?;
+        writeln!(file, "{record}").with_context(|| format!("writing {}", path.display()))?;
+        file.sync_data().with_context(|| format!("saving {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Records that a prompt was raised.
+    fn requested(
+        &self,
+        id: &str,
+        task: &str,
+        step: &Step,
+        reason: Reason,
+        channels: &[&str],
+        wait: Duration,
+    ) -> Result<()> {
+        self.append(&json!({
+            "event": "requested",
+            "id": id,
+            "at": now_rfc3339(),
+            "task": task,
+            "action": step.action.describe(),
+            "reason": reason.to_string(),
+            "note": step.note,
+            "asked_on": channels,
+            "timeout_secs": wait.as_secs(),
+        }))
+    }
+
+    /// Records how a prompt was settled.
+    fn settled(&self, id: &str, resolution: &Resolution, waited: Duration) -> Result<()> {
+        self.append(&json!({
+            "event": resolution.outcome,
+            "id": id,
+            "at": now_rfc3339(),
+            "answered_on": resolution.channel,
+            "waited_ms": u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+        }))
+    }
+}
+
+/// One prompt as read back from the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    /// When the prompt was raised.
+    pub requested_at: String,
+    /// `approved`, `declined`, `timed_out`, `not_delivered`, or `unsettled`
+    /// if the log holds no outcome for it.
+    pub outcome: String,
+    /// `screen` or `phone`, if somebody answered.
+    pub answered_on: Option<String>,
+    /// How long the prompt was open, in milliseconds.
+    pub waited_ms: Option<u64>,
+    /// Where the prompt was shown.
+    pub asked_on: Vec<String>,
+    /// The action, as shown to the user.
+    pub action: String,
+    /// Why approval was needed.
+    pub reason: String,
+    /// The task the action belonged to.
+    pub task: String,
+}
+
+/// Reads the log's text into one entry per prompt, oldest first. Lines that
+/// are not valid records are skipped.
+pub fn read_audit_log(text: &str) -> Vec<AuditEntry> {
+    let mut entries: Vec<(String, AuditEntry)> = Vec::new();
+    for line in text.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else { continue };
+        let field = |key: &str| record.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+        let (event, id) = (field("event"), field("id"));
+        if event == "requested" {
+            let asked_on =
+                record.get("asked_on").and_then(Value::as_array).map_or_else(Vec::new, |channels| {
+                    channels.iter().filter_map(Value::as_str).map(str::to_string).collect()
+                });
+            entries.push((
+                id,
+                AuditEntry {
+                    requested_at: field("at"),
+                    outcome: "unsettled".into(),
+                    answered_on: None,
+                    waited_ms: None,
+                    asked_on,
+                    action: field("action"),
+                    reason: field("reason"),
+                    task: field("task"),
+                },
+            ));
+        } else if let Some((_, entry)) = entries.iter_mut().rev().find(|(known, _)| *known == id) {
+            entry.outcome = event;
+            entry.answered_on = record.get("answered_on").and_then(Value::as_str).map(str::to_string);
+            entry.waited_ms = record.get("waited_ms").and_then(Value::as_u64);
+        }
+    }
+    entries.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// One line of `clawdive approval log`.
+pub fn audit_line(entry: &AuditEntry) -> String {
+    let channel = entry.answered_on.as_deref().unwrap_or("-");
+    let waited = entry.waited_ms.map_or_else(|| "-".to_string(), |ms| format!("{:.1}s", ms as f64 / 1000.0));
+    format!(
+        "{}  {:<13} {:<6} {:>7}  {}  ({})",
+        entry.requested_at, entry.outcome, channel, waited, entry.action, entry.reason
+    )
+}
+
+/// How a prompt was settled.
+struct Resolution {
+    approved: bool,
+    /// `approved`, `declined`, `timed_out` or `not_delivered`.
+    outcome: &'static str,
+    /// Where the answer came from.
+    channel: Option<&'static str>,
+}
+
+impl Resolution {
+    fn answered(approved: bool, channel: &'static str) -> Resolution {
+        Resolution {
+            approved,
+            outcome: if approved { "approved" } else { "declined" },
+            channel: Some(channel),
+        }
+    }
+
+    fn unanswered(outcome: &'static str) -> Resolution {
+        Resolution { approved: false, outcome, channel: None }
+    }
+}
+
 /// How a question put to the screen and the phone at once was settled.
 enum Race {
     /// Answered on the screen.
@@ -286,43 +507,48 @@ enum Race {
     PhoneOnly,
 }
 
-/// A user interface that also, or only, asks for approval on the phone.
-/// Everything else goes to the interface it wraps.
+/// The interface every approval prompt goes through. It delivers the prompt
+/// to the screen, the user's phone or both, as configured, and records each
+/// prompt and its outcome in the audit log. Everything else goes straight
+/// to the interface it wraps.
 pub struct ApprovalUi<'a> {
     inner: &'a mut dyn Ui,
-    ntfy: Ntfy,
+    ntfy: Option<Ntfy>,
     ask: AskWhere,
     timeout: Duration,
     detail: Detail,
+    audit: AuditLog,
+    task: String,
 }
 
 impl<'a> ApprovalUi<'a> {
-    /// Wraps `inner`. `config.ask` must not be `screen`; for that, use
-    /// `inner` as it is.
-    pub fn new(inner: &'a mut dyn Ui, config: &ApprovalConfig) -> Result<ApprovalUi<'a>> {
+    /// Wraps `inner` for one task.
+    pub fn new(inner: &'a mut dyn Ui, config: &ApprovalConfig, task: &str) -> Result<ApprovalUi<'a>> {
+        let ntfy = if config.ask == AskWhere::Screen { None } else { Some(Ntfy::new(&config.ntfy)?) };
         Ok(ApprovalUi {
             inner,
-            ntfy: Ntfy::new(&config.ntfy)?,
+            ntfy,
             ask: config.ask,
             timeout: Duration::from_secs(config.timeout_secs),
             detail: config.ntfy.detail,
+            audit: AuditLog::new(audit_log_path(config)),
+            task: task.to_string(),
         })
     }
 
     /// Replaces the ntfy connection. For tests.
     pub fn with_ntfy(mut self, ntfy: Ntfy) -> ApprovalUi<'a> {
-        self.ntfy = ntfy;
+        self.ntfy = Some(ntfy);
         self
     }
-}
 
-impl Ui for ApprovalUi<'_> {
-    fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
-        if self.ask == AskWhere::Screen {
-            return self.inner.confirm(step, reason);
-        }
+    /// Puts the prompt to the configured channels and waits for an answer.
+    fn resolve(&mut self, step: &Step, reason: Reason) -> Resolution {
+        let Some(ntfy) = self.ntfy.as_ref().filter(|_| self.ask != AskWhere::Screen) else {
+            return Resolution::answered(self.inner.confirm(step, reason), "screen");
+        };
         let text = approval_text(step, reason, self.detail);
-        let mut remote = match self.ntfy.ask("ClawDive: allow this action?", &text, self.timeout) {
+        let mut remote = match ntfy.ask("ClawDive: allow this action?", &text, self.timeout) {
             Ok(remote) => remote,
             Err(error) => {
                 self.inner.report(&Report::Info(format!(
@@ -330,7 +556,10 @@ impl Ui for ApprovalUi<'_> {
                 )));
                 // With the screen as a second channel the question can still
                 // be asked there. Without it, nobody can say yes.
-                return self.ask == AskWhere::Both && self.inner.confirm(step, reason);
+                if self.ask == AskWhere::Both {
+                    return Resolution::answered(self.inner.confirm(step, reason), "screen");
+                }
+                return Resolution::unanswered("not_delivered");
             }
         };
         let minutes = self.timeout.as_secs().div_ceil(60);
@@ -362,42 +591,81 @@ impl Ui for ApprovalUi<'_> {
             Race::PhoneOnly
         };
 
-        let answer = match race {
+        let from_phone = match race {
             Race::Screen(answer) => {
                 // Tell the phone, so a stale notification is not acted on.
-                let _ = self.ntfy.notify(
+                let _ = ntfy.notify(
                     "ClawDive: answered on the Mac",
                     if answer { "The action was allowed." } else { "The action was declined." },
                     "information_source",
                 );
-                return answer;
+                return Resolution::answered(answer, "screen");
             }
-            Race::Phone(answer) => answer,
-            Race::TimedOut => {
-                self.inner.report(&Report::Info("no answer in time; the action is declined".into()));
-                return false;
-            }
+            Race::Phone(answer) => Some(answer),
+            Race::TimedOut => None,
             Race::PhoneOnly => loop {
                 if let Some(answer) = remote.poll() {
-                    break answer;
+                    break Some(answer);
                 }
                 if Instant::now() >= deadline {
-                    self.inner.report(&Report::Info("no answer in time; the action is declined".into()));
-                    return false;
+                    break None;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             },
         };
-        let verdict = if answer { "allowed" } else { "declined" };
-        self.inner.report(&Report::Info(format!("{verdict} from your phone")));
-        answer
+        match from_phone {
+            Some(answer) => {
+                let verdict = if answer { "allowed" } else { "declined" };
+                self.inner.report(&Report::Info(format!("{verdict} from your phone")));
+                Resolution::answered(answer, "phone")
+            }
+            None => {
+                self.inner.report(&Report::Info("no answer in time; the action is declined".into()));
+                Resolution::unanswered("timed_out")
+            }
+        }
+    }
+}
+
+impl Ui for ApprovalUi<'_> {
+    fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
+        let channels: &[&str] = match self.ask {
+            AskWhere::Screen => &["screen"],
+            AskWhere::Remote => &["phone"],
+            AskWhere::Both => &["phone", "screen"],
+        };
+        // The log comes first. A prompt that cannot be recorded is not
+        // raised, and an approval that cannot be recorded does not count:
+        // with the log on, nothing is approved off the record.
+        let id = match random_hex(8) {
+            Ok(id) => id,
+            Err(error) => {
+                self.inner.report(&Report::Info(format!("{error:#}; the action is declined")));
+                return false;
+            }
+        };
+        if let Err(error) = self.audit.requested(&id, &self.task, step, reason, channels, self.timeout) {
+            self.inner.report(&Report::Info(format!(
+                "the approval log could not be written, so the action is declined: {error:#}"
+            )));
+            return false;
+        }
+        let started = Instant::now();
+        let resolution = self.resolve(step, reason);
+        if let Err(error) = self.audit.settled(&id, &resolution, started.elapsed()) {
+            self.inner.report(&Report::Info(format!(
+                "the approval log could not be written, so the action is declined: {error:#}"
+            )));
+            return false;
+        }
+        resolution.approved
     }
 
     fn ask(&mut self, question: &str) -> Option<String> {
-        if self.ask != AskWhere::Screen {
+        if let Some(ntfy) = &self.ntfy {
             // ntfy buttons cannot carry a typed answer, so the question can
             // only be announced; it is answered at the Mac or not at all.
-            let _ = self.ntfy.notify("ClawDive has a question", question, "question");
+            let _ = ntfy.notify("ClawDive has a question", question, "question");
         }
         self.inner.ask(question)
     }
@@ -486,6 +754,54 @@ mod tests {
         let click =
             step(Action::Click { at: ModelPoint { x: 1, y: 2 }, button: Button::Left, count: 1 }, None);
         assert!(approval_text(&click, Reason::EveryAction, Detail::Minimal).contains("a click"));
+    }
+
+    #[test]
+    fn timestamps() {
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        // A leap day, and the last second of a year.
+        assert_eq!(rfc3339_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_735_689_599), "2024-12-31T23:59:59Z");
+        assert_eq!(rfc3339_utc(-1), "1969-12-31T23:59:59Z");
+    }
+
+    #[test]
+    fn the_log_pairs_each_prompt_with_its_outcome() {
+        let text = concat!(
+            r#"{"event":"requested","id":"a1","at":"2026-12-19T08:00:00Z","task":"send mail","action":"press cmd+return","reason":"r1","asked_on":["phone","screen"],"timeout_secs":300}"#,
+            "\n",
+            r#"{"event":"requested","id":"b2","at":"2026-12-19T08:05:00Z","task":"tidy","action":"press cmd+delete","reason":"r2","asked_on":["phone"],"timeout_secs":300}"#,
+            "\n",
+            "not json\n",
+            r#"{"event":"approved","id":"a1","at":"2026-12-19T08:00:02Z","answered_on":"phone","waited_ms":1800}"#,
+            "\n",
+            r#"{"event":"timed_out","id":"b2","at":"2026-12-19T08:10:00Z","answered_on":null,"waited_ms":300000}"#,
+            "\n",
+            r#"{"event":"requested","id":"c3","at":"2026-12-19T09:00:00Z","task":"t","action":"click at (1, 2)","reason":"r3","asked_on":["screen"],"timeout_secs":300}"#,
+            "\n",
+            r#"{"event":"approved","id":"zz","at":"2026-12-19T09:00:01Z","answered_on":"screen","waited_ms":5}"#,
+            "\n",
+        );
+        let entries = read_audit_log(text);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].outcome, "approved");
+        assert_eq!(entries[0].answered_on.as_deref(), Some("phone"));
+        assert_eq!(entries[0].waited_ms, Some(1800));
+        assert_eq!(entries[0].asked_on, vec!["phone", "screen"]);
+        assert_eq!(entries[1].outcome, "timed_out");
+        assert_eq!(entries[1].answered_on, None);
+        // Raised but never settled, and an outcome for an unknown id is ignored.
+        assert_eq!(entries[2].outcome, "unsettled");
+
+        assert_eq!(
+            audit_line(&entries[0]),
+            "2026-12-19T08:00:00Z  approved      phone     1.8s  press cmd+return  (r1)"
+        );
+        assert_eq!(
+            audit_line(&entries[2]),
+            "2026-12-19T09:00:00Z  unsettled     -            -  click at (1, 2)  (r3)"
+        );
     }
 
     #[test]

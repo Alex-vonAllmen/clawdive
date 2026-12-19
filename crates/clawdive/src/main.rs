@@ -92,6 +92,15 @@ enum ApprovalCommand {
         #[command(flatten)]
         settings: Settings,
     },
+    /// Show the record of approval prompts: when each was raised, how it
+    /// was settled, on which channel, and how long it took.
+    Log {
+        /// How many of the most recent prompts to show.
+        #[arg(long, default_value_t = 20)]
+        last: usize,
+        #[command(flatten)]
+        settings: Settings,
+    },
 }
 
 /// Flags that choose and adjust the configuration.
@@ -306,18 +315,16 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
         }
     }
 
-    // With remote approval on, prompts also or only go to the user's phone.
-    let mut phone;
-    let ui: &mut dyn Ui = if config.approval.ask == AskWhere::Screen {
-        &mut ui
-    } else {
+    // Every approval prompt goes through the approval interface, which
+    // delivers it to the screen, the user's phone or both, and records it.
+    if config.approval.ask != AskWhere::Screen {
         ui.report(&Report::Info(format!(
             "approval prompts go to your phone through {}",
             config.approval.ntfy.server
         )));
-        phone = ApprovalUi::new(&mut ui, &config.approval)?;
-        &mut phone
-    };
+    }
+    let mut approvals = ApprovalUi::new(&mut ui, &config.approval, task)?;
+    let ui: &mut dyn Ui = &mut approvals;
 
     let options = RunOptions { dry_run: flags.dry_run, trace_dir: flags.trace_dir.clone() };
     let mut agent = Agent::new(model.as_ref(), desktop.as_mut(), ui, config, options);
@@ -412,6 +419,24 @@ fn command_approval(command: &ApprovalCommand) -> Result<ExitCode> {
             eprintln!("3. Run `clawdive approval test`.");
             eprintln!();
             eprintln!("Anyone who knows the topic can approve actions on this Mac. Treat it as a password.");
+            Ok(ExitCode::SUCCESS)
+        }
+        ApprovalCommand::Log { last, settings } => {
+            let config = settings.resolve()?;
+            let Some(path) = approval::audit_log_path(&config.approval) else {
+                eprintln!("the approval log is turned off");
+                return Ok(ExitCode::from(1));
+            };
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+            };
+            let entries = approval::read_audit_log(&text);
+            eprintln!("{} ({} prompts recorded)", path.display(), entries.len());
+            for entry in entries.iter().skip(entries.len().saturating_sub(*last)) {
+                println!("{}", approval::audit_line(entry));
+            }
             Ok(ExitCode::SUCCESS)
         }
         ApprovalCommand::Test { settings } => {

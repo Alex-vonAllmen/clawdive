@@ -293,6 +293,9 @@ fn clawdive() -> Command {
     command.env("XDG_CONFIG_HOME", std::env::temp_dir().join("clawdive-test-no-config"));
     command.env_remove("CLAWDIVE_CONFIG");
     command.env("CLAWDIVE_MOCK_DESKTOP", "1");
+    // Tests that are not about the approval log keep it off, so nothing is
+    // written to the developer's own log.
+    command.env("CLAWDIVE_AUDIT_LOG", "off");
     command
 }
 
@@ -452,7 +455,12 @@ struct EngineHost {
 
 impl EngineHost {
     fn start(extra_args: &[&str]) -> EngineHost {
+        EngineHost::start_with(extra_args, &[])
+    }
+
+    fn start_with(extra_args: &[&str], environment: &[(&str, &std::path::Path)]) -> EngineHost {
         let mut child = clawdive()
+            .envs(environment.iter().copied())
             .arg("engine")
             .args(extra_args)
             .stdin(std::process::Stdio::piped())
@@ -811,6 +819,7 @@ impl FakeNtfy {
             ask,
             timeout_secs,
             ntfy: NtfyConfig { server: self.address.clone(), topic: TOPIC.into(), ..NtfyConfig::default() },
+            audit_log: "off".into(),
         }
     }
 
@@ -898,7 +907,7 @@ fn send_step() -> Step {
 /// Puts one approval question through `ApprovalUi` and returns the answer.
 fn approve(ntfy: &FakeNtfy, config: &ApprovalConfig, screen: &mut ScreenUi) -> bool {
     let fast = Ntfy::new(&config.ntfy).unwrap().with_reconnect_delay(Duration::from_millis(20));
-    let mut ui = ApprovalUi::new(screen, config).unwrap().with_ntfy(fast);
+    let mut ui = ApprovalUi::new(screen, config, "answer Sam").unwrap().with_ntfy(fast);
     let _ = ntfy;
     ui.confirm(&send_step(), Reason::DeclaredByModel)
 }
@@ -982,10 +991,11 @@ fn an_unreachable_server_declines_or_falls_back_to_the_screen() {
             topic: TOPIC.into(),
             ..NtfyConfig::default()
         },
+        audit_log: "off".into(),
     };
     // Phone only: nobody can say yes.
     let mut screen = ScreenUi::new(Screen::Blocking(true));
-    let mut ui = ApprovalUi::new(&mut screen, &unreachable).unwrap();
+    let mut ui = ApprovalUi::new(&mut screen, &unreachable, "answer Sam").unwrap();
     assert!(!ui.confirm(&send_step(), Reason::DeclaredByModel));
     assert_eq!(screen.blocking_confirms, 0);
     assert!(screen.infos.iter().any(|info| info.contains("could not send the approval request")));
@@ -993,7 +1003,7 @@ fn an_unreachable_server_declines_or_falls_back_to_the_screen() {
     // Phone and screen: the screen can still be asked.
     let both = ApprovalConfig { ask: AskWhere::Both, ..unreachable };
     let mut screen = ScreenUi::new(Screen::Blocking(true));
-    let mut ui = ApprovalUi::new(&mut screen, &both).unwrap();
+    let mut ui = ApprovalUi::new(&mut screen, &both, "answer Sam").unwrap();
     assert!(ui.confirm(&send_step(), Reason::DeclaredByModel));
     assert_eq!(screen.blocking_confirms, 1);
 }
@@ -1171,4 +1181,240 @@ fn binary_refuses_remote_approval_without_a_secret_topic() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("remote approval needs a topic"));
+}
+
+/// The records in an approval log, one per line.
+fn audit_records(path: &std::path::Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
+        .collect()
+}
+
+fn is_rfc3339_utc(value: &Value) -> bool {
+    let text = value.as_str().unwrap_or_default();
+    let bytes = text.as_bytes();
+    bytes.len() == 20
+        && text.ends_with('Z')
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+}
+
+#[test]
+fn the_log_says_when_each_prompt_was_raised_and_how_and_where_it_was_settled() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("logs/approvals.jsonl");
+    let logged =
+        |config: ApprovalConfig| ApprovalConfig { audit_log: path.to_str().unwrap().into(), ..config };
+
+    // Allowed on the phone.
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    assert!(approve(
+        &ntfy,
+        &logged(ntfy.config(AskWhere::Remote, 5)),
+        &mut ScreenUi::new(Screen::Blocking(false))
+    ));
+    // Denied on the phone.
+    let ntfy = FakeNtfy::start(Phone::Deny);
+    assert!(!approve(
+        &ntfy,
+        &logged(ntfy.config(AskWhere::Remote, 5)),
+        &mut ScreenUi::new(Screen::Blocking(true))
+    ));
+    // Asked on both, answered at the Mac.
+    let ntfy = FakeNtfy::start(Phone::Silent);
+    assert!(approve(
+        &ntfy,
+        &logged(ntfy.config(AskWhere::Both, 5)),
+        &mut ScreenUi::new(Screen::Answers(true))
+    ));
+    // Nobody answers.
+    let ntfy = FakeNtfy::start(Phone::Silent);
+    assert!(!approve(
+        &ntfy,
+        &logged(ntfy.config(AskWhere::Remote, 1)),
+        &mut ScreenUi::new(Screen::Blocking(true))
+    ));
+    // The screen alone: no ntfy server is involved at all.
+    let screen_only = logged(ApprovalConfig { ask: AskWhere::Screen, ..ApprovalConfig::default() });
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    let mut ui = ApprovalUi::new(&mut screen, &screen_only, "answer Sam").unwrap();
+    assert!(ui.confirm(&send_step(), Reason::SendShortcut));
+    // The phone cannot be reached and there is no second channel.
+    let unreachable = logged(ApprovalConfig {
+        ask: AskWhere::Remote,
+        timeout_secs: 2,
+        ntfy: NtfyConfig {
+            server: "http://127.0.0.1:9".into(),
+            topic: TOPIC.into(),
+            ..NtfyConfig::default()
+        },
+        audit_log: String::new(),
+    });
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    let mut ui = ApprovalUi::new(&mut screen, &unreachable, "answer Sam").unwrap();
+    assert!(!ui.confirm(&send_step(), Reason::DeclaredByModel));
+
+    // Two records per prompt, in order: raised, then settled.
+    let records = audit_records(&path);
+    assert_eq!(records.len(), 12, "{records:?}");
+    let expected = [
+        (json!(["phone"]), "approved", json!("phone")),
+        (json!(["phone"]), "declined", json!("phone")),
+        (json!(["phone", "screen"]), "approved", json!("screen")),
+        (json!(["phone"]), "timed_out", Value::Null),
+        (json!(["screen"]), "approved", json!("screen")),
+        (json!(["phone"]), "not_delivered", Value::Null),
+    ];
+    let mut ids = std::collections::HashSet::new();
+    for (pair, (asked_on, outcome, answered_on)) in records.chunks(2).zip(expected) {
+        let (requested, settled) = (&pair[0], &pair[1]);
+        assert_eq!(requested["event"], "requested");
+        assert_eq!(requested["asked_on"], asked_on);
+        assert_eq!(requested["task"], "answer Sam");
+        assert_eq!(requested["action"], "type \"the launch codes\"");
+        assert_eq!(requested["note"], "Reply to Sam");
+        assert!(requested["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+        assert!(is_rfc3339_utc(&requested["at"]), "{requested}");
+
+        assert_eq!(settled["event"], outcome, "{settled}");
+        assert_eq!(settled["answered_on"], answered_on, "{settled}");
+        assert_eq!(settled["id"], requested["id"]);
+        assert!(is_rfc3339_utc(&settled["at"]), "{settled}");
+        assert!(settled["waited_ms"].is_u64());
+        assert!(ids.insert(requested["id"].as_str().unwrap().to_string()), "ids repeat");
+    }
+    assert_eq!(records[6]["timeout_secs"], 1);
+    assert!(records[7]["waited_ms"].as_u64().unwrap() >= 1000);
+
+    // The log quotes what was to be typed, so only its owner may read it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn nothing_is_approved_off_the_record() {
+    // The log's directory cannot be made, because a file is in the way.
+    let directory = tempfile::tempdir().unwrap();
+    let blocker = directory.path().join("blocker");
+    std::fs::write(&blocker, "").unwrap();
+    let config = ApprovalConfig {
+        audit_log: blocker.join("approvals.jsonl").to_str().unwrap().into(),
+        ..ApprovalConfig::default()
+    };
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    let mut ui = ApprovalUi::new(&mut screen, &config, "answer Sam").unwrap();
+    assert!(!ui.confirm(&send_step(), Reason::DeclaredByModel));
+    // The user was not even asked, and was told why.
+    assert_eq!(screen.blocking_confirms, 0);
+    assert!(
+        screen.infos.iter().any(|info| info.contains("approval log could not be written")),
+        "{:?}",
+        screen.infos
+    );
+
+    // With the log turned off, the same prompt goes through.
+    let config = ApprovalConfig { audit_log: "off".into(), ..ApprovalConfig::default() };
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    let mut ui = ApprovalUi::new(&mut screen, &config, "answer Sam").unwrap();
+    assert!(ui.confirm(&send_step(), Reason::DeclaredByModel));
+}
+
+#[test]
+fn binary_logs_phone_approvals_and_shows_the_log() {
+    let (model, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+delete", "note": "Delete the file"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Finished the job."}]))),
+    ]);
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    let directory = tempfile::tempdir().unwrap();
+    let config = approval_config_file(directory.path(), &model, &ntfy, "remote");
+    let log = directory.path().join("approvals.jsonl");
+    let output = clawdive()
+        .env("CLAWDIVE_AUDIT_LOG", &log)
+        .args(["run", "delete the old report", "--config"])
+        .arg(&config)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+
+    let records = audit_records(&log);
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0]["event"], "requested");
+    assert_eq!(records[0]["task"], "delete the old report");
+    assert_eq!(records[0]["action"], "press cmd+delete");
+    assert_eq!(records[0]["asked_on"], json!(["phone"]));
+    assert_eq!(records[0]["timeout_secs"], 20);
+    assert_eq!(records[1]["event"], "approved");
+    assert_eq!(records[1]["answered_on"], "phone");
+
+    // `approval log` reads it back, one line per prompt.
+    let output = clawdive()
+        .env("CLAWDIVE_AUDIT_LOG", &log)
+        .args(["approval", "log", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    assert!(lines[0].starts_with(records[0]["at"].as_str().unwrap()), "{stdout}");
+    for part in ["approved", "phone", "press cmd+delete"] {
+        assert!(lines[0].contains(part), "{stdout}");
+    }
+    assert!(String::from_utf8_lossy(&output.stderr).contains("1 prompts recorded"));
+
+    // Turned off, there is nothing to show, and that is said.
+    let output = clawdive().args(["approval", "log", "--config"]).arg(&config).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("turned off"));
+}
+
+#[test]
+fn prompts_answered_on_the_screen_are_logged_too() {
+    // The command line, with nobody at the terminal: declined on the screen.
+    let (model, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+return", "note": "Send it"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Not sent."}]))),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("approvals.jsonl");
+    let output = clawdive()
+        .env("CLAWDIVE_AUDIT_LOG", &log)
+        .args(["run", "send the mail", "--base-url", &model, "--model", "fake", "--confirm-ui", "terminal"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let records = audit_records(&log);
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0]["asked_on"], json!(["screen"]));
+    assert_eq!(records[0]["reason"], "this shortcut sends or submits in many apps");
+    assert_eq!(records[1]["event"], "declined");
+    assert_eq!(records[1]["answered_on"], "screen");
+
+    // The app: its user allows the action in the host's own prompt.
+    let (model, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+return", "note": "Send it"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Sent."}]))),
+    ]);
+    let log = directory.path().join("engine.jsonl");
+    let mut host =
+        EngineHost::start_with(&["--base-url", &model, "--model", "fake"], &[("CLAWDIVE_AUDIT_LOG", &log)]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished = host.run("send the mail", cooperative(true));
+    assert_eq!(finished["outcome"], "done");
+    let records = audit_records(&log);
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0]["task"], "send the mail");
+    assert_eq!(records[1]["event"], "approved");
+    assert_eq!(records[1]["answered_on"], "screen");
 }
