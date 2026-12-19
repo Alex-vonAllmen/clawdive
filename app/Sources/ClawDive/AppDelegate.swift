@@ -351,6 +351,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             engineReady = true
+            // What this app can answer beyond the basic requests: what
+            // control is at a screen position.
+            engine.send(["type": "hello", "can": ["inspect"]])
             setMood(.idle)
             setState("Ready · \(message["model"] as? String ?? "model unknown")")
             offerToolsOnce()
@@ -397,6 +400,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     engine.reply(to: message, ["ok": true])
                 } catch {
                     engine.reply(to: message, ["ok": false, "error": error.localizedDescription])
+                }
+            }
+
+        case "inspect":
+            // Read only: what is under a position the engine is about to
+            // click. Off the main thread, because the app that owns the
+            // control may take a moment to answer.
+            guard let x = (message["x"] as? NSNumber)?.intValue, let y = (message["y"] as? NSNumber)?.intValue else {
+                engine.reply(to: message, ["ok": false, "error": "the request has no position"])
+                return
+            }
+            inputQueue.async {
+                if let control = ControlInspector.control(atX: x, y: y) {
+                    engine.reply(to: message, ["ok": true, "role": control.role, "label": control.label])
+                } else {
+                    engine.reply(to: message, ["ok": false, "error": "nothing readable at that position"])
                 }
             }
 

@@ -418,4 +418,48 @@ final class ShortcutTextTests: XCTestCase {
             ShortcutText.config(held: [.control, .shift], keyCode: 43, characters: keys[43].map { String($0) }),
             "ctrl+shift+comma")
     }
+
+    // MARK: What a click lands on
+
+    func testTheTextInsideAButtonIsReportedAsTheButton() {
+        // A web page's Send button: the pointer is on the text inside it.
+        let chain = [
+            ControlInfo(role: "AXStaticText", label: "Send"),
+            ControlInfo(role: "AXGroup", label: ""),
+            ControlInfo(role: "AXButton", label: ""),
+            ControlInfo(role: "AXWebArea", label: "Inbox"),
+        ]
+        XCTAssertEqual(ControlInspector.pick(from: chain), ControlInfo(role: "AXButton", label: "Send"))
+        // A button with a label of its own keeps it.
+        let named = [ControlInfo(role: "AXImage", label: "paper plane"), ControlInfo(role: "AXButton", label: "Send")]
+        XCTAssertEqual(ControlInspector.pick(from: named), ControlInfo(role: "AXButton", label: "Send"))
+        // The pointer on the button itself.
+        XCTAssertEqual(
+            ControlInspector.pick(from: [ControlInfo(role: "AXLink", label: "Delete account")]),
+            ControlInfo(role: "AXLink", label: "Delete account"))
+    }
+
+    func testTextThatIsNotInAButtonIsReportedAsWhatItIs() {
+        // A message that says "Send" is not a button: the engine is told
+        // it is text, and does not ask about a click on it.
+        let chain = [
+            ControlInfo(role: "AXStaticText", label: "Send me the report"),
+            ControlInfo(role: "AXGroup", label: ""),
+            ControlInfo(role: "AXWebArea", label: ""),
+        ]
+        XCTAssertEqual(ControlInspector.pick(from: chain), ControlInfo(role: "AXStaticText", label: "Send me the report"))
+        XCTAssertNil(ControlInspector.pick(from: [ControlInfo]()))
+    }
+
+    func testTheSearchForAButtonStopsAfterAFewLevels() {
+        // A button far above the pointer is the window's business, not
+        // this click's. The chain is not followed past the limit either.
+        var asked = 0
+        let endless = sequence(first: 0) { $0 + 1 }.lazy.map { level -> ControlInfo in
+            asked += 1
+            return ControlInfo(role: level == 7 ? "AXButton" : "AXGroup", label: level == 0 ? "Delete" : "")
+        }
+        XCTAssertEqual(ControlInspector.pick(from: endless), ControlInfo(role: "AXGroup", label: "Delete"))
+        XCTAssertLessThanOrEqual(asked, ControlInspector.levels)
+    }
 }

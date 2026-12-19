@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (283 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (297 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -446,11 +446,14 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 - is a shortcut that deletes, sends or logs out (⌘⌫, ⌘↩, ⇧⌘Q and similar),
 - types text containing a line break, which submits in many apps (a single web address followed by Return is let through: that is how a page is loaded from the address bar),
 - types text that looks like a destructive or privileged shell command,
+- clicks a button, link or menu item whose label says that it sends, pays, deletes or publishes, whatever the model said about the click (see below),
 - runs a command-line tool, unless the command matches a pattern you marked as safe for that tool.
 
 `confirm = "always"` asks before every action. `confirm = "never"` turns approval off.
 
-**The limit of that:** approval depends on recognising a consequential action. A model that clicks a Send button without marking the click is not caught. The fixed rules catch keyboard paths, not every mouse path. Use `confirm = "always"` for anything you care about, and watch the run.
+**What a click lands on.** Before a click, ClawDive asks macOS what is under the pointer, through the accessibility interface. If it is a button, link or menu item labelled Send, Delete, Pay, Buy, Submit, Publish, Place order and the like (English, German and the common French, Italian and Spanish words), the click is asked about and the prompt names it: `click at (690, 445), on the button "Send"`. This does not depend on the model marking the click. Add words of your own with `label_words` under `[agent]`, for example `["check out", "freigeben"]`; `label_check = false` turns the check off.
+
+**The limit of that:** approval depends on recognising a consequential action. The label check narrows the gap for clicks and does not close it: a control that an app draws itself has no label, a label can be in a language the list does not cover, and an icon or a plain "OK" says nothing about what it does. Use `confirm = "always"` for anything you care about, and watch the run.
 
 **Stopping a run.** Move the pointer into the top-left corner of the screen, or press Ctrl-C in the terminal. The corner is checked before each action.
 
@@ -470,6 +473,7 @@ The safety-critical logic lives in `clawdive-core`, a crate with no I/O and no `
 | In `always` mode every desktop action needs a yes | All risks and answers |
 | A no is never overridden; the gate never asks twice | All inputs |
 | The token that the desktop layer requires is issued only by the gate, after exactly one prompt when one is due | All clicks, moves, drags and scrolls |
+| A click on a control that the desktop calls consequential is asked about, whatever the model declared, and runs only after a yes (outside `never` mode) | All clicks, modes, declarations and answers |
 | A mapped coordinate is always on the screen | Every coordinate and every image and screen size |
 | Coordinate mapping cannot overflow or panic | All inputs |
 | A run never takes more steps than its budget | All budgets |
@@ -482,7 +486,7 @@ The desktop layer can only execute an `Approved` token, and only the gate can co
 
 What the proofs do **not** cover:
 
-- Whether an action is *classified* as consequential. That is a heuristic (see Safety).
+- Whether an action is *classified* as consequential. That is a heuristic (see Safety). For a click the proof starts from "the desktop says this control is consequential"; reading the label from macOS and matching it against the word list are tested, not proved.
 - String handling: JSON extraction, key names, shell patterns and the matching of a command against the patterns you marked safe are covered by unit and property tests, not proofs.
 - That the gate applies its rule to an action carrying text (typing, key presses, commands) is tested, not proved; the token proofs cover the pointer actions.
 - The macOS layer, the HTTP clients and the agent loop, which are tested but not proved.
@@ -508,7 +512,7 @@ See [ROADMAP.md](ROADMAP.md) for the intended end state, what comes next and wha
 
 - No voice input. Tasks are typed.
 - The graphical app is a first preview with one hands-on session behind it (see above). The command-line tool is the better-tested path.
-- Screenshots only. It does not read the accessibility tree, so it sees what a person sees and nothing more.
+- The model works from screenshots only. The accessibility interface is used for one thing, the label under a click, and what it returns is not sent to the model.
 - Main display only.
 - Replies are not streamed, and each model call carries a full screenshot. This is slower than a real-time agent that streams video and audio; the timing line after each run shows where the seconds go.
 

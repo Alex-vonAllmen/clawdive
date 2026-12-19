@@ -8,6 +8,7 @@ use clawdive::llm::pricing::{CallUsage, Cost, Tokens};
 use clawdive::llm::{AssistantTurn, LlmError, Model, Part, Request, ToolCall, Turn};
 use clawdive::ui::{Report, Ui};
 use clawdive_core::action::{Action, Button, ModelPoint, Step};
+use clawdive_core::control::Control;
 use clawdive_core::geometry::{ScreenPoint, Size};
 use clawdive_core::policy::Reason;
 use serde_json::{json, Value};
@@ -64,6 +65,8 @@ struct ScriptedUi {
     confirm_answers: VecDeque<bool>,
     ask_answers: VecDeque<Option<String>>,
     confirmations: Vec<(String, Reason)>,
+    /// The action as each prompt showed it.
+    prompts: Vec<String>,
     questions: Vec<String>,
     reports: Vec<Report>,
 }
@@ -71,6 +74,7 @@ struct ScriptedUi {
 impl Ui for ScriptedUi {
     fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
         self.confirmations.push((step.action.describe(), reason));
+        self.prompts.push(step.describe_for_approval(2000));
         self.confirm_answers.pop_front().expect("unexpected confirmation prompt")
     }
 
@@ -1416,4 +1420,140 @@ fn a_fixed_pause_and_a_dry_run_take_no_extra_looks() {
     let options = RunOptions { dry_run: true, ..RunOptions::default() };
     Agent::new(&model, &mut desktop, &mut ui, &config, options).run("type it");
     assert_eq!(desktop.captures(), 2);
+}
+
+// --- What a click lands on ----------------------------------------------------
+
+/// A mock desktop with a few controls on it. The mock's screen is 1512x982
+/// points and the model's image 1552x1008, so the model's (690, 445) is the
+/// middle of the Send button.
+fn desktop_with_controls() -> MockDesktop {
+    let control = |role: &str, label: &str| Control { role: role.into(), label: label.into() };
+    let mut desktop = MockDesktop::new();
+    desktop.controls = vec![
+        ((700, 450, 120, 80), control("AXButton", "Send")),
+        ((100, 100, 100, 50), control("AXButton", "Cancel")),
+        ((100, 300, 400, 50), control("AXTextField", "Send me the report")),
+        ((100, 600, 100, 50), control("AXButton", "Archive")),
+    ];
+    desktop
+}
+
+fn click_then_done(x: i64, y: i64) -> ScriptedModel {
+    ScriptedModel::new(vec![
+        call(json!({"action": "click", "x": x, "y": y, "note": "Next step"})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ])
+}
+
+#[test]
+fn a_click_on_a_send_button_is_asked_about_whatever_the_model_said() {
+    // The model did not mark the click as consequential. Approved: it runs.
+    let model = click_then_done(690, 445);
+    let mut desktop = desktop_with_controls();
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(matches!(outcome, Outcome::Done { .. }));
+    assert_eq!(ui.confirmations, vec![("click at (690, 445)".to_string(), Reason::Control)]);
+    // The prompt says what is there, which the coordinates alone do not.
+    assert_eq!(ui.prompts, vec!["click at (690, 445), on the button \"Send\"".to_string()]);
+    assert_eq!(desktop.performed().len(), 1);
+    // The desktop was asked about the very point the click goes to, before
+    // the click.
+    let clicked = desktop.events.iter().find_map(|event| match event {
+        Event::Perform { points, .. } => points.first().copied(),
+        _ => None,
+    });
+    assert_eq!(desktop.inspected, vec![clicked.unwrap()]);
+
+    // Declined: nothing is clicked and the model is told.
+    let model = click_then_done(690, 445);
+    let mut desktop = desktop_with_controls();
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(matches!(outcome, Outcome::Done { .. }));
+    assert!(desktop.performed().is_empty());
+    match model.turn(1, 2) {
+        Turn::ToolResults { results, .. } => assert!(results[0].text.contains("declined"), "{results:?}"),
+        other => panic!("expected tool results, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_click_on_anything_else_is_not_asked_about() {
+    // A Cancel button, a text field whose text mentions sending, and a
+    // place where the desktop knows of no control.
+    for (x, y) in [(136, 113), (272, 295), (1200, 800)] {
+        let model = click_then_done(x, y);
+        let mut desktop = desktop_with_controls();
+        let mut ui = ScriptedUi::default();
+        run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+        assert!(ui.confirmations.is_empty(), "({x}, {y})");
+        assert_eq!(desktop.performed().len(), 1, "({x}, {y})");
+        assert_eq!(desktop.inspected.len(), 1, "({x}, {y})");
+    }
+
+    // Only clicks are looked up: a scroll or a move over the Send button
+    // presses nothing.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "scroll", "x": 690, "y": 445, "dy": 3})),
+        call(json!({"action": "move", "x": 690, "y": 445})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = desktop_with_controls();
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(ui.confirmations.is_empty());
+    assert!(desktop.inspected.is_empty());
+    assert_eq!(desktop.performed().len(), 2);
+}
+
+#[test]
+fn the_model_s_own_flag_and_the_label_do_not_ask_twice() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "x": 690, "y": 445, "consequential": true})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = desktop_with_controls();
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(ui.confirmations, vec![("click at (690, 445)".to_string(), Reason::DeclaredByModel)]);
+    assert_eq!(ui.prompts, vec!["click at (690, 445), on the button \"Send\"".to_string()]);
+}
+
+#[test]
+fn the_label_check_can_be_turned_off_and_is_skipped_when_nobody_is_asked() {
+    let mut off = config();
+    off.agent.label_check = false;
+    let mut never = config();
+    never.agent.confirm = Confirm::Never;
+    for config in [off, never] {
+        let model = click_then_done(690, 445);
+        let mut desktop = desktop_with_controls();
+        let mut ui = ScriptedUi::default();
+        run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+        assert!(ui.confirmations.is_empty());
+        assert!(desktop.inspected.is_empty());
+        assert_eq!(desktop.performed().len(), 1);
+    }
+}
+
+#[test]
+fn the_user_s_own_words_are_asked_about_too() {
+    // "Archive" is not on the built-in list.
+    let model = click_then_done(136, 567);
+    let mut desktop = desktop_with_controls();
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(ui.confirmations.is_empty());
+
+    let mut config = config();
+    config.agent.label_words = vec!["archive".into()];
+    config.validate().unwrap();
+    let model = click_then_done(136, 567);
+    let mut desktop = desktop_with_controls();
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(ui.confirmations, vec![("click at (136, 567)".to_string(), Reason::Control)]);
+    assert_eq!(ui.prompts, vec!["click at (136, 567), on the button \"Archive\"".to_string()]);
 }

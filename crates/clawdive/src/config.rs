@@ -231,6 +231,12 @@ pub struct AgentConfig {
     pub stop_corner: bool,
     /// How text is entered.
     pub typing: Typing,
+    /// Before a click, read the label of the button or link under the
+    /// pointer and ask if it says that it sends, pays, deletes or publishes.
+    pub label_check: bool,
+    /// The user's own words that make a button or link one to ask about, on
+    /// top of the built-in list.
+    pub label_words: Vec<String>,
 }
 
 impl Default for AgentConfig {
@@ -241,6 +247,8 @@ impl Default for AgentConfig {
             confirm_ui: if cfg!(target_os = "macos") { ConfirmUi::Dialog } else { ConfirmUi::Terminal },
             stop_corner: true,
             typing: Typing::Paste,
+            label_check: true,
+            label_words: Vec::new(),
         }
     }
 }
@@ -628,6 +636,15 @@ impl Config {
         if !(1..=100).contains(&self.screen.jpeg_quality) {
             bail!("screen.jpeg_quality must be between 1 and 100");
         }
+        if self.agent.label_words.len() > 200 {
+            bail!("agent.label_words takes at most 200 entries");
+        }
+        for word in &self.agent.label_words {
+            let letters = word.chars().filter(|c| c.is_alphanumeric()).count();
+            if letters == 0 || word.chars().count() > 60 {
+                bail!("agent.label_words: {word:?} must hold letters or digits, 60 characters at most");
+            }
+        }
         if self.screen.settle_max_ms > 60_000 || self.screen.settle_min_ms > self.screen.settle_max_ms {
             bail!("screen.settle_max_ms must be at most 60000 and not below screen.settle_min_ms");
         }
@@ -799,6 +816,13 @@ stop_corner = true
 # autocorrect, but it replaces the clipboard for a moment (plain text is put
 # back; a copied image or file is lost). "keys" types key by key instead.
 typing = "paste"
+# Before a click, read the label of the button or link under the pointer and
+# ask first if it says that it sends, pays, deletes or publishes, whatever
+# the model said about the click. Needs the Accessibility permission.
+label_check = true
+# Your own words to ask about, on top of the built-in list, e.g.
+# ["check out", "freigeben"].
+label_words = []
 
 [approval]
 # Where approval prompts go. "screen": this Mac only. "remote": your phone

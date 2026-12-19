@@ -74,7 +74,7 @@ pub fn approval_text(step: &Step, reason: Reason, detail: Detail) -> String {
             let note =
                 step.note.as_deref().map(|note| format!("\n\nThe model says: {note}")).unwrap_or_default();
             // A notification has less room than a dialog.
-            format!("{}\n\nAsked because {reason}.{note}", step.action.describe_for_approval(1000))
+            format!("{}\n\nAsked because {reason}.{note}", step.describe_for_approval(1000))
         }
         Detail::Minimal => {
             format!("ClawDive wants to do {}.\n\nAsked because {reason}.", kind_of(&step.action))
@@ -403,7 +403,7 @@ impl AuditLog {
             "at": now_rfc3339(),
             "task": task,
             // What the prompt on the screen showed.
-            "action": step.action.describe_for_approval(crate::ui::PROMPT_TEXT_CHARS),
+            "action": step.describe_for_approval(crate::ui::PROMPT_TEXT_CHARS),
             "reason": reason.to_string(),
             "note": step.note,
             "asked_on": channels,
@@ -761,7 +761,7 @@ mod tests {
     use clawdive_core::action::{Button, ModelPoint};
 
     fn step(action: Action, note: Option<&str>) -> Step {
-        Step { action, declared_consequential: false, note: note.map(str::to_string) }
+        Step { action, declared_consequential: false, note: note.map(str::to_string), lands_on: None }
     }
 
     #[test]

@@ -17,7 +17,7 @@ use clawdive_core::batch::{self, Held, Kind};
 use clawdive_core::budget::Budget;
 use clawdive_core::extract;
 use clawdive_core::geometry::{in_stop_corner, CoordSpace, ScreenPoint};
-use clawdive_core::policy::{authorize, authorize_in, Authorization, ConfirmMode};
+use clawdive_core::policy::{authorize_in, Authorization, ConfirmMode, Facts};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -592,13 +592,14 @@ impl<'a> Agent<'a> {
                         let ui = &mut *self.ui;
                         let mut asked = false;
                         let mut user_time = Duration::ZERO;
-                        let authorization = authorize_in(mode, step.clone(), marked_safe, |step, reason| {
-                            asked = true;
-                            let prompted = Instant::now();
-                            let answer = ui.confirm(step, reason);
-                            user_time += prompted.elapsed();
-                            answer
-                        });
+                        let authorization =
+                            authorize_in(mode, step.clone(), Facts::command(marked_safe), |step, reason| {
+                                asked = true;
+                                let prompted = Instant::now();
+                                let answer = ui.confirm(step, reason);
+                                user_time += prompted.elapsed();
+                                answer
+                            });
                         self.timings.user += user_time;
                         let approved = match authorization {
                             Authorization::Declined(_) => {
@@ -878,13 +879,36 @@ impl<'a> Agent<'a> {
                             }
                         }
 
+                        // What the desktop says a click lands on. A button
+                        // or link whose label says that it sends, pays,
+                        // deletes or publishes is asked about, whatever the
+                        // model said. With confirmation off nobody is asked,
+                        // so nothing is looked up.
+                        let mut asked_step = step.clone();
+                        let mut facts = Facts::default();
+                        if let Action::Click { at, .. } = &step.action {
+                            if mode != ConfirmMode::Never && self.config.agent.label_check {
+                                let looking = Instant::now();
+                                let control = self.desktop.control_at(frame.to_screen(*at));
+                                self.timings.action += looking.elapsed();
+                                let word = control.as_ref().and_then(|control| {
+                                    control.consequential_word(&self.config.agent.label_words)
+                                });
+                                if let (Some(control), Some(word)) = (&control, word) {
+                                    facts = Facts::click(true);
+                                    asked_step.lands_on = Some(control.describe());
+                                    self.trace(&format!("{number}\ton {} ({word:?})", control.describe()));
+                                }
+                            }
+                        }
+
                         // Every action of a batch passes the gate on its own.
                         let desktop = &mut *self.desktop;
                         let ui = &mut *self.ui;
                         let mut front: Option<String> = None;
                         let mut asked = false;
                         let mut user_time = Duration::ZERO;
-                        let authorization = authorize(mode, step.clone(), |step, reason| {
+                        let authorization = authorize_in(mode, asked_step, facts, |step, reason| {
                             asked = true;
                             front = desktop.frontmost();
                             let prompted = Instant::now();

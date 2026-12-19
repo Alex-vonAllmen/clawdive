@@ -8,6 +8,7 @@
 //! * [`batch`]: how much of a multi-action call may run on one screenshot.
 //! * [`policy`]: which actions need a human's approval, and the only way to
 //!   obtain an [`policy::Approved`] token that the platform layer will execute.
+//! * [`control`]: which buttons and links are asked about by their label.
 //! * [`geometry`]: screenshot sizing and model-to-screen coordinate mapping.
 //! * [`keys`]: key-combination parsing.
 //! * [`extract`]: pulling a JSON object out of free-form model text.
@@ -22,6 +23,7 @@
 pub mod action;
 pub mod batch;
 pub mod budget;
+pub mod control;
 pub mod extract;
 pub mod geometry;
 pub mod keys;

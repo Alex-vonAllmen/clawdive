@@ -291,7 +291,7 @@ impl Ui for Tracker<'_> {
             let mut progress = lock(&self.progress);
             progress.asked += 1;
             let mut waiting = json!({
-                "action": step.action.describe(),
+                "action": step.describe(),
                 "reason": reason.to_string(),
                 "asked_on": self.asked_on,
             });
@@ -308,7 +308,7 @@ impl Ui for Tracker<'_> {
         eprintln!(
             "clawdive: waiting for approval {}: {} ({reason})",
             where_asked(&self.asked_on),
-            step.action.describe()
+            step.describe()
         );
         let _ = self.events.send(Event::Job);
         let approved = self.inner.confirm(step, reason);

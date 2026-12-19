@@ -11,12 +11,13 @@ use super::{Desktop, Frame, RawCapture};
 use crate::config::Typing;
 use anyhow::{anyhow, bail, Context, Result};
 use clawdive_core::action::{Action, Button};
+use clawdive_core::control::Control;
 use clawdive_core::geometry::{ScreenPoint, Size};
 use clawdive_core::keys::{Key, KeyCombo, Modifiers};
 use clawdive_core::policy::Approved;
-use core_foundation::base::{CFRelease, TCFType};
+use core_foundation::base::{CFRelease, CFType, CFTypeRef, TCFType};
 use core_foundation::data::{CFData, CFDataRef};
-use core_foundation::string::CFStringRef;
+use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::access::ScreenCaptureAccess;
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
@@ -34,6 +35,112 @@ use std::time::{Duration, Instant};
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    /// Returns an `AXUIElementRef` the caller owns.
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
+    /// On success `element` receives an `AXUIElementRef` the caller owns.
+    fn AXUIElementCopyElementAtPosition(
+        application: CFTypeRef,
+        x: f32,
+        y: f32,
+        element: *mut CFTypeRef,
+    ) -> i32;
+    /// On success `value` receives an object the caller owns.
+    fn AXUIElementCopyAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> i32;
+}
+
+/// `kAXErrorSuccess`.
+const AX_SUCCESS: i32 = 0;
+/// How long an app gets to answer a question about its controls. The
+/// system's default is six seconds, far too long to hold up a click for.
+const AX_TIMEOUT_SECONDS: f32 = 0.5;
+/// How many levels above the element under the pointer are searched for
+/// the button or link it belongs to: the text of a button on a web page is
+/// often an element of its own, a few levels inside the button.
+const AX_LEVELS: usize = 5;
+
+/// One attribute of an accessibility element, if the app answers.
+fn ax_attribute(element: &CFType, name: &'static str) -> Option<CFType> {
+    let attribute = CFString::from_static_string(name);
+    let mut value: CFTypeRef = std::ptr::null();
+    // SAFETY: `element` is a live accessibility element, `attribute` a live
+    // string, and `value` a valid place for the result.
+    let status = unsafe {
+        AXUIElementCopyAttributeValue(element.as_CFTypeRef(), attribute.as_concrete_TypeRef(), &mut value)
+    };
+    if status != AX_SUCCESS || value.is_null() {
+        return None;
+    }
+    // SAFETY: on success the function hands over an object the caller owns.
+    Some(unsafe { CFType::wrap_under_create_rule(value) })
+}
+
+/// A text attribute of an accessibility element, if it has one.
+fn ax_text(element: &CFType, name: &'static str) -> Option<String> {
+    let text = ax_attribute(element, name)?.downcast::<CFString>()?.to_string();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// What an accessibility element says about itself.
+fn ax_control(element: &CFType) -> Control {
+    let role = ax_text(element, "AXRole").unwrap_or_default();
+    let mut label = ax_text(element, "AXTitle").or_else(|| ax_text(element, "AXDescription"));
+    // The words of a button on a web page are a text element inside it. The
+    // value of anything else, a text field above all, is not read.
+    if label.is_none() && role == "AXStaticText" {
+        label = ax_text(element, "AXValue");
+    }
+    Control { role, label: label.unwrap_or_default() }
+}
+
+/// The button, link or other control at a screen position, as the
+/// accessibility interface describes it. `None` when nothing answers:
+/// without the Accessibility permission, or for an app that draws its own
+/// controls.
+fn ax_control_at(at: ScreenPoint) -> Option<Control> {
+    // SAFETY: no arguments; the result is checked before use and owned.
+    let system = unsafe { AXUIElementCreateSystemWide() };
+    if system.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null result of a Create function, owned by the caller.
+    let system = unsafe { CFType::wrap_under_create_rule(system) };
+    let mut found: CFTypeRef = std::ptr::null();
+    // SAFETY: `system` is live, and `found` a valid place for the result.
+    let status = unsafe {
+        AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), AX_TIMEOUT_SECONDS);
+        AXUIElementCopyElementAtPosition(system.as_CFTypeRef(), at.x as f32, at.y as f32, &mut found)
+    };
+    if status != AX_SUCCESS || found.is_null() {
+        return None;
+    }
+    // SAFETY: on success the function hands over an element the caller owns.
+    let mut element = unsafe { CFType::wrap_under_create_rule(found) };
+
+    // The element under the pointer, or the nearest thing above it that can
+    // be pressed. A button without a label of its own takes the first text
+    // found below it.
+    let under_pointer = ax_control(&element);
+    let mut text = under_pointer.label.clone();
+    let mut control = under_pointer.clone();
+    for _ in 0..AX_LEVELS {
+        if !control.role.is_empty() && control.is_pressable() {
+            let label = if control.label.is_empty() { text } else { control.label };
+            return Some(Control { role: control.role, label });
+        }
+        let Some(parent) = ax_attribute(&element, "AXParent") else { break };
+        element = parent;
+        control = ax_control(&element);
+        if text.is_empty() {
+            text.clone_from(&control.label);
+        }
+    }
+    Some(under_pointer)
 }
 
 // UCKeyTranslate and LMGetKbdType live in CoreServices; Carbon has the rest.
@@ -463,6 +570,10 @@ impl Desktop for MacDesktop {
             // Commands are run by the command runner, never from here.
             Action::Run { .. } => Err(anyhow!("a command is not an action on the desktop")),
         }
+    }
+
+    fn control_at(&mut self, at: ScreenPoint) -> Option<Control> {
+        ax_control_at(at)
     }
 
     fn pointer(&mut self) -> Option<(i64, i64)> {
