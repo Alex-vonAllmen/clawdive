@@ -27,12 +27,14 @@
 use crate::agent::{Agent, Outcome, RunOptions};
 use crate::approval::{audit_log_path, notify_finished, random_hex, ApprovalUi, AuditLog, SideChannel};
 use crate::config::{AskWhere, Config, ConfirmUi};
-use crate::desktop::{Desktop, Frame, RawCapture};
+use crate::desktop::{Desktop, Frame, RawCapture, TextLine, Window};
 use crate::llm;
 use crate::llm::pricing::Totals;
 use crate::ui::{begin_dialog_confirm, dialog_only_confirm, PendingConfirm, Report, Ui};
 use anyhow::{bail, Context, Result};
 use clawdive_core::action::Step;
+use clawdive_core::control::Control;
+use clawdive_core::geometry::ScreenPoint;
 use clawdive_core::policy::{Approved, Reason};
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
@@ -205,6 +207,26 @@ impl Desktop for Cancellable {
 
     fn activate(&mut self, id: &str) {
         self.inner.activate(id);
+    }
+
+    // Everything the desktop can say about the screen is passed on. A
+    // method left out here would fall back to "cannot tell", and the
+    // checks that rest on it would be skipped without a word.
+
+    fn control_at(&mut self, at: ScreenPoint) -> Option<Control> {
+        self.inner.control_at(at)
+    }
+
+    fn keep_out(&mut self, apps: &[String]) {
+        self.inner.keep_out(apps);
+    }
+
+    fn windows(&mut self) -> Option<Vec<Window>> {
+        self.inner.windows()
+    }
+
+    fn read_text(&mut self) -> Result<Option<Vec<TextLine>>> {
+        self.inner.read_text()
     }
 
     fn stop_requested(&mut self) -> bool {

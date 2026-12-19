@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (297 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (309 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -170,8 +170,31 @@ patterns = ['CH\d{2}(?: ?\d{4}){4} ?\d']   # an account number, say
 The limits, which matter:
 
 - **It goes by shape and does not understand what it reads.** A password in a sentence, a private conversation, a name, an address: anything without a telltale form passes through. This is a net for credentials, not a privacy filter for content.
-- **It covers command output only.** Screenshots are sent as they are; keeping secrets out of those is on the roadmap.
 - **It can blank something harmless** that happens to have the shape of a secret.
+
+### Private apps and secrets on the screen
+
+Every step on the screen sends a screenshot to the model. Two things are blacked out in it before it leaves the Mac.
+
+**The windows of apps you keep private.** By default these are the password managers (1Password, Bitwarden, Dashlane, Enpass, KeePassXC, Keychain Access, LastPass, Passwords, Proton Pass). Add your own by the name the app has in the Dock:
+
+```toml
+[privacy]
+private_apps = ["1Password", "Passwords", "Signal", "Messages"]
+```
+
+ClawDive also does nothing in such an app: it does not click into its windows, does not type while it is in front, and does not open it. The model is told that the black rectangle is an app you keep private, and you see a line saying what was kept back. The Mac app goes one step further and leaves those windows out of the capture itself, so their pixels never exist in the image.
+
+If ClawDive cannot find out where the windows are, it sends no screenshot and the task stops with a message saying so. `clawdive doctor` checks this. `private_apps = []` turns the protection off.
+
+**Text that looks like a secret.** The Mac app reads the text in each screenshot on the Mac (Apple's Vision framework) and blacks out every line that holds one of the shapes listed above, your own `patterns` included. `redact_screen = false` turns it off. The command-line tool cannot read text in an image, so there a key or password that is visible on the screen is sent as it is; `clawdive doctor` says which applies.
+
+The limits:
+
+- **Notifications.** A banner that shows a message from a private app belongs to macOS, not to that app, and is not blanked. Turn previews off for apps you keep private.
+- **On the command line a private app's window is blacked out in full**, also where another window lies over it, because nothing there can vouch that the window in front is not see-through. Hide the app (⌘H) for a clear view. The Mac app blacks out only the part that shows.
+- **Reading text from an image misreads now and then**, and a secret has to have a telltale shape to be found. A password in a sentence, a private conversation in an app that is not on your list, a photo: these pass. The surest protection is the list of private apps.
+- This is new and has not run on a real Mac yet.
 
 ### A model for each job
 
@@ -438,7 +461,7 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 **Prompt injection.** Web pages, emails and documents can contain text written to hijack an agent. The system prompt tells the model to treat on-screen text as data, and the approval gate limits what a hijacked model can do unnoticed. Neither is a guarantee. Do not point ClawDive at untrusted content with approval turned off.
 
-**Privacy.** Every step sends a screenshot of your main display to the model server you configured. With a hosted model, that is whatever is on your screen. Use a local model if that is not acceptable.
+**Privacy.** Every step on the screen sends a screenshot of your main display to the model server you configured. The windows of apps you keep private are blacked out in it, and in the Mac app so is text that looks like a secret (see "Private apps and secrets on the screen"). Everything else on your screen is sent. Use a local model if that is not acceptable.
 
 ## What is verified
 

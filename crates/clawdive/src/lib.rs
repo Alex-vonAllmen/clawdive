@@ -30,6 +30,7 @@ pub mod llm;
 pub mod mcp;
 pub mod privacy;
 pub mod prompt;
+pub mod screenguard;
 pub mod settings;
 pub mod settle;
 pub mod ui;

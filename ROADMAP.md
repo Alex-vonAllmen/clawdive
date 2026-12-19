@@ -32,7 +32,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 297 tests on Linux and macOS in CI |
+| Everything else | 309 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -82,13 +82,13 @@ Across these runs the first decision took 1.2 to 2.6 seconds with the small mode
 |---|---|---|
 | Commander | text only, fast | built; `[models.commander]`, else the main model |
 | Operator | vision | built; `[model]` |
-| Privacy check | runs on the Mac | not built; see "Keeping sensitive data on the Mac" |
+| Privacy check | runs on the Mac | layers 1 and 2 built without a model (app list, text shapes); the local model of layer 3 is not. See "Keeping sensitive data on the Mac" |
 | Voice | speech to text for dictated tasks, and speech back if replies are spoken | not built; belongs with the app's voice input |
 
 ### Still open
 
 - Secrets in command output are blanked by shape before the output goes to the model (keys and tokens, private keys, passwords as name and value, one-time codes, card numbers, and the user's own patterns). It does not understand content: a password in a sentence or a private message passes. Closing that gap needs the local model described under "Keeping sensitive data on the Mac", which for text is a far lighter job than for screenshots.
-- The same blanking could run over text recognised in a screenshot. That is the second layer of the screenshot design and is not built.
+- The same blanking runs over text read in a screenshot, where the desktop can read it (the Mac app). See "Keeping sensitive data on the Mac".
 - **The first-start question in the app.** The command line has `clawdive tools`, and hints at it when tools are installed but none is listed. The Mac app should ask the same question in a window on first start; that belongs with its settings window.
 - How well a small model uses a tool it has only a usage summary for. In the live run it read the tool's help once and then guessed a subcommand that was not in the summary.
 - Whether asking by default produces too many prompts in practice. The line-break rule did, and was loosened only after real use showed it.
@@ -186,8 +186,18 @@ That leaves ClawDive two reasons to exist beyond its checked core, and neither p
 
 If any layer fails or times out, the screenshot is not sent.
 
+**Status: layers 1 and 2 are built, not yet run on a real Mac. Layer 3 is not built.**
+
+- Layer 1. `private_apps` under `[privacy]`, password managers by default. The engine gets the list of windows from the desktop and blacks out the private ones in the image before it is prepared for the model; the Mac app also leaves them out of the capture itself. The agent refuses to click into such a window, to type while such an app is in front, and to open one. A desktop that cannot list its windows gets no screenshot sent.
+- Layer 2. `redact_screen`. The Mac app reads the text in its last capture with the Vision framework and the engine blacks out each line that matches one of the secret shapes used for command output. A desktop that says it can read but fails gets no screenshot sent. The command line cannot read text in an image and sends it unread, which `clawdive doctor` says.
+- The model is told what the black rectangles are, and the user sees a line saying what was kept back.
+
 **Open questions.**
 
+- Nothing of this has run on a real Mac: the window list, the capture without private apps and the text reading are compiled and linked in CI only. How long reading the text takes per screenshot is not measured.
+- Notification banners with text from a private app belong to macOS and are not blanked.
+- On the command line a private window is blacked out in full even where another window covers it, because `screencapture` cannot leave an app out and nothing can vouch that the covering window is opaque.
+- The rule "no image reaches a model without having passed the gate" is kept by the one function that prepares screenshots, not yet by a type the compiler checks.
 - **It cannot be a guarantee.** Layers 2 and 3 miss things. Only layer 1 is certain, so the list of excluded apps matters most.
 - **Speed.** Layer 3 adds a local model call to a step. It should run only when the screen shows something new, and its verdict should be remembered per app and window.
 - **The model still has to see enough to work.** Blacking out a region is compatible with that; a task inside an excluded app is not, and needs a local model for the whole task.
