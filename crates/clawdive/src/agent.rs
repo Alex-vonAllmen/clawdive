@@ -347,7 +347,8 @@ impl<'a> Agent<'a> {
         let native = tool_mode == ToolMode::Native;
         let system = prompt::commander_prompt(tool_mode, runner.tools());
         let tools = if native { vec![prompt::commander_tool_spec()] } else { Vec::new() };
-        let mut turns = vec![Turn::User(vec![Part::Text(format!("Task: {task}"))])];
+        let opening = format!("Task: {task}\n\nIt is now {}.", crate::commands::now_for_model());
+        let mut turns = vec![Turn::User(vec![Part::Text(opening)])];
         // What was run and how it went, for the screen stage if it comes to that.
         let mut tried: Vec<String> = Vec::new();
         let mut strikes = 0u32;

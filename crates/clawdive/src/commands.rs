@@ -261,6 +261,22 @@ impl Setup {
     }
 }
 
+/// The date and time on this machine, for the model: the weekday, the local
+/// time and its offset from UTC. Without it a model asked about "today" or
+/// "the last 24 hours" has to spend a command finding out.
+pub fn now_for_model() -> String {
+    let local = Command::new("/bin/date")
+        .arg("+%A %Y-%m-%d %H:%M %Z (UTC%z)")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|text| !text.is_empty());
+    local.unwrap_or_else(|| format!("{} (UTC)", crate::approval::now_rfc3339()))
+}
+
 /// Reads up to the limit from a stream, then keeps reading and dropping, so
 /// that the program never blocks on a full pipe.
 fn drain(mut stream: impl Read) -> (Vec<u8>, bool) {
@@ -482,6 +498,19 @@ mod tests {
         assert!(environment.stdout.contains("CARGO_PKG_NAME=clawdive"));
         assert!(environment.stdout.contains("TERM=dumb"));
         assert!(!environment.stdout.contains("CARGO_MANIFEST_DIR"));
+    }
+
+    #[test]
+    fn the_model_is_told_the_day_and_the_time() {
+        let now = now_for_model();
+        // A weekday, a date, a time and the offset from UTC.
+        let weekday = now.split(' ').next().unwrap_or_default();
+        assert!(
+            ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"].contains(&weekday),
+            "{now}"
+        );
+        assert!(now.contains("(UTC"), "{now}");
+        assert!(now.contains(&crate::approval::now_rfc3339()[..4]), "{now}");
     }
 
     #[test]
