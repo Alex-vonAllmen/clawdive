@@ -433,6 +433,23 @@ pub struct ModelsConfig {
     pub commander: Option<ModelConfig>,
 }
 
+/// What is kept on the Mac.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PrivacyConfig {
+    /// Blank what looks like a secret in the output of command-line tools
+    /// before it is sent to the model.
+    pub redact: bool,
+    /// Further things to blank there, as regular expressions.
+    pub patterns: Vec<String>,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        PrivacyConfig { redact: true, patterns: Vec::new() }
+    }
+}
+
 /// The whole configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -453,6 +470,8 @@ pub struct Config {
     pub models: ModelsConfig,
     /// Command-line programs the agent may run, by name.
     pub tools: std::collections::BTreeMap<String, ToolConfig>,
+    /// What is kept on the Mac.
+    pub privacy: PrivacyConfig,
 }
 
 /// A named starting point for [`ModelConfig`].
@@ -605,6 +624,7 @@ impl Config {
                 bail!("tools.{name}.safe: ** may only be the last word of a pattern");
             }
         }
+        crate::privacy::Redactor::new(&self.privacy)?;
         if let Some(commander) = &self.models.commander {
             if commander.base_url.trim().is_empty() || commander.model.trim().is_empty() {
                 bail!("[models.commander] needs base_url and model, like [model]");
@@ -823,6 +843,16 @@ agent_may_approve = false
 # base_url = "https://api.anthropic.com"
 # model = "claude-haiku-5-5"
 # api_key_env = "ANTHROPIC_API_KEY"
+
+# What a command-line tool prints goes to the model. Before it does, ClawDive
+# blanks what looks like a secret: keys and tokens, private keys, passwords
+# written as name and value, one-time codes, card numbers. It goes by shape
+# and does not understand what it reads, so it cannot catch everything.
+[privacy]
+redact = true
+# Further things to blank, as regular expressions, for example an account
+# number: patterns = ['CH\d{{2}}(?: ?\d{{4}}){{4}} ?\d']
+patterns = []
 "#,
             base_url = m.base_url,
             api_key_env = m.api_key_env,
@@ -966,6 +996,21 @@ mod tests {
     fn coordinates_serde_names() {
         let parsed: Config = toml::from_str("[model]\ncoordinates = \"normalized_1000\"\n").unwrap();
         assert_eq!(parsed.model.coordinates, Coordinates::Normalized1000);
+    }
+
+    #[test]
+    fn the_template_loads_and_its_example_pattern_is_one() {
+        let text = Config::template(Preset::Anthropic);
+        let config: Config = toml::from_str(&text).unwrap();
+        config.validate().unwrap();
+        assert!(config.privacy.redact && config.privacy.patterns.is_empty());
+        assert!(config.tools.is_empty() && config.models.commander.is_none());
+        // The example in the comment is written as the user would paste it.
+        let example = text.lines().find(|line| line.contains("patterns = ['")).unwrap();
+        let pattern = example.split('\'').nth(1).unwrap();
+        assert_eq!(pattern, r"CH\d{2}(?: ?\d{4}){4} ?\d");
+        let own = PrivacyConfig { patterns: vec![pattern.to_string()], ..PrivacyConfig::default() };
+        assert!(crate::privacy::Redactor::new(&own).is_ok());
     }
 
     #[test]

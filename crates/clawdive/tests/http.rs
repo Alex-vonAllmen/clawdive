@@ -2850,3 +2850,45 @@ fn mcp_tasks_use_the_tools_too() {
     assert_eq!(content["activity"], "done");
     assert_eq!(content["approvals"], json!({"asked": 0, "approved": 0, "declined": 0}));
 }
+
+#[test]
+fn a_secret_a_tool_prints_never_reaches_the_model_server() {
+    let bench = ToolBench::new();
+    // A tool whose output holds a key and a one-time code.
+    let gog = bench.path("bin/gog");
+    std::fs::write(
+        &gog,
+        "#!/bin/sh\necho 'From: bank@example.com'\necho 'Your verification code is 482913'\necho 'api_key = k9Xw2mQp7LrT9zzz'\n",
+    )
+    .unwrap();
+    let (model, seen) = serve(vec![
+        (
+            200,
+            openai_batch(json!([{"action": "run", "command": ["gog", "gmail", "search", "newer_than:1d"]}])),
+        ),
+        (200, openai_batch(json!([{"action": "done", "summary": "One mail from the bank."}]))),
+    ]);
+    std::fs::write(
+        bench.config_file(),
+        format!("[model]\nbase_url = \"{model}\"\nmodel = \"fake\"\n\n[tools.gog]\nsafe = [\"gmail search **\"]\n"),
+    )
+    .unwrap();
+    let output =
+        bench.clawdive().args(["run", "any new mail?"]).stdin(std::process::Stdio::null()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("kept on this Mac, blanked in what the model sees: 1 one-time code, 1 token or key"),
+        "{stderr}"
+    );
+
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    let sent = requests[1].body.to_string();
+    // What is harmless arrived; the two secrets did not.
+    assert!(sent.contains("From: bank@example.com"), "{sent}");
+    assert!(
+        sent.contains("[withheld: one-time code]") && sent.contains("[withheld: token or key]"),
+        "{sent}"
+    );
+    assert!(!sent.contains("482913") && !sent.contains("k9Xw2mQp7LrT9zzz"), "{sent}");
+}

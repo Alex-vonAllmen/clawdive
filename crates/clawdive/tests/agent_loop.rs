@@ -1203,3 +1203,44 @@ fn a_dry_run_runs_no_command_and_always_mode_asks_about_safe_ones_too() {
     assert_eq!(ui.confirmations, vec![("run false".to_string(), Reason::EveryAction)]);
     assert!(tools.tools().len() == 2);
 }
+
+#[test]
+fn secrets_in_what_a_command_prints_stay_on_the_mac() {
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let script = || {
+        ScriptedModel::new(vec![
+            call(
+                json!({"actions": [run_command(&["echo", "hello", "password:", "hunter22", "and", &token])]}),
+            ),
+            call(json!({"action": "done", "summary": "ok"})),
+        ])
+    };
+    let operator = ScriptedModel::new(vec![]);
+
+    let commander = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    run_with_tools(&commander, &operator, &mut desktop, &mut ui, &mut toolbox(), RunOptions::default());
+    // The model is told that something was withheld, and what kind of thing.
+    assert_eq!(
+        result_text(&commander, 1),
+        "The command succeeded.\n\nOutput:\nhello password: [withheld: password or secret] and [withheld: GitHub token]"
+    );
+    // So is the user.
+    let told = Report::Info(
+        "kept on this Mac, blanked in what the model sees: 1 GitHub token, 1 password or secret".into(),
+    );
+    assert!(ui.reports.contains(&told), "{:?}", ui.reports);
+
+    // Turned off by the user, the output goes as it is.
+    let commander = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut config = config();
+    config.privacy.redact = false;
+    let mut tools = toolbox();
+    Agent::new(&operator, &mut desktop, &mut ui, &config, RunOptions::default())
+        .with_commands(&commander, ToolMode::Native, &mut tools)
+        .run("do the thing");
+    assert!(result_text(&commander, 1).ends_with(&format!("hello password: hunter22 and {token}")));
+}
