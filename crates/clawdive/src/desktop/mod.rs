@@ -10,6 +10,7 @@ use crate::llm::Image;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use clawdive_core::action::ModelPoint;
+use clawdive_core::control::Control;
 use clawdive_core::geometry::{fit_image, map_point, CoordSpace, ScreenPoint, Size};
 use clawdive_core::policy::Approved;
 use std::io::Cursor;
@@ -66,6 +67,13 @@ pub trait Desktop {
 
     /// The pointer's position in input-event units, if it can be read.
     fn pointer(&mut self) -> Option<(i64, i64)> {
+        None
+    }
+
+    /// The button, link or other control at a screen position, if the
+    /// desktop can tell. Used to ask before a click on a control whose
+    /// label says that it sends, pays, deletes or publishes.
+    fn control_at(&mut self, _at: ScreenPoint) -> Option<Control> {
         None
     }
 

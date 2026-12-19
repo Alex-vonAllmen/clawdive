@@ -30,7 +30,8 @@ use crate::ui::{PendingConfirm, Report, Ui};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use clawdive_core::action::{Action, Button, Step};
-use clawdive_core::geometry::Size;
+use clawdive_core::control::Control;
+use clawdive_core::geometry::{ScreenPoint, Size};
 use clawdive_core::keys::{Key, KeyCombo, NamedKey};
 use clawdive_core::policy::{Approved, Reason};
 use serde_json::{json, Value};
@@ -67,7 +68,14 @@ struct Host {
     next_id: u64,
     stop_requested: bool,
     closed: bool,
+    /// The optional requests the host said it answers, in its `hello`.
+    can: Vec<String>,
 }
+
+/// How long the host gets to say what is under the pointer. It is asked
+/// before a click, so a slow answer is given up on: the click is then
+/// judged as it was before this check existed.
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Host {
     fn new(input: Box<dyn BufRead + Send>, output: Box<dyn Write>) -> Host {
@@ -88,7 +96,7 @@ impl Host {
             }
             let _ = sender.send(Incoming::Closed);
         });
-        Host { output, inbox, next_id: 1, stop_requested: false, closed: false }
+        Host { output, inbox, next_id: 1, stop_requested: false, closed: false, can: Vec::new() }
     }
 
     /// Writes one message. A host that has gone away is noticed on the next
@@ -103,6 +111,7 @@ impl Host {
     fn note(&mut self, message: &Value) {
         match message.get("type").and_then(Value::as_str) {
             Some("stop") => self.stop_requested = true,
+            Some("hello") => self.greet(message),
             Some("run") => self.send(json!({
                 "type": "info",
                 "text": "a task is already running; send \"stop\" first",
@@ -111,6 +120,15 @@ impl Host {
             // unknown: nothing to do.
             _ => {}
         }
+    }
+
+    /// Takes in the host's `hello`: the optional requests it answers.
+    fn greet(&mut self, message: &Value) {
+        self.can = message
+            .get("can")
+            .and_then(Value::as_array)
+            .map(|names| names.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
     }
 
     /// Takes in whatever has arrived without waiting.
@@ -308,6 +326,23 @@ impl Desktop for RemoteDesktop {
         }
     }
 
+    fn control_at(&mut self, at: ScreenPoint) -> Option<Control> {
+        let mut host = self.host.borrow_mut();
+        // A host that has not said it answers this is not asked: it would
+        // leave the request unanswered and every click would wait for it.
+        host.drain();
+        if !host.can.iter().any(|name| name == "inspect") {
+            return None;
+        }
+        let reply = host.request(json!({"type": "inspect", "x": at.x, "y": at.y}), INSPECT_TIMEOUT).ok()?;
+        if reply_error(&reply).is_some() {
+            return None;
+        }
+        let text = |key: &str| reply.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+        let control = Control { role: text("role"), label: text("label") };
+        (!control.label.trim().is_empty()).then_some(control)
+    }
+
     fn stop_requested(&mut self) -> bool {
         let mut host = self.host.borrow_mut();
         host.drain();
@@ -324,7 +359,7 @@ struct RemoteUi {
 fn confirm_request(step: &Step, reason: Reason) -> Value {
     json!({
         "type": "confirm",
-        "action": step.action.describe_for_approval(crate::ui::PROMPT_TEXT_CHARS),
+        "action": step.describe_for_approval(crate::ui::PROMPT_TEXT_CHARS),
         "reason": reason.to_string(),
         "note": step.note,
     })
@@ -500,6 +535,7 @@ pub fn serve(
     loop {
         let Some(message) = host.borrow_mut().next() else { return Ok(()) };
         match message.get("type").and_then(Value::as_str) {
+            Some("hello") => host.borrow_mut().greet(&message),
             Some("run") => {
                 let task = message.get("task").and_then(Value::as_str).unwrap_or_default().trim().to_string();
                 if task.is_empty() {

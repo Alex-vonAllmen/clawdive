@@ -647,6 +647,82 @@ fn engine_never_asks_the_host_to_perform_a_declined_action() {
 }
 
 #[test]
+fn engine_asks_the_host_what_a_click_lands_on_if_the_host_can_say() {
+    let script = || {
+        serve(vec![
+            (200, openai_batch(json!([{"action": "click", "x": 320, "y": 200}]))),
+            (200, openai_batch(json!([{"action": "done", "summary": "Clicked."}]))),
+        ])
+    };
+    let answering = |inspect: Value, approve: bool| {
+        move |request: &Value, _: &mut EngineHost| match request["type"].as_str() {
+            Some("capture") => capture_reply(),
+            Some("inspect") => inspect.clone(),
+            Some("confirm") => json!({"approved": approve}),
+            _ => json!({"ok": true}),
+        }
+    };
+
+    // A host that says it can tell. The model did not mark the click, the
+    // host says it lands on a Send button, and the user says no.
+    let (address, _seen) = script();
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["inspect"]}));
+    let send_button = json!({"ok": true, "role": "AXButton", "label": "Send"});
+    let finished = host.run("send it", answering(send_button.clone(), false));
+    assert_eq!(finished["outcome"], "done");
+    // Asked about the point the click would go to, in screen points.
+    let inspects = host.of_type("inspect");
+    assert_eq!(inspects.len(), 1);
+    assert_eq!((inspects[0]["x"].as_u64(), inspects[0]["y"].as_u64()), (Some(641), Some(401)));
+    let confirms = host.of_type("confirm");
+    assert_eq!(confirms.len(), 1);
+    assert_eq!(confirms[0]["action"], "click at (320, 200), on the button \"Send\"");
+    assert_eq!(
+        confirms[0]["reason"],
+        "the button or link under the pointer sends, pays, deletes or publishes"
+    );
+    assert!(host.of_type("perform").is_empty());
+
+    // Approved, it runs.
+    let (address, _seen) = script();
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["inspect"]}));
+    host.run("send it", answering(send_button.clone(), true));
+    assert_eq!(host.of_type("confirm").len(), 1);
+    assert_eq!(host.of_type("perform").len(), 1);
+
+    // A host that has not said it can tell is not asked, so that a host
+    // written before this request existed is not left waiting. The click
+    // then runs as it always did.
+    let (address, _seen) = script();
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.run("send it", answering(send_button, false));
+    assert!(host.of_type("inspect").is_empty());
+    assert!(host.of_type("confirm").is_empty());
+    assert_eq!(host.of_type("perform").len(), 1);
+
+    // Nothing the host can name, or an ordinary button: no question.
+    for reply in [
+        json!({"ok": false, "error": "nothing there"}),
+        json!({"ok": true, "role": "AXButton", "label": "Cancel"}),
+        json!({"ok": true, "role": "AXTextArea", "label": "Send"}),
+    ] {
+        let (address, _seen) = script();
+        let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+        assert_eq!(host.recv()["type"], "ready");
+        host.send(json!({"type": "hello", "can": ["inspect"]}));
+        host.run("click it", answering(reply.clone(), false));
+        assert_eq!(host.of_type("inspect").len(), 1, "{reply}");
+        assert!(host.of_type("confirm").is_empty(), "{reply}");
+        assert_eq!(host.of_type("perform").len(), 1, "{reply}");
+    }
+}
+
+#[test]
 fn engine_stops_between_actions_when_the_host_says_stop() {
     let (address, _seen) = serve(vec![(
         200,
@@ -909,6 +985,7 @@ fn send_step() -> Step {
         action: Action::Type { text: "the launch codes".into() },
         declared_consequential: true,
         note: Some("Reply to Sam".into()),
+        lands_on: None,
     }
 }
 

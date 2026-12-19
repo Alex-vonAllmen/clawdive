@@ -10,7 +10,9 @@ use crate::action::{Action, Button, ModelPoint, Step};
 use crate::batch::{plan, Held, Kind, MAX_BATCH};
 use crate::budget::Budget;
 use crate::geometry::{in_stop_corner, map_point, CoordSpace, Size};
-use crate::policy::{authorize, command_risk, decide, Authorization, ConfirmMode, Decision, Reason, Risk};
+use crate::policy::{
+    authorize_in, command_risk, decide, Authorization, ConfirmMode, Decision, Facts, Reason, Risk,
+};
 
 fn any_mode() -> ConfirmMode {
     match kani::any::<u8>() % 3 {
@@ -21,7 +23,7 @@ fn any_mode() -> ConfirmMode {
 }
 
 fn any_reason() -> Reason {
-    match kani::any::<u8>() % 8 {
+    match kani::any::<u8>() % 9 {
         0 => Reason::DeclaredByModel,
         1 => Reason::DeleteShortcut,
         2 => Reason::SendShortcut,
@@ -29,6 +31,7 @@ fn any_reason() -> Reason {
         4 => Reason::ShellCommand,
         5 => Reason::LineBreak,
         6 => Reason::Command,
+        7 => Reason::Control,
         _ => Reason::EveryAction,
     }
 }
@@ -104,9 +107,15 @@ fn gate_is_well_formed() {
 // bound tells the model checker so, and it checks the claim: were the loop
 // to run longer, the harness would fail, not pass.
 
-/// Checks `authorize` end to end for one action: the user is asked exactly
-/// when the mode and the model's declaration require it, a token is issued
-/// only after a yes, and a no never yields a token.
+/// Checks `authorize_in` end to end for one action: the user is asked
+/// exactly when the mode, the model's declaration and, for a click, the
+/// control under the pointer require it; a token is issued only after a
+/// yes, and a no never yields a token.
+///
+/// The facts from outside the model are arbitrary. So this also shows that
+/// a click on a control the desktop calls consequential is never performed
+/// unasked while confirmation is on, whatever the model declared, and that
+/// neither fact changes anything for an action it is not about.
 ///
 /// The action's variant is fixed by the caller, so the model checker does
 /// not explore the string-parsing code that only key and text actions reach.
@@ -114,10 +123,12 @@ fn check_token(action: Action) {
     let mode = any_mode();
     let declared: bool = kani::any();
     let reply: bool = kani::any();
-    let step = Step { action, declared_consequential: declared, note: None };
+    let facts = Facts { marked_safe: kani::any(), on_consequential_control: kani::any() };
+    let on_control = matches!(action, Action::Click { .. }) && facts.on_consequential_control;
+    let step = Step { action, declared_consequential: declared, note: None, lands_on: None };
 
     let mut asked: u8 = 0;
-    let result = authorize(mode, step, |_, _| {
+    let result = authorize_in(mode, step, facts, |_, _| {
         asked += 1;
         reply
     });
@@ -125,7 +136,7 @@ fn check_token(action: Action) {
     assert!(asked <= 1);
     let must_ask = match mode {
         ConfirmMode::Always => true,
-        ConfirmMode::Risky => declared,
+        ConfirmMode::Risky => declared || on_control,
         ConfirmMode::Never => false,
     };
     assert!((asked == 1) == must_ask);
@@ -171,7 +182,8 @@ fn any_point() -> ModelPoint {
     ModelPoint { x: kani::any(), y: kani::any() }
 }
 
-/// The token rule for every click.
+/// The token rule for every click, including the rule that a click on a
+/// control labelled as consequential is asked about.
 #[kani::proof]
 #[kani::unwind(2)]
 fn token_requires_approval_for_clicks() {

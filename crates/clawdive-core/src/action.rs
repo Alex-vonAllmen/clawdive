@@ -239,6 +239,10 @@ pub struct Step {
     pub declared_consequential: bool,
     /// The model's short explanation, shown to the user.
     pub note: Option<String>,
+    /// What the desktop says a click lands on, such as `the button "Send"`,
+    /// for the approval prompt. Filled in by the agent from the desktop's
+    /// answer, never from the model's reply.
+    pub lands_on: Option<String>,
 }
 
 /// Why a model's JSON could not be turned into an [`Action`].
@@ -265,6 +269,25 @@ fn err<T>(message: impl Into<String>) -> Result<T, ParseError> {
 const MAX_LISTED: usize = 32;
 
 impl Step {
+    /// The action as an approval prompt shows it: [`Action::describe_for_approval`],
+    /// followed by what the desktop says a click lands on, where it could tell.
+    pub fn describe_for_approval(&self, max_chars: usize) -> String {
+        self.with_target(self.action.describe_for_approval(max_chars))
+    }
+
+    /// The action in a line, [`Action::describe`], followed by what the
+    /// desktop says a click lands on.
+    pub fn describe(&self) -> String {
+        self.with_target(self.action.describe())
+    }
+
+    fn with_target(&self, action: String) -> String {
+        match &self.lands_on {
+            Some(target) => format!("{action}, on {target}"),
+            None => action,
+        }
+    }
+
     /// Parses what a model sends in one call: either `{"actions": [...]}`
     /// with one object per action, or a single action object.
     ///
@@ -396,7 +419,7 @@ impl Step {
             _ => None,
         };
 
-        Ok(Step { action, declared_consequential, note })
+        Ok(Step { action, declared_consequential, note, lands_on: None })
     }
 }
 

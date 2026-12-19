@@ -4,6 +4,7 @@
 use super::{Desktop, Frame, RawCapture};
 use anyhow::{anyhow, Result};
 use clawdive_core::action::Action;
+use clawdive_core::control::Control;
 use clawdive_core::geometry::{ScreenPoint, Size};
 use clawdive_core::policy::Approved;
 use std::collections::VecDeque;
@@ -42,6 +43,11 @@ pub struct MockDesktop {
     /// Frontmost applications to report first, one per query, before
     /// falling back to `front`. Lets a test move focus mid-run.
     pub front_script: VecDeque<Option<String>>,
+    /// The controls on the screen: left, top, width and height in screen
+    /// points, and what the desktop says is there.
+    pub controls: Vec<(Block, Control)>,
+    /// The positions the agent asked about, in order.
+    pub inspected: Vec<ScreenPoint>,
     /// What the screen shows in the captures that follow an action, one
     /// entry per capture; `None` is the plain screen. Captures beyond the
     /// list show `resting`. Lets a test keep the screen changing for a
@@ -68,6 +74,8 @@ impl MockDesktop {
             missing_apps: Vec::new(),
             front: None,
             front_script: VecDeque::new(),
+            controls: Vec::new(),
+            inspected: Vec::new(),
             after_action: Vec::new(),
             resting: None,
             // The first screenshot of a run is of a screen at rest.
@@ -146,6 +154,16 @@ impl Desktop for MockDesktop {
             }
         };
         Ok(RawCapture { bytes, screen: self.screen })
+    }
+
+    fn control_at(&mut self, at: ScreenPoint) -> Option<Control> {
+        self.inspected.push(at);
+        self.controls
+            .iter()
+            .find(|((left, top, wide, high), _)| {
+                at.x >= *left && at.x < left + wide && at.y >= *top && at.y < top + high
+            })
+            .map(|(_, control)| control.clone())
     }
 
     fn perform(&mut self, approved: &Approved, frame: &Frame) -> Result<()> {

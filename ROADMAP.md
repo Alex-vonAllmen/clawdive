@@ -32,7 +32,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 283 tests on Linux and macOS in CI |
+| Everything else | 297 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -141,14 +141,20 @@ Two captures that are the same bytes are the same screen and are not decoded. Ot
 
 ### 3. Accessibility-label check on clicks
 
-**Why.** This is ClawDive's main safety gap. Approval is triggered by shortcuts, typed text and the model's own flag. A click on a Send or Delete button that the model does not flag goes through unasked.
+**Status: built, not yet run on a real Mac.**
 
-**Shape.** Before a click, read the accessibility label of the control under the pointer. If it starts with a word such as Send, Delete, Pay or Submit, require approval, whatever the model said.
+Before a click the engine asks the desktop what is under the pointer. A button, link or menu item whose label says that it sends, pays, deletes or publishes is asked about, whatever the model said, and the prompt names the control. The word list covers English and German and the common French, Italian and Spanish words; the user can add words and can turn the check off.
 
-**Open questions.**
+- The rule is in the core and is proved: for every click, mode, declaration and answer, a click on a control the desktop calls consequential runs only after a yes.
+- The lookup is the desktop's. The command line reads it from the macOS accessibility interface directly; the app answers a new `inspect` request. A host says in a `hello` message that it can answer, so a host written before the request existed is not left waiting.
+- The text of a button on a web page is often an element of its own inside the button, so the lookup walks up to five levels to the thing that can be pressed.
 
-- The label lookup is an operating-system call, so it belongs in the Swift app, which would report the label to the engine. The decision that uses the label stays in the core and should be covered by the proofs.
-- Custom-drawn controls have no label, and labels are in the user's language. The check narrows the gap; it does not close it.
+**Still open.**
+
+- The macOS lookup compiles and is linked in CI but has not run against real apps. Whether browsers report web buttons the way the code expects is the main unknown.
+- Custom-drawn controls have no label, icons say nothing, and the word list is a list. The check narrows the gap; it does not close it.
+- Only clicks are covered. Return pressed while a Send button has focus is not.
+- If the lookup takes longer than half a second (two seconds through the app), the click is judged without it.
 
 ## Two things no alternative does
 

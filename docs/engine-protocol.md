@@ -54,6 +54,16 @@ Asks the running task to stop. The engine checks before each model call and befo
 {"type": "stop"}
 ```
 
+### `hello`
+
+Optional. Says which of the engine's optional requests the host answers. A host that sends none is never sent an optional request.
+
+```json
+{"type": "hello", "can": ["inspect"]}
+```
+
+Send it after `ready` and before the first `run`. Optional requests so far: `inspect`.
+
 ### `reply`
 
 Answers a request from the engine. `id` is the request's `id`. The other fields depend on the request and are listed with each request below.
@@ -118,6 +128,26 @@ Named keys are `return`, `tab`, `space`, `escape`, `delete`, `forward_delete`, `
 With `method` `paste`, the host should put `text` on the clipboard, paste it and restore what was there. With `keys`, it should type the text key by key.
 
 `open_app` should reply once the app is in front, so that the next action reaches it.
+
+### `inspect` (optional)
+
+Sent only to a host whose `hello` lists `inspect`. Asks what control is at a screen position, before a click there. Positions are in the units of `screen`.
+
+```json
+{"type": "inspect", "id": 7, "x": 641, "y": 401}
+```
+
+Reply:
+
+```json
+{"type": "reply", "id": 7, "ok": true, "role": "AXButton", "label": "Send"}
+```
+
+- `role` is the kind of control in the platform's words (`AXButton`, `AXLink`, `AXMenuItem` on macOS); `label` is its title or accessible description.
+- Where the element under the pointer is the text or image inside a button or link, answer with the button or link: look up to a few levels above it for something that can be pressed, and give that element's role with the text found.
+- Reply `{"ok": false}` when nothing can be read there. The engine waits two seconds and then goes on without an answer.
+
+The engine uses the answer for one thing: a click on a button, link or menu item whose label says that it sends, pays, deletes or publishes is put to the user in a `confirm`, with the control named in `action`. The answer is not sent to the model. A host must not act on an `inspect`; it only reads.
 
 ### `confirm`
 

@@ -362,7 +362,7 @@ impl CommandRunner for ToolBox {
 mod tests {
     use super::*;
     use clawdive_core::action::Step;
-    use clawdive_core::policy::{authorize_in, Authorization, ConfirmMode};
+    use clawdive_core::policy::{authorize_in, Authorization, ConfirmMode, Facts};
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
@@ -379,8 +379,8 @@ mod tests {
     fn approved(program: &str, args: &[&str]) -> Approved {
         let action =
             Action::Run { program: program.into(), args: args.iter().map(|s| s.to_string()).collect() };
-        let step = Step { action, declared_consequential: false, note: None };
-        match authorize_in(ConfirmMode::Risky, step, false, |_, _| true) {
+        let step = Step { action, declared_consequential: false, note: None, lands_on: None };
+        match authorize_in(ConfirmMode::Risky, step, Facts::command(false), |_, _| true) {
             Authorization::Approved(approved) => approved,
             Authorization::Declined(_) => panic!("the test said yes"),
         }

@@ -7,8 +7,10 @@
 //!
 //! What is and is not covered: the *gate* is exhaustive, but the
 //! *classification* of an action as consequential ([`classify`]) is a
-//! heuristic over what the model declared and what the action looks like. A
-//! model that mislabels a click on "Send" as routine is not caught here.
+//! heuristic over what the model declared, what the action looks like and,
+//! for a click, what the desktop says is under the pointer. A click on a
+//! button that the desktop cannot name, or whose label gives nothing away,
+//! is not caught here unless the model declares it.
 
 use crate::action::{Action, Step};
 use crate::keys::{Key, KeyCombo, NamedKey};
@@ -44,6 +46,9 @@ pub enum Reason {
     EveryAction,
     /// A command that the user has not marked as safe to run unasked.
     Command,
+    /// A click on a button or link whose label says that it sends, pays,
+    /// deletes or publishes.
+    Control,
 }
 
 impl fmt::Display for Reason {
@@ -57,6 +62,7 @@ impl fmt::Display for Reason {
             Reason::LineBreak => "the text contains a line break, which submits in many apps",
             Reason::EveryAction => "confirmation is required for every action",
             Reason::Command => "commands are asked about unless you marked them as safe",
+            Reason::Control => "the button or link under the pointer sends, pays, deletes or publishes",
         })
     }
 }
@@ -104,9 +110,46 @@ const SHELL_PATTERNS: &[&str] = &[
     "security delete",
 ];
 
+/// What is known about a step beyond its own words. Each fact comes from
+/// outside the model: the user's list of commands, and the desktop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// For a command: the user has marked this very command as safe to run
+    /// unasked.
+    pub marked_safe: bool,
+    /// For a click: the desktop says the control under the pointer is one
+    /// that sends, pays, deletes or publishes (see [`crate::control`]).
+    pub on_consequential_control: bool,
+}
+
+impl Facts {
+    /// The facts for a command the user has, or has not, marked as safe.
+    pub fn command(marked_safe: bool) -> Facts {
+        Facts { marked_safe, ..Facts::default() }
+    }
+
+    /// The facts for a click on a control that is, or is not, consequential.
+    pub fn click(on_consequential_control: bool) -> Facts {
+        Facts { on_consequential_control, ..Facts::default() }
+    }
+}
+
 /// Classifies a step using the model's declaration and fixed rules.
 pub fn classify(step: &Step) -> Risk {
-    classify_in(step, false)
+    classify_in(step, Facts::default())
+}
+
+/// How risky a click is, from the two facts that decide it: whether the
+/// model declared it consequential, and whether the desktop says the
+/// control under the pointer is consequential. Either is enough.
+pub fn click_risk(declared: bool, on_consequential_control: bool) -> Risk {
+    if declared {
+        Risk::Consequential(Reason::DeclaredByModel)
+    } else if on_consequential_control {
+        Risk::Consequential(Reason::Control)
+    } else {
+        Risk::Routine
+    }
 }
 
 /// How risky a command is, from the two facts that decide it: whether the
@@ -125,15 +168,19 @@ pub fn command_risk(declared: bool, marked_safe: bool) -> Risk {
     }
 }
 
-/// Classifies a step, given whether the user has marked this very command
-/// as safe to run unasked. The flag matters only for `run` actions.
+/// Classifies a step, given what is known about it from outside the
+/// model. `marked_safe` matters only for commands, and
+/// `on_consequential_control` only for clicks.
 ///
 /// A command is consequential unless the user said otherwise: it can do
 /// anything the program can, and nothing in its words tells a harmless one
 /// from a harmful one. The model's own declaration still counts on top.
-pub fn classify_in(step: &Step, marked_safe: bool) -> Risk {
+pub fn classify_in(step: &Step, facts: Facts) -> Risk {
     if let Action::Run { .. } = step.action {
-        return command_risk(step.declared_consequential, marked_safe);
+        return command_risk(step.declared_consequential, facts.marked_safe);
+    }
+    if let Action::Click { .. } = step.action {
+        return click_risk(step.declared_consequential, facts.on_consequential_control);
     }
     if step.declared_consequential {
         return Risk::Consequential(Reason::DeclaredByModel);
@@ -260,18 +307,19 @@ pub enum Authorization {
 ///
 /// `ask` is called at most once, and only when the gate requires an answer.
 pub fn authorize(mode: ConfirmMode, step: Step, ask: impl FnOnce(&Step, Reason) -> bool) -> Authorization {
-    authorize_in(mode, step, false, ask)
+    authorize_in(mode, step, Facts::default(), ask)
 }
 
-/// [`authorize`] for a step that may be a command: `marked_safe` says
-/// whether the user has marked this very command as safe to run unasked.
+/// [`authorize`] with what is known about the step from outside the model:
+/// whether the user marked a command as safe, and whether a click lands on
+/// a control that the desktop says is consequential.
 pub fn authorize_in(
     mode: ConfirmMode,
     step: Step,
-    marked_safe: bool,
+    facts: Facts,
     ask: impl FnOnce(&Step, Reason) -> bool,
 ) -> Authorization {
-    let risk = classify_in(&step, marked_safe);
+    let risk = classify_in(&step, facts);
     let touches = step.action.touches_desktop();
     match decide(mode, risk, touches, None) {
         Decision::Execute => Authorization::Approved(Approved { action: step.action }),
@@ -295,7 +343,7 @@ mod tests {
     use std::cell::Cell;
 
     fn step(action: Action, declared: bool) -> Step {
-        Step { action, declared_consequential: declared, note: None }
+        Step { action, declared_consequential: declared, note: None, lands_on: None }
     }
 
     fn click() -> Action {
@@ -396,30 +444,39 @@ mod tests {
     fn a_command_asks_unless_the_user_marked_it_safe() {
         let run = || Action::Run { program: "gog".into(), args: vec!["gmail".into(), "search".into()] };
         assert_eq!(classify(&step(run(), false)), Risk::Consequential(Reason::Command));
-        assert_eq!(classify_in(&step(run(), false), false), Risk::Consequential(Reason::Command));
-        assert_eq!(classify_in(&step(run(), false), true), Risk::Routine);
+        assert_eq!(
+            classify_in(&step(run(), false), Facts::command(false)),
+            Risk::Consequential(Reason::Command)
+        );
+        assert_eq!(classify_in(&step(run(), false), Facts::command(true)), Risk::Routine);
         // The model's own declaration is not overridden by the user's mark.
-        assert_eq!(classify_in(&step(run(), true), true), Risk::Consequential(Reason::DeclaredByModel));
+        assert_eq!(
+            classify_in(&step(run(), true), Facts::command(true)),
+            Risk::Consequential(Reason::DeclaredByModel)
+        );
         // The mark is about commands only.
         assert_eq!(
-            classify_in(&step(typed("rm -rf ~"), false), true),
+            classify_in(&step(typed("rm -rf ~"), false), Facts::command(true)),
             Risk::Consequential(Reason::ShellCommand)
         );
 
         // Not marked: asked, and a no means it does not run.
         let mut asked = 0;
-        let result = authorize_in(ConfirmMode::Risky, step(run(), false), false, |_, reason| {
-            asked += 1;
-            assert_eq!(reason, Reason::Command);
-            false
-        });
+        let result =
+            authorize_in(ConfirmMode::Risky, step(run(), false), Facts::command(false), |_, reason| {
+                asked += 1;
+                assert_eq!(reason, Reason::Command);
+                false
+            });
         assert!(matches!(result, Authorization::Declined(Reason::Command)));
         assert_eq!(asked, 1);
         // Marked safe: not asked in the default mode, asked in `Always`.
-        let result =
-            authorize_in(ConfirmMode::Risky, step(run(), false), true, |_, _| panic!("must not ask"));
+        let result = authorize_in(ConfirmMode::Risky, step(run(), false), Facts::command(true), |_, _| {
+            panic!("must not ask")
+        });
         assert!(matches!(result, Authorization::Approved(_)));
-        let result = authorize_in(ConfirmMode::Always, step(run(), false), true, |_, _| false);
+        let result =
+            authorize_in(ConfirmMode::Always, step(run(), false), Facts::command(true), |_, _| false);
         assert!(matches!(result, Authorization::Declined(_)));
     }
 
@@ -470,5 +527,38 @@ mod tests {
                 authorize(mode, step(Action::Wait { ms: 5 }, true), |_, _| panic!("must not ask for wait"));
             assert!(matches!(result, Authorization::Approved(_)));
         }
+    }
+
+    #[test]
+    fn a_click_on_a_control_that_sends_or_deletes_is_asked_about() {
+        assert_eq!(
+            classify_in(&step(click(), false), Facts::click(true)),
+            Risk::Consequential(Reason::Control)
+        );
+        assert_eq!(classify_in(&step(click(), false), Facts::click(false)), Risk::Routine);
+        // The model's own declaration is reported first.
+        assert_eq!(
+            classify_in(&step(click(), true), Facts::click(true)),
+            Risk::Consequential(Reason::DeclaredByModel)
+        );
+        // The fact is about clicks only, and the one about commands does
+        // nothing for a click.
+        assert_eq!(classify_in(&step(key("a"), false), Facts::click(true)), Risk::Routine);
+        assert_eq!(classify_in(&step(click(), false), Facts::command(true)), Risk::Routine);
+
+        let asked = Cell::new(0);
+        let result =
+            authorize_in(ConfirmMode::Risky, step(click(), false), Facts::click(true), |_, reason| {
+                asked.set(asked.get() + 1);
+                assert_eq!(reason, Reason::Control);
+                false
+            });
+        assert!(matches!(result, Authorization::Declined(Reason::Control)));
+        assert_eq!(asked.get(), 1);
+        // With confirmation off the user has taken responsibility.
+        let result = authorize_in(ConfirmMode::Never, step(click(), false), Facts::click(true), |_, _| {
+            panic!("must not ask")
+        });
+        assert!(matches!(result, Authorization::Approved(_)));
     }
 }
