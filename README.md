@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (177 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (198 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -103,6 +103,50 @@ Then set `model` to a vision model you have pulled, and check two things:
 - **Tool calling.** If the model does not support tools, set `tool_mode = "json"`.
 
 The preset sends only the two most recent screenshots (`keep_images = 2`) to keep prompts small.
+
+## Approval on your phone
+
+By default, a prompt for approval appears on the Mac's screen. It can also go to your phone, for a Mac without a screen or for when you are away from it. This uses [ntfy](https://ntfy.sh), an open-source notification service with free phone apps.
+
+Set it up:
+
+```bash
+clawdive approval new-topic
+```
+
+That prints a long random topic name. Subscribe to it in the ntfy app on your phone, then add it to the config file:
+
+```toml
+[approval]
+ask = "remote"
+
+[approval.ntfy]
+topic = "clawdive-..."
+```
+
+Check that it works. This sends a test prompt and waits for your tap:
+
+```bash
+clawdive approval test
+```
+
+`ask` takes three values:
+
+- `"screen"`: prompts appear on the Mac only. The default.
+- `"remote"`: prompts go to your phone only.
+- `"both"`: both at once, and the first answer counts. The other prompt is then withdrawn.
+
+When a prompt is sent, your phone shows what ClawDive wants to do and why, with Allow and Deny buttons. No answer within `timeout_secs` (five minutes by default) declines the action. With `notify_finished` on, you also get a notification when a task ends.
+
+What you should know before turning this on:
+
+- **The topic is a password.** Anyone who learns it can read your prompts and approve actions on your Mac. Use the generated one, and keep the config file private. On an ntfy server with accounts, set `token_env` to the name of a variable holding an access token.
+- **Prompts pass through the ntfy server.** With the public server that is a third party, and a prompt says what is about to be done, including text about to be typed. Set `detail = "minimal"` to send only the kind of action and the reason, or run your own ntfy server and set `server` to it.
+- **Questions cannot be answered remotely.** If the model asks you something, your phone is notified, but the answer has to be given at the Mac.
+- **Tasks cannot be started remotely.** This delivers approvals; it is not a remote control.
+- **The public server has limits.** It allows 250 messages a day and 60 requests per five minutes from one network address. ClawDive uses one message and one connection per prompt, so this is ample on a home connection, but an address shared with many others can run out. A prompt that cannot be sent is declined.
+
+Each prompt carries a random code made for it alone, and only an answer with that code counts. An answer to an earlier prompt, or a stray message on the topic, does nothing.
 
 ## Cost and latency
 

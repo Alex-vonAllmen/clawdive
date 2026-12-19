@@ -126,6 +126,8 @@ Ask the user whether an action may run.
 
 Reply `{"type": "reply", "id": 3, "approved": true}`. Anything other than `"approved": true`, including no reply before the timeout, declines the action. `note` is the model's own description of the step and may be `null`.
 
+When the user has set up approval on their phone as well, the engine asks there at the same time and takes the first answer. If the phone answers first, the engine sends a `cancel` event for this request.
+
 ### `ask`
 
 Put the model's question to the user.
@@ -148,6 +150,7 @@ Events have no `id` and need no reply.
 | `call` | `model_ms`, `request_bytes`, `tokens`, `cost` | What the model call behind the current step used. `tokens` and `cost` may be `null`. |
 | `model_text` | `text` | Text the model wrote outside an action. |
 | `info` | `text` | A notice for the user, such as a warning about the model server's setup. |
+| `cancel` | `id` | The `confirm` request with this `id` no longer needs an answer, because the user answered on their phone or the time ran out. Take the prompt down. A reply sent anyway is ignored. |
 | `finished` | `outcome`, `steps`, `text`, `usage`, `timings_ms` | The task ended. |
 
 `finished.outcome` is `done`, `step_limit`, `stopped` or `failed`. `text` is the model's summary, or the reason. `usage` holds `calls`, token counts, `dollars` and a ready-made `summary`; `timings_ms` holds `total`, `model`, `slowest_call`, `capture`, `action`, `pauses` and `user`.

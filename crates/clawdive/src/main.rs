@@ -3,7 +3,10 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use clawdive::agent::{Agent, Outcome, RunOptions};
-use clawdive::config::{self, Config, Confirm, ConfirmUi, Coordinates, Preset, Provider, ToolMode, Typing};
+use clawdive::approval::{self, ApprovalUi};
+use clawdive::config::{
+    self, AskWhere, Config, Confirm, ConfirmUi, Coordinates, Preset, Provider, ToolMode, Typing,
+};
 use clawdive::desktop::{self, mock::MockDesktop, Desktop};
 use clawdive::llm::{self, Part, Request, Turn};
 use clawdive::ui::{Report, TerminalUi, Ui};
@@ -68,8 +71,24 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Set up and test approval prompts on your phone.
+    Approval {
+        #[command(subcommand)]
+        command: ApprovalCommand,
+    },
     /// Print the configuration after applying the file and flags.
     Config {
+        #[command(flatten)]
+        settings: Settings,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApprovalCommand {
+    /// Print a fresh, random topic and how to use it.
+    NewTopic,
+    /// Send a test prompt to your phone and wait for the answer.
+    Test {
         #[command(flatten)]
         settings: Settings,
     },
@@ -117,6 +136,9 @@ struct Settings {
     /// How text is entered: through the clipboard, or key by key.
     #[arg(long, value_enum)]
     typing: Option<Typing>,
+    /// Where approval prompts go: this Mac's screen, your phone, or both.
+    #[arg(long, value_enum)]
+    approval: Option<AskWhere>,
 }
 
 /// Flags for a single run.
@@ -182,6 +204,9 @@ impl Settings {
         }
         if let Some(typing) = self.typing {
             config.agent.typing = typing;
+        }
+        if let Some(ask) = self.approval {
+            config.approval.ask = ask;
         }
         Ok(config)
     }
@@ -281,10 +306,24 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
         }
     }
 
+    // With remote approval on, prompts also or only go to the user's phone.
+    let mut phone;
+    let ui: &mut dyn Ui = if config.approval.ask == AskWhere::Screen {
+        &mut ui
+    } else {
+        ui.report(&Report::Info(format!(
+            "approval prompts go to your phone through {}",
+            config.approval.ntfy.server
+        )));
+        phone = ApprovalUi::new(&mut ui, &config.approval)?;
+        &mut phone
+    };
+
     let options = RunOptions { dry_run: flags.dry_run, trace_dir: flags.trace_dir.clone() };
-    let mut agent = Agent::new(model.as_ref(), desktop.as_mut(), &mut ui, config, options);
+    let mut agent = Agent::new(model.as_ref(), desktop.as_mut(), ui, config, options);
     let outcome = agent.run(task);
     let (totals, timings) = (agent.totals, agent.timings);
+    approval::notify_finished(&config.approval, &outcome);
 
     print_outcome(&outcome);
     // What the run cost and where the time went.
@@ -353,6 +392,66 @@ fn command_engine(settings: &Settings, dry_run: bool, trace_dir: Option<PathBuf>
     let output = Box::new(std::io::stdout());
     clawdive::engine::serve(&config, model.as_ref(), options, input, output)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn command_approval(command: &ApprovalCommand) -> Result<ExitCode> {
+    match command {
+        ApprovalCommand::NewTopic => {
+            let topic = approval::new_topic()?;
+            println!("{topic}");
+            eprintln!();
+            eprintln!("1. Install the ntfy app on your phone and subscribe to this topic.");
+            eprintln!("2. Add this to your config file:");
+            eprintln!();
+            eprintln!("   [approval]");
+            eprintln!("   ask = \"remote\"    # or \"both\"");
+            eprintln!();
+            eprintln!("   [approval.ntfy]");
+            eprintln!("   topic = \"{topic}\"");
+            eprintln!();
+            eprintln!("3. Run `clawdive approval test`.");
+            eprintln!();
+            eprintln!("Anyone who knows the topic can approve actions on this Mac. Treat it as a password.");
+            Ok(ExitCode::SUCCESS)
+        }
+        ApprovalCommand::Test { settings } => {
+            let mut config = settings.resolve()?;
+            if config.approval.ask == AskWhere::Screen {
+                config.approval.ask = AskWhere::Remote;
+            }
+            // Only the approval settings matter here, not the model's.
+            let check = Config { approval: config.approval.clone(), ..test_config() };
+            check.validate()?;
+            let ntfy = approval::Ntfy::new(&config.approval.ntfy)?;
+            let seconds = config.approval.timeout_secs;
+            let mut question = ntfy
+                .ask(
+                    "ClawDive: test prompt",
+                    "This is a test. Tap Allow or Deny; nothing will happen on your Mac.",
+                    Duration::from_secs(seconds),
+                )
+                .context("sending the test prompt")?;
+            eprintln!("sent. Waiting up to {seconds} s for your answer…");
+            let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+            loop {
+                if let Some(answer) = question.poll() {
+                    println!("{}", if answer { "allowed" } else { "denied" });
+                    eprintln!("remote approval works.");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("no answer in time. In a real run this would decline the action.");
+                    return Ok(ExitCode::from(1));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// A configuration whose model settings are valid, for checking the rest.
+fn test_config() -> Config {
+    Config { model: Preset::Anthropic.model_config(), ..Config::default() }
 }
 
 fn command_init(preset: Preset, path: Option<PathBuf>, force: bool) -> Result<ExitCode> {
@@ -505,6 +604,7 @@ fn main() -> ExitCode {
         Command::Engine { settings, dry_run, trace_dir } => {
             command_engine(settings, *dry_run, trace_dir.clone())
         }
+        Command::Approval { command } => command_approval(command),
         Command::Doctor { settings } => command_doctor(settings),
         Command::Init { preset, path, force } => command_init(*preset, path.clone(), *force),
         Command::Config { settings } => command_config(settings),

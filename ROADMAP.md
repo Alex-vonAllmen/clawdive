@@ -29,7 +29,7 @@ What has been confirmed, and how:
 | OpenRouter | Four models completed a short task against the live service, with the mock desktop |
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
-| Everything else | 177 tests on Linux and macOS in CI |
+| Everything else | 198 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -96,7 +96,7 @@ Two other open-source projects cover the same ground, both MIT-licensed and both
 | Interface | Mac app, voice, shortcut | Mac app with installer, voice, shortcut; Windows and Linux previews | Command line; a Mac app preview |
 | Speed design | Persistent session, batches, settle detection | Continuous screen, commands run as they stream, a separate fast model for quick judgments | Batches; the rest is on this roadmap |
 | Screens for sensitive content before sending | No | Blacks out password fields; can limit capture to one app | No |
-| Approval away from the Mac | No | No | No |
+| Approval away from the Mac | No | No | Yes, through ntfy |
 | Machine-checked safety rules | No | No | Yes |
 
 This is from reading their documentation and source, not from running them. Freefall in particular already offers most of ClawDive's intended end state and is the one to try first for someone who simply wants such a tool today.
@@ -125,25 +125,24 @@ If any layer fails or times out, the screenshot is not sent.
 
 ### Approval away from the screen
 
-**Goal.** An approval prompt reaches the user's phone, and their answer comes back, when the Mac has no screen or the user is not at it.
+**Status: built for ntfy; not yet tried with a phone.** The prompt's format was checked against the real ntfy server, which stored it as intended with both buttons. Receiving the answer is tested against a stand-in server only: the machine it was developed on shares a network address that ran out of the public server's daily quota.
 
-**Shape.** The engine sends each approval request to every configured channel, the on-screen dialog among them, and takes the first answer. No answer within the time limit declines, as now. It belongs in the engine, so it works for the command line on a screenless Mac as well as for the app.
+An approval prompt can go to the user's phone through ntfy, alone or alongside the prompt on the screen; with both, the first answer counts and the other prompt is withdrawn. It lives in the engine, so it works for the command line on a screenless Mac and behind the app. See "Approval on your phone" in the README.
 
-Channels considered:
+- Each prompt carries a random one-time code, and only an answer with that code counts.
+- No answer in time, an unreachable server, a wrong code and a malformed answer all decline.
+- The answer goes to the same approval gate as an answer given on the screen; nothing about the gate changed.
+- `detail = "minimal"` keeps the action's content out of the notification.
 
-| Channel | For | Against |
-|---|---|---|
-| ntfy | Open source, plain HTTP, phone apps with Allow and Deny buttons, can be self-hosted, needs no inbound connection to the Mac | On the public server, messages pass through a third party |
-| Telegram bot | Widely used, buttons, replies can be limited to one account, no inbound connection | Not end-to-end encrypted; needs a bot |
-| Signal | End-to-end encrypted | Heavy to set up on a Mac |
-| Own phone app | Best experience | A second app to build, and Apple's push service |
+**Still open.**
 
-**Open questions.**
-
-- **Whoever can answer can authorise actions on the Mac.** Each request needs a one-time code that the answer must carry, answers must expire, and only the owner's account may answer.
-- **What the message says.** It describes an action on the user's screen and travels through someone else's server. It should say as little as is needed, and include no screenshot unless the user turns that on. This meets the item above.
-- **Starting tasks remotely** is the natural next request, and a much larger risk than approving them: it makes the channel a remote control for the Mac. It needs its own decision.
-- Which channel to build first is undecided.
+- It has not been used with a real phone. Whether the ntfy apps' buttons behave as documented on iOS and Android is untested.
+- The public ntfy server allows 250 messages a day and 60 requests per five minutes from one network address. One approval costs one message and one long-lived connection, which fits easily, but a shared address (an office, a VPN) can run out through no fault of ClawDive. A blocked prompt is retried for up to about 90 seconds and then declines.
+- The topic name is the only secret on a server without accounts. A leaked config file means a stranger can approve actions.
+- A question from the model cannot be answered remotely; ntfy's buttons carry no typed text.
+- **Starting tasks remotely** is the natural next request and a much larger risk than approving them: it makes the channel a remote control for the Mac. It needs its own decision.
+- Other channels (a Telegram bot, Signal, a phone app of our own) are not built. The code is written so that one can be added beside ntfy.
+- The Swift app does not yet act on the engine's `cancel` event, so its prompt stays up after an answer from the phone.
 
 ## Open
 

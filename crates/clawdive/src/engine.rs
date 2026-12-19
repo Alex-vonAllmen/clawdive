@@ -20,12 +20,14 @@
 //! unapproved action. See `docs/engine-protocol.md` for every message.
 
 use crate::agent::{Agent, Outcome, RunOptions, Timings};
+use crate::approval::{notify_finished, ApprovalUi};
+use crate::config::AskWhere;
 use crate::config::{Config, Typing};
 use crate::desktop::keymap;
 use crate::desktop::{Desktop, Frame, RawCapture};
 use crate::llm::pricing::{Cost, Totals};
 use crate::llm::Model;
-use crate::ui::{Report, Ui};
+use crate::ui::{PendingConfirm, Report, Ui};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use clawdive_core::action::{Action, Button, Step};
@@ -123,15 +125,19 @@ impl Host {
         }
     }
 
-    /// Sends a request and waits for the reply with the same id.
-    fn request(&mut self, mut message: Value, timeout: Duration) -> Result<Value> {
+    /// Sends a request without waiting for its reply, and returns its id.
+    fn begin(&mut self, mut message: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         message["id"] = json!(id);
-        let kind = message["type"].as_str().unwrap_or("request").to_string();
         self.send(message);
+        id
+    }
 
-        let deadline = Instant::now() + timeout;
+    /// Waits up to `wait` for the reply to request `id`. `Ok(None)` if it
+    /// has not arrived by then.
+    fn poll_reply(&mut self, id: u64, wait: Duration) -> Result<Option<Value>> {
+        let deadline = Instant::now() + wait;
         loop {
             if self.closed {
                 bail!("the host closed the connection");
@@ -142,7 +148,7 @@ impl Host {
                     if reply.get("type").and_then(Value::as_str) == Some("reply")
                         && reply.get("id").and_then(Value::as_u64) == Some(id) =>
                 {
-                    return Ok(reply);
+                    return Ok(Some(reply));
                 }
                 Ok(Incoming::Message(other)) => self.note(&other),
                 Ok(Incoming::Garbage(_)) => {}
@@ -150,10 +156,18 @@ impl Host {
                     self.closed = true;
                     bail!("the host closed the connection");
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    bail!("the host did not answer the \"{kind}\" request in {} s", timeout.as_secs())
-                }
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
             }
+        }
+    }
+
+    /// Sends a request and waits for the reply with the same id.
+    fn request(&mut self, message: Value, timeout: Duration) -> Result<Value> {
+        let kind = message["type"].as_str().unwrap_or("request").to_string();
+        let id = self.begin(message);
+        match self.poll_reply(id, timeout)? {
+            Some(reply) => Ok(reply),
+            None => bail!("the host did not answer the \"{kind}\" request in {} s", timeout.as_secs()),
         }
     }
 
@@ -318,14 +332,47 @@ struct RemoteUi {
     host: Rc<RefCell<Host>>,
 }
 
+/// The `confirm` request sent to the host.
+fn confirm_request(step: &Step, reason: Reason) -> Value {
+    json!({
+        "type": "confirm",
+        "action": step.action.describe(),
+        "reason": reason.to_string(),
+        "note": step.note,
+    })
+}
+
+/// A `confirm` request the host has not answered yet.
+struct HostConfirm {
+    host: Rc<RefCell<Host>>,
+    id: u64,
+}
+
+impl PendingConfirm for HostConfirm {
+    fn poll(&mut self, wait: Duration) -> Option<bool> {
+        match self.host.borrow_mut().poll_reply(self.id, wait) {
+            Ok(Some(reply)) => Some(reply.get("approved").and_then(Value::as_bool) == Some(true)),
+            Ok(None) => None,
+            // A host that has gone away cannot approve anything.
+            Err(_) => Some(false),
+        }
+    }
+
+    fn cancel(&mut self) {
+        // The host should take its prompt down. A reply that still arrives
+        // is ignored, since nothing waits for this id any more.
+        self.host.borrow_mut().send(json!({"type": "cancel", "id": self.id}));
+    }
+}
+
 impl Ui for RemoteUi {
+    fn begin_confirm<'a>(&'a mut self, step: &Step, reason: Reason) -> Option<Box<dyn PendingConfirm + 'a>> {
+        let id = self.host.borrow_mut().begin(confirm_request(step, reason));
+        Some(Box::new(HostConfirm { host: self.host.clone(), id }))
+    }
+
     fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
-        let request = json!({
-            "type": "confirm",
-            "action": step.action.describe(),
-            "reason": reason.to_string(),
-            "note": step.note,
-        });
+        let request = confirm_request(step, reason);
         // Only an explicit yes approves. A timeout, a closed connection or a
         // malformed reply all decline.
         match self.host.borrow_mut().request(request, USER_TIMEOUT) {
@@ -451,10 +498,31 @@ pub fn serve(
                 }
                 host.borrow_mut().stop_requested = false;
                 let mut desktop = RemoteDesktop { host: host.clone(), typing: config.agent.typing };
-                let mut ui = RemoteUi { host: host.clone() };
-                let mut agent = Agent::new(model, &mut desktop, &mut ui, config, options.clone());
+                let mut screen = RemoteUi { host: host.clone() };
+                // With remote approval on, prompts also or only go to the
+                // user's phone; everything else still goes to the host.
+                let mut phone;
+                let ui: &mut dyn Ui = if config.approval.ask == AskWhere::Screen {
+                    &mut screen
+                } else {
+                    match ApprovalUi::new(&mut screen, &config.approval) {
+                        Ok(wrapped) => {
+                            phone = wrapped;
+                            &mut phone
+                        }
+                        Err(error) => {
+                            let text = format!("remote approval is not available: {error:#}");
+                            host.borrow_mut().send(
+                                json!({"type": "finished", "outcome": "failed", "steps": 0, "text": text}),
+                            );
+                            continue;
+                        }
+                    }
+                };
+                let mut agent = Agent::new(model, &mut desktop, ui, config, options.clone());
                 let outcome = agent.run(&task);
                 let message = finished(&outcome, &agent.totals, &agent.timings);
+                notify_finished(&config.approval, &outcome);
                 host.borrow_mut().send(message);
             }
             // A stop with nothing running, or a stray reply: nothing to do.
