@@ -320,7 +320,7 @@ struct RemoteUi {
 fn confirm_request(step: &Step, reason: Reason) -> Value {
     json!({
         "type": "confirm",
-        "action": step.action.describe(),
+        "action": step.action.describe_for_approval(crate::ui::PROMPT_TEXT_CHARS),
         "reason": reason.to_string(),
         "note": step.note,
     })

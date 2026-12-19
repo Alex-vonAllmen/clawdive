@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (228 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (230 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -194,7 +194,7 @@ The second line's `event` is `approved`, `declined`, `timed_out` (nobody answere
 - **Nothing is approved off the record.** If the log cannot be written, the prompt is not raised and the action is declined.
 - **It records prompts, not every action.** Actions that needed no approval are not in it. For a full record of one run, use `--trace-dir`.
 - **It is not tamper-proof.** The file is readable and writable only by your account (mode 600), but anyone acting as you can edit it. For an audit that has to hold against that, ship the file elsewhere as it grows.
-- **It quotes actions**, text about to be typed included, the same as the prompt did.
+- **It quotes actions**, text about to be typed included, the same as the prompt did. A prompt shows typed text whole up to 2,000 characters; beyond that it says how many characters it leaves out, and so does the log.
 
 To move it, set `audit_log` under `[approval]` to a path, or set `CLAWDIVE_AUDIT_LOG`. `audit_log = "off"` keeps no record.
 
@@ -280,7 +280,7 @@ A result carries the state (`running`, `done`, `step_limit`, `stopped`, `needs_i
 What the calling agent can and cannot do:
 
 - **It chooses the task's text, a dry run, and how long to wait. Nothing else.** The model, the approval gate and where prompts go come from your config. The tools take no argument that reaches them.
-- **You approve, not the caller.** Consequential actions are put to you as always. On the screen that means a system dialog; with nobody at the Mac, set up [approval on your phone](#approval-on-your-phone). Where no prompt can be shown, the action is declined.
+- **You approve, not the caller.** Consequential actions are put to you as always. The caller is told at once when one is waiting, with the action, the reason and where you were asked, so that it can tell you; it has no way to answer the prompt itself. On the screen that means a system dialog; with nobody at the Mac, set up [approval on your phone](#approval-on-your-phone). Where no prompt can be shown, the action is declined.
 - **The server refuses to start with `confirm = "never"`.** With tasks coming from another program, that would leave nothing between it and your Mac.
 - **Every task it starts is recorded** in the [approval log](#approval-log) before it runs, as a `task_started` line with the task, the time and the name the client gave for itself. That name is not verified. If the line cannot be written, the task does not start.
 - **Stopping:** `stop_task` always works. A client that launched the server can also cancel the `run_task` call or close the connection, after which the server stops the task and exits; over HTTP, silence does that job (see above). A stop takes effect before the next action, and wins over an approval that arrives after it. The pointer-in-the-corner gesture still works at the Mac.

@@ -30,7 +30,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 228 tests on Linux and macOS in CI |
+| Everything else | 230 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -168,7 +168,8 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 - Two servers at once (one launched by a local agent, one on HTTP), or a server and the command line, can each run a task on the same desktop at the same time. Nothing stops that yet; it needs a lock that all of them share.
 - Starting the HTTP server at login, without a terminal, is untried: macOS would ask for Screen Recording and Accessibility for `clawdive` itself.
 - **Approvals through the caller.** A user who talks to OpenClaw in a chat channel wants the approval prompt there too. The way that keeps a person in the loop is a fourth tool that answers the open prompt, configured in OpenClaw so that each call to it is put to the operator by OpenClaw's own approval prompt (buttons its gateway delivers, not text its model writes). ClawDive cannot check that a person was asked: with this on, the gate is as strong as the caller's approval settings. It has to be off by default, logged as its own channel, and raced against the screen and the phone like they are raced against each other. Not built.
-- The one task OpenClaw's agent has started was short enough to finish inside the first call. What its model does with "still running", and with an action that waits for approval, is unknown.
+- The first task that needed approval, started by OpenClaw's agent, showed its prompt on the Mac mini and nowhere else: the caller was told only when its wait ran out, and the server's log said nothing. Both are fixed (a waiting call is answered as soon as a prompt has been open for a moment, and the log says what is waiting and how it ended), but what OpenClaw's model then does with that answer has not been seen.
+- The prompt in that run cut the typed text short. Prompts now show typed text whole up to 2,000 characters and say what they leave out beyond that.
 - macOS grants Screen Recording and Accessibility per app. Which app that is when OpenClaw's gateway launches the server has not been checked.
 - A stop does not take down a prompt that is already open. The prompt stays until it is answered or times out; the action then does not run.
 - When the client disconnects while a prompt is open, the server exits after five seconds and the log keeps the prompt as unsettled. A dialog left on the screen then does nothing.
@@ -245,7 +246,7 @@ Not started, and it conflicts with "any model": only providers with a real-time 
 - Clicks on consequential buttons are not caught unless the model flags them (item 3 above).
 - Text containing a line break always asks for approval, because a line break submits when typed key by key. With paste typing it does not submit, so that prompt is stricter than it needs to be.
 - Prompt injection from on-screen content is mitigated by the prompt and the approval gate, not prevented.
-- A line break in typed text always asks, because it sends in chat apps. In a browser's address bar it only loads a page, and the first hands-on run of the app asked there. The gate cannot tell the two apart without knowing which field has the focus; the accessibility-label check above would give it that. Until then it stays cautious.
+- A line break in typed text always asks, because it sends in chat apps. In a browser's address bar it only loads a page, and two hands-on runs asked there (confirmed from the prompt itself: a URL typed with a line break at its end). The gate cannot tell the two apart without knowing which field has the focus; the accessibility-label check above would give it that. Until then it stays cautious.
 
 ### Cost reporting
 

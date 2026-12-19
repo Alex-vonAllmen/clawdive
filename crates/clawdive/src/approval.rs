@@ -71,7 +71,8 @@ pub fn approval_text(step: &Step, reason: Reason, detail: Detail) -> String {
         Detail::Full => {
             let note =
                 step.note.as_deref().map(|note| format!("\n\nThe model says: {note}")).unwrap_or_default();
-            format!("{}\n\nAsked because {reason}.{note}", step.action.describe())
+            // A notification has less room than a dialog.
+            format!("{}\n\nAsked because {reason}.{note}", step.action.describe_for_approval(1000))
         }
         Detail::Minimal => {
             format!("ClawDive wants to do {}.\n\nAsked because {reason}.", kind_of(&step.action))
@@ -399,7 +400,8 @@ impl AuditLog {
             "id": id,
             "at": now_rfc3339(),
             "task": task,
-            "action": step.action.describe(),
+            // What the prompt on the screen showed.
+            "action": step.action.describe_for_approval(crate::ui::PROMPT_TEXT_CHARS),
             "reason": reason.to_string(),
             "note": step.note,
             "asked_on": channels,
