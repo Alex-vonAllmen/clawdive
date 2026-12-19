@@ -142,6 +142,27 @@ impl Action {
             Action::Done { summary } => format!("done: {}", truncate(summary, 200)),
         }
     }
+
+    /// The action as an approval prompt shows it.
+    ///
+    /// [`Action::describe`] cuts typed text short, which suits a progress
+    /// line. Someone asked to allow the text must see it: here it is shown
+    /// whole up to `max_chars`, and when it is longer the description says
+    /// how much is left out, so that nobody allows text they believe they
+    /// have read in full.
+    pub fn describe_for_approval(&self, max_chars: usize) -> String {
+        match self {
+            Action::Type { text } => {
+                let total = text.chars().count();
+                if total <= max_chars {
+                    return format!("type {text:?}");
+                }
+                let shown: String = text.chars().take(max_chars).collect();
+                format!("type {shown:?} and {} more characters that are NOT shown here", total - max_chars)
+            }
+            other => other.describe(),
+        }
+    }
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -562,5 +583,26 @@ mod tests {
         );
         let step = parse(json!({"action": "click", "x": u64::MAX, "y": 0})).unwrap();
         assert!(matches!(step.action, Action::Click { at: ModelPoint { x: i64::MAX, y: 0 }, .. }));
+    }
+
+    #[test]
+    fn an_approval_prompt_shows_typed_text_whole_or_says_what_it_leaves_out() {
+        let url = format!("https://mail.example/?body={}\n", "x".repeat(300));
+        let action = Action::Type { text: url.clone() };
+        // A progress line is cut short.
+        assert!(action.describe().chars().count() < 140);
+        // A prompt is not, and the line break at the end stays visible.
+        let shown = action.describe_for_approval(2000);
+        assert_eq!(shown, format!("type {url:?}"));
+        assert!(shown.ends_with("\\n\""));
+        // Beyond the limit it says how much is missing, rather than trailing off.
+        let cut = action.describe_for_approval(100);
+        assert!(cut.ends_with(&format!(
+            "and {} more characters that are NOT shown here",
+            url.chars().count() - 100
+        )));
+        // Other actions read as they always do.
+        let key = Action::Key { keys: "cmd+return".into() };
+        assert_eq!(key.describe_for_approval(2000), key.describe());
     }
 }

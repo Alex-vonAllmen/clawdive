@@ -2300,3 +2300,49 @@ fn mcp_over_http_needs_a_token_and_stays_on_this_machine() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("does not run with confirm = \"never\""));
 }
+
+#[test]
+fn mcp_tells_the_caller_at_once_when_an_action_waits_for_approval() {
+    let (model, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+delete", "note": "Delete the file"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Finished."}]))),
+    ]);
+    // Asked on the owner's phone, where nobody answers for a while.
+    let ntfy = FakeNtfy::start(Phone::Silent);
+    let directory = tempfile::tempdir().unwrap();
+    let config = approval_config_file(directory.path(), &model, &ntfy, "remote");
+    let mut client = McpClient::connected(&model, &["--config", config.to_str().unwrap()], &[]);
+
+    // The call was willing to wait 30 seconds, but an open prompt is news:
+    // it comes back as soon as the prompt is raised.
+    let called = std::time::Instant::now();
+    let result = client.call("run_task", json!({"task": "delete the old report", "wait_secs": 30}));
+    assert!(called.elapsed() < Duration::from_secs(15), "{:?}", called.elapsed());
+    let content = &result["structuredContent"];
+    assert_eq!(content["state"], "running", "{result}");
+    assert_eq!(
+        content["waiting_for_approval"],
+        json!({"action": "press cmd+delete", "reason": "this shortcut deletes things", "asked_on": ["phone"]})
+    );
+    assert_eq!(content["approvals"], json!({"asked": 1, "approved": 0, "declined": 0}));
+    let text = result["content"][0]["text"].as_str().unwrap();
+    for part in [
+        "WAITING FOR APPROVAL",
+        "\"press cmd+delete\"",
+        "on the owner's phone",
+        "this shortcut deletes things",
+        "Tell your user this now",
+        "you cannot approve it yourself",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    // Said once. While the same prompt stays open, the next call waits its
+    // time out like any other, so a caller cannot spin on it.
+    let called = std::time::Instant::now();
+    let again = client.call("task_status", json!({"wait_secs": 2}));
+    assert!(called.elapsed() >= Duration::from_millis(1800), "{:?}", called.elapsed());
+    assert_eq!(again["structuredContent"]["state"], "running");
+    assert_eq!(again["structuredContent"]["waiting_for_approval"]["action"], "press cmd+delete");
+    assert!(again["content"][0]["text"].as_str().unwrap().contains("WAITING FOR APPROVAL"));
+}

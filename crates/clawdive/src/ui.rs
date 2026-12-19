@@ -158,8 +158,12 @@ fn dialog_allowed(output: &str) -> bool {
     output.contains("button returned:Allow")
 }
 
+/// How much typed text a prompt on the screen shows before it says that
+/// the rest is left out.
+pub const PROMPT_TEXT_CHARS: usize = 2000;
+
 fn confirm_message(step: &Step, reason: Reason) -> String {
-    let action = step.action.describe();
+    let action = step.action.describe_for_approval(PROMPT_TEXT_CHARS);
     let note = step.note.as_deref().map(|note| format!("\n\nThe model says: {note}")).unwrap_or_default();
     format!("Allow this action?\n\n{action}\n\nAsked because {reason}.{note}")
 }
