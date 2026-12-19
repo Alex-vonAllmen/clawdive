@@ -55,9 +55,12 @@ impl Action {
         match self {
             Action::Move { .. } => Kind::Aim,
             Action::Click { .. } | Action::Drag { .. } | Action::Scroll { .. } => Kind::Pointer,
-            Action::Type { .. } | Action::Key { .. } | Action::OpenApp { .. } => Kind::Change,
+            // A command may change anything, the screen included.
+            Action::Type { .. } | Action::Key { .. } | Action::OpenApp { .. } | Action::Run { .. } => {
+                Kind::Change
+            }
             Action::Wait { .. } => Kind::Pause,
-            Action::Ask { .. } | Action::Done { .. } => Kind::Terminal,
+            Action::Ask { .. } | Action::Done { .. } | Action::UseScreen { .. } => Kind::Terminal,
         }
     }
 }

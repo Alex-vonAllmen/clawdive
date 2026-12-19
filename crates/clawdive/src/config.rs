@@ -387,6 +387,52 @@ impl Default for McpConfig {
     }
 }
 
+/// A command-line program the agent may run in place of driving the screen.
+/// Its name is the key of its `[tools.<name>]` section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ToolConfig {
+    /// The program's file. Empty to look the name up on the `PATH`.
+    pub path: String,
+    /// What the tool is for, in a sentence. Shown to the model.
+    pub about: String,
+    /// How to use it. Shown to the model, which otherwise reads the tool's
+    /// own help first.
+    pub usage: String,
+    /// Commands that run without asking, as argument patterns: `*` stands
+    /// for one argument, a final `**` for any further ones. Everything else
+    /// is put to the user.
+    pub safe: Vec<String>,
+    /// Environment variables the tool needs, by name. It gets these and a
+    /// few basics, not the rest of ClawDive's environment.
+    pub env: Vec<String>,
+    /// Longest a command may run, in seconds.
+    pub timeout_secs: u64,
+}
+
+impl Default for ToolConfig {
+    fn default() -> Self {
+        ToolConfig {
+            path: String::new(),
+            about: String::new(),
+            usage: String::new(),
+            safe: Vec::new(),
+            env: Vec::new(),
+            timeout_secs: 60,
+        }
+    }
+}
+
+/// Models for jobs other than driving the screen. A job without one of its
+/// own is done by the main `[model]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ModelsConfig {
+    /// The commander: decides whether command-line tools can do the task,
+    /// and runs them. It needs no vision, so a small fast model suits it.
+    pub commander: Option<ModelConfig>,
+}
+
 /// The whole configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -403,6 +449,10 @@ pub struct Config {
     pub app: AppConfig,
     /// How other agents reach the MCP server.
     pub mcp: McpConfig,
+    /// Models for jobs other than driving the screen.
+    pub models: ModelsConfig,
+    /// Command-line programs the agent may run, by name.
+    pub tools: std::collections::BTreeMap<String, ToolConfig>,
 }
 
 /// A named starting point for [`ModelConfig`].
@@ -414,6 +464,8 @@ pub enum Preset {
     Openai,
     /// OpenRouter.
     Openrouter,
+    /// Google's Gemini API.
+    Gemini,
     /// Ollama on this machine.
     Ollama,
     /// LM Studio on this machine.
@@ -445,6 +497,14 @@ impl Preset {
             Preset::Openrouter => ModelConfig {
                 base_url: "https://openrouter.ai/api/v1".into(),
                 api_key_env: "OPENROUTER_API_KEY".into(),
+                ..base
+            },
+            // Through Google's OpenAI-compatible endpoint. Gemini models
+            // give positions on a 0 to 1000 grid.
+            Preset::Gemini => ModelConfig {
+                base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+                api_key_env: "GEMINI_API_KEY".into(),
+                coordinates: Coordinates::Normalized1000,
                 ..base
             },
             Preset::Ollama => ModelConfig {
@@ -525,6 +585,31 @@ impl Config {
             bail!("agent.max_steps must be at least 1");
         }
         check_shortcut(&self.app.shortcut)?;
+        for (name, tool) in &self.tools {
+            let plain = !name.is_empty()
+                && name.len() <= 64
+                && !name.starts_with('-')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+".contains(c));
+            if !plain {
+                bail!("[tools.{name}]: a tool's name must be a plain program name, without a path or spaces");
+            }
+            if !tool.path.is_empty() && !Path::new(&tool.path).is_absolute() {
+                bail!("tools.{name}.path must be a full path starting with / (got {:?})", tool.path);
+            }
+            if !(1..=3600).contains(&tool.timeout_secs) {
+                bail!("tools.{name}.timeout_secs must be between 1 and 3600");
+            }
+            if tool.safe.iter().any(|pattern| {
+                pattern.contains("**") && !pattern.trim_end().ends_with(" **") && pattern.trim() != "**"
+            }) {
+                bail!("tools.{name}.safe: ** may only be the last word of a pattern");
+            }
+        }
+        if let Some(commander) = &self.models.commander {
+            if commander.base_url.trim().is_empty() || commander.model.trim().is_empty() {
+                bail!("[models.commander] needs base_url and model, like [model]");
+            }
+        }
         if self
             .mcp
             .listen
@@ -713,6 +798,31 @@ abandon_after_secs = 300
 # answer it gives is logged as such, and announced on your phone if you use
 # phone approval.
 agent_may_approve = false
+
+# Command-line tools ClawDive may use in place of the screen. Where one of
+# them can do the task, no screenshot is taken and the task is done in a
+# fraction of the time. Only the programs listed here can be run, each is
+# started directly with its arguments (no shell), and a command is put to you
+# for approval unless it matches one of the tool's `safe` patterns. In a
+# pattern, * stands for one argument and a final ** for any further ones.
+# A tool's own --help never asks.
+#
+# [tools.gog]
+# about = "Google Workspace from the command line: Gmail, Calendar, Drive."
+# safe = ["gmail search **", "calendar list **"]
+# env = ["GOG_ACCOUNT"]        # variables the tool needs; it gets no others
+# path = ""                    # set a full path if it is not on the PATH
+# timeout_secs = 60
+
+# The commander decides whether those tools can do a task, and runs them. It
+# reads no screenshots, so a small fast model suits it. Without this section
+# the main [model] does the job. The fields are the same as in [model].
+#
+# [models.commander]
+# provider = "anthropic"
+# base_url = "https://api.anthropic.com"
+# model = "claude-haiku-5-5"
+# api_key_env = "ANTHROPIC_API_KEY"
 "#,
             base_url = m.base_url,
             api_key_env = m.api_key_env,
@@ -735,10 +845,11 @@ agent_may_approve = false
 mod tests {
     use super::*;
 
-    const PRESETS: [Preset; 6] = [
+    const PRESETS: [Preset; 7] = [
         Preset::Anthropic,
         Preset::Openai,
         Preset::Openrouter,
+        Preset::Gemini,
         Preset::Ollama,
         Preset::Lmstudio,
         Preset::Llamacpp,

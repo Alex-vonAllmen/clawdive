@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (235 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (257 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -94,6 +94,8 @@ Settings that matter when a model misbehaves:
 - `keep_images = 2` for models with small context windows. Only the newest screenshots are sent.
 - `[model.extra_body]` and `[model.extra_headers]` for anything a particular server needs.
 
+Presets exist for `anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, `lmstudio` and `llamacpp` (`clawdive init --preset NAME`). The `openai`, `gemini` and local ones leave the model's name for you to fill in. The `gemini` preset uses Google's OpenAI-compatible endpoint and the 0-1000 grid; it has not been run against Google's API.
+
 Small local models are much less reliable at this than large hosted ones. Clicking the right pixel from a screenshot is hard, and a 7B vision model will miss often.
 
 ### OpenRouter
@@ -124,6 +126,61 @@ Then set `model` to a vision model you have pulled, and check two things:
 - **Tool calling.** If the model does not support tools, set `tool_mode = "json"`.
 
 The preset sends only the two most recent screenshots (`keep_images = 2`) to keep prompts small.
+
+## Command-line tools before the screen
+
+Driving the screen is the slow way to do most things. A mail sent through Gmail's web page takes about ten model calls with a screenshot each; `gog gmail send` is one command. So where a command-line tool you have installed can do the task, ClawDive uses it, and looks at the screen only when it must. A task done by command sends no screenshot anywhere.
+
+Nothing is used until you say so:
+
+```bash
+clawdive tools
+```
+
+That shows the tools ClawDive knows that are installed on this Mac, and asks which it may use. For each, it also asks whether the tool's reading commands (searching mail, listing events) may run without asking. Everything else a tool does is put to you first. Your answers go into the config file as `[tools.NAME]` sections, which you can also edit by hand, for instance to add a program ClawDive does not know:
+
+```toml
+[tools.gog]
+about = "Google Workspace: Gmail, Calendar, Drive."
+safe = ["gmail search **", "calendar events **"]
+env = ["GOG_ACCOUNT"]
+```
+
+How a task then runs:
+
+1. The task and the list of tools go to a model, with no screenshot. Its first reply either runs a command or says the task needs the screen. That reply is the decision; there is no separate routing call.
+2. Commands run until the task is done, or until the model hands over to the screen.
+3. The screen works as before, and is told what was already tried.
+
+With no tools listed, tasks start on the screen as they always did, with no added delay.
+
+The rules for commands, which are stricter than for the screen:
+
+- **Only listed tools.** Nothing else on the `PATH` can be run. A command naming another program is refused without troubling you.
+- **No shell.** A program is started directly with its arguments: no pipes, no redirection, no wildcards, no chaining.
+- **Asked by default.** A command is put to you, with the exact program and arguments, unless it matches one of the tool's `safe` patterns. In a pattern, `*` stands for one argument and a final `**` for any further ones. A tool's own `--help` never asks. `safe = ["**"]` turns asking off for that tool.
+- **The same gate, channels and log** as for clicks: prompts go to the screen, your phone or the agent as configured, and into the approval log.
+- **Bounded.** Each command has a time limit (`timeout_secs`, 60 by default) and an output limit, and gets a small fixed environment plus the variables named in `env`, not ClawDive's own.
+
+What you should know:
+
+- **What a command prints goes to the model**, like a screenshot does. A mail search sends the subjects it finds to whichever model you configured. Blanking secrets in that text before it leaves the Mac is planned and not built.
+- **`safe` patterns are yours to get right.** A pattern ending in `**` allows any further arguments, options included.
+- **Status.** Tested with a real small model against a stand-in tool: it searched mail by command in about five seconds with no screenshot, handed a Notes task to the screen in 1.4 seconds, and a send waited for approval. Not yet tried with a real tool on a real Mac.
+
+### A model for each job
+
+Deciding and running commands needs no vision, so it can go to a smaller, faster model than the one that drives the screen:
+
+```toml
+[models.commander]
+provider = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude-haiku-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+```
+
+The fields are those of `[model]`. Without this section the main model does both jobs. The timing line of each run shows how long the first decision took.
 
 ## Approval on your phone
 
@@ -358,7 +415,8 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 - the model marked as consequential (the prompt tells it to mark anything that sends, deletes, pays, changes settings or runs a command),
 - is a shortcut that deletes, sends or logs out (⌘⌫, ⌘↩, ⇧⌘Q and similar),
 - types text containing a line break, which submits in many apps (a single web address followed by Return is let through: that is how a page is loaded from the address bar),
-- types text that looks like a destructive or privileged shell command.
+- types text that looks like a destructive or privileged shell command,
+- runs a command-line tool, unless the command matches a pattern you marked as safe for that tool.
 
 `confirm = "always"` asks before every action. `confirm = "never"` turns approval off.
 
@@ -385,6 +443,7 @@ The safety-critical logic lives in `clawdive-core`, a crate with no I/O and no `
 | A mapped coordinate is always on the screen | Every coordinate and every image and screen size |
 | Coordinate mapping cannot overflow or panic | All inputs |
 | A run never takes more steps than its budget | All budgets |
+| A command runs unasked only where the user marked it safe, the model did not flag it, and the mode is not `always`; otherwise only after a yes, and never after a no | All modes, flags and answers |
 | In a sequence of actions, nothing is aimed at a screen that an earlier action may have changed; `done` and `ask` run only alone; at most eight run | Every sequence of up to nine actions |
 
 Kani found one real bug during development: an integer overflow in coordinate mapping at extreme sizes. It is fixed and has a regression test.
@@ -394,7 +453,8 @@ The desktop layer can only execute an `Approved` token, and only the gate can co
 What the proofs do **not** cover:
 
 - Whether an action is *classified* as consequential. That is a heuristic (see Safety).
-- String handling: JSON extraction, key names and shell patterns are covered by unit and property tests, not proofs.
+- String handling: JSON extraction, key names, shell patterns and the matching of a command against the patterns you marked safe are covered by unit and property tests, not proofs.
+- That the gate applies its rule to an action carrying text (typing, key presses, commands) is tested, not proved; the token proofs cover the pointer actions.
 - The macOS layer, the HTTP clients and the agent loop, which are tested but not proved.
 - The compiler. Unlike Anthropic's Rattle, nothing here is verified down to machine code; `rustc` and LLVM are trusted.
 

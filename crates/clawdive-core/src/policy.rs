@@ -42,6 +42,8 @@ pub enum Reason {
     LineBreak,
     /// Confirmation mode is [`ConfirmMode::Always`].
     EveryAction,
+    /// A command that the user has not marked as safe to run unasked.
+    Command,
 }
 
 impl fmt::Display for Reason {
@@ -54,6 +56,7 @@ impl fmt::Display for Reason {
             Reason::ShellCommand => "the text looks like a destructive or privileged command",
             Reason::LineBreak => "the text contains a line break, which submits in many apps",
             Reason::EveryAction => "confirmation is required for every action",
+            Reason::Command => "commands are asked about unless you marked them as safe",
         })
     }
 }
@@ -103,6 +106,35 @@ const SHELL_PATTERNS: &[&str] = &[
 
 /// Classifies a step using the model's declaration and fixed rules.
 pub fn classify(step: &Step) -> Risk {
+    classify_in(step, false)
+}
+
+/// How risky a command is, from the two facts that decide it: whether the
+/// model declared it consequential, and whether the user marked this very
+/// command as safe to run unasked.
+///
+/// Kept apart from the action itself so that the rule can be proved for
+/// every combination (see `proofs.rs`).
+pub fn command_risk(declared: bool, marked_safe: bool) -> Risk {
+    if declared {
+        Risk::Consequential(Reason::DeclaredByModel)
+    } else if marked_safe {
+        Risk::Routine
+    } else {
+        Risk::Consequential(Reason::Command)
+    }
+}
+
+/// Classifies a step, given whether the user has marked this very command
+/// as safe to run unasked. The flag matters only for `run` actions.
+///
+/// A command is consequential unless the user said otherwise: it can do
+/// anything the program can, and nothing in its words tells a harmless one
+/// from a harmful one. The model's own declaration still counts on top.
+pub fn classify_in(step: &Step, marked_safe: bool) -> Risk {
+    if let Action::Run { .. } = step.action {
+        return command_risk(step.declared_consequential, marked_safe);
+    }
     if step.declared_consequential {
         return Risk::Consequential(Reason::DeclaredByModel);
     }
@@ -228,7 +260,18 @@ pub enum Authorization {
 ///
 /// `ask` is called at most once, and only when the gate requires an answer.
 pub fn authorize(mode: ConfirmMode, step: Step, ask: impl FnOnce(&Step, Reason) -> bool) -> Authorization {
-    let risk = classify(&step);
+    authorize_in(mode, step, false, ask)
+}
+
+/// [`authorize`] for a step that may be a command: `marked_safe` says
+/// whether the user has marked this very command as safe to run unasked.
+pub fn authorize_in(
+    mode: ConfirmMode,
+    step: Step,
+    marked_safe: bool,
+    ask: impl FnOnce(&Step, Reason) -> bool,
+) -> Authorization {
+    let risk = classify_in(&step, marked_safe);
     let touches = step.action.touches_desktop();
     match decide(mode, risk, touches, None) {
         Decision::Execute => Authorization::Approved(Approved { action: step.action }),
@@ -347,6 +390,37 @@ mod tests {
         // And an address longer than any real one is not waved through.
         let long = format!("https://example.com/{}\n", "a".repeat(2100));
         assert_eq!(risk(&long), Risk::Consequential(Reason::LineBreak));
+    }
+
+    #[test]
+    fn a_command_asks_unless_the_user_marked_it_safe() {
+        let run = || Action::Run { program: "gog".into(), args: vec!["gmail".into(), "search".into()] };
+        assert_eq!(classify(&step(run(), false)), Risk::Consequential(Reason::Command));
+        assert_eq!(classify_in(&step(run(), false), false), Risk::Consequential(Reason::Command));
+        assert_eq!(classify_in(&step(run(), false), true), Risk::Routine);
+        // The model's own declaration is not overridden by the user's mark.
+        assert_eq!(classify_in(&step(run(), true), true), Risk::Consequential(Reason::DeclaredByModel));
+        // The mark is about commands only.
+        assert_eq!(
+            classify_in(&step(typed("rm -rf ~"), false), true),
+            Risk::Consequential(Reason::ShellCommand)
+        );
+
+        // Not marked: asked, and a no means it does not run.
+        let mut asked = 0;
+        let result = authorize_in(ConfirmMode::Risky, step(run(), false), false, |_, reason| {
+            asked += 1;
+            assert_eq!(reason, Reason::Command);
+            false
+        });
+        assert!(matches!(result, Authorization::Declined(Reason::Command)));
+        assert_eq!(asked, 1);
+        // Marked safe: not asked in the default mode, asked in `Always`.
+        let result =
+            authorize_in(ConfirmMode::Risky, step(run(), false), true, |_, _| panic!("must not ask"));
+        assert!(matches!(result, Authorization::Approved(_)));
+        let result = authorize_in(ConfirmMode::Always, step(run(), false), true, |_, _| false);
+        assert!(matches!(result, Authorization::Declined(_)));
     }
 
     #[test]

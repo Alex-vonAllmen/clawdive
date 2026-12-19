@@ -257,7 +257,11 @@ pub fn wire_action(action: &Action, frame: &Frame, typing: Typing) -> Result<Val
         }),
         Action::Key { keys } => wire_keys(keys)?,
         Action::OpenApp { app } => json!({"action": "open_app", "app": app}),
-        Action::Wait { .. } | Action::Ask { .. } | Action::Done { .. } => {
+        Action::Wait { .. }
+        | Action::Ask { .. }
+        | Action::Done { .. }
+        | Action::Run { .. }
+        | Action::UseScreen { .. } => {
             bail!("this action is handled by the engine and is never sent to the host")
         }
     })
@@ -448,6 +452,7 @@ fn finished(outcome: &Outcome, totals: &Totals, timings: &Timings) -> Value {
             "capture": ms(timings.capture),
             "action": ms(timings.action),
             "pauses": ms(timings.settle),
+            "decision": ms(timings.decision),
             "user": ms(timings.user),
         },
     })
@@ -518,7 +523,26 @@ pub fn serve(
                     }
                 };
                 let ui: &mut dyn Ui = &mut approvals;
-                let mut agent = Agent::new(model, &mut desktop, ui, config, options.clone());
+                // Commands run here, in the engine, not in the host: they
+                // need no window, and this is where the gate is.
+                let mut commands = match crate::commands::Setup::from_config(config) {
+                    Ok(commands) => commands,
+                    Err(error) => {
+                        let text = format!("the commander's model is not available: {error:#}");
+                        host.borrow_mut()
+                            .send(json!({"type": "finished", "outcome": "failed", "steps": 0, "text": text}));
+                        continue;
+                    }
+                };
+                for notice in commands.notices() {
+                    ui.report(&Report::Info(notice));
+                }
+                let commander = commands.commander.as_deref().unwrap_or(model);
+                let mut agent = Agent::new(model, &mut desktop, ui, config, options.clone()).with_commands(
+                    commander,
+                    commands.mode,
+                    &mut commands.tools,
+                );
                 let outcome = agent.run(&task);
                 let message = finished(&outcome, &agent.totals, &agent.timings);
                 notify_finished(&config.approval, &outcome);

@@ -62,6 +62,8 @@ fn kind_of(action: &Action) -> &'static str {
         Action::Wait { .. } => "a wait",
         Action::Ask { .. } => "a question",
         Action::Done { .. } => "finishing",
+        Action::Run { .. } => "running a command",
+        Action::UseScreen { .. } => "moving to the screen",
     }
 }
 
