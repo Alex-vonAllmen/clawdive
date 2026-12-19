@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (272 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (283 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -418,7 +418,9 @@ Reading the per-call line:
 - **MB sent** is the screenshot data uploaded with that call. Every screenshot still in the conversation is uploaded again each step, so this grows through a run. `keep_images` caps it.
 - **in / out** are tokens. "cached" tokens were read from the provider's prompt cache at a fraction of the input price; "written to cache" tokens cost slightly more than normal input once, so that later steps can read them cheaply.
 
-In the time line, **pauses** are the fixed wait after each action for the screen to settle (`settle_ms`, 0.7 s by default) plus any waits the model asked for. Time you spend answering approval prompts is listed separately as "waiting for you".
+In the time line, **pauses** are the waits after each action for the screen to stop changing, plus any waits the model asked for.
+
+After an action ClawDive looks at the screen repeatedly and goes on once two looks in a row show the same thing, so a key press that changes nothing costs little and a loading page gets the time it needs, up to `settle_max_ms` (2.5 s). A blinking cursor, the pointer and the clock do not count as change, and a small region that never stops, such as a spinner, is let go after three looks. The last look is the screenshot the model gets, so it is not taken twice. `settle = "fixed"` under `[screen]` brings back a fixed pause of `settle_ms`. Time you spend answering approval prompts is listed separately as "waiting for you".
 
 Where the cost figure comes from, in order of preference:
 

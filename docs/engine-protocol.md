@@ -77,6 +77,7 @@ Reply:
 ```
 
 - `image` may be any size; the engine scales it for the model.
+- After a `perform`, the engine asks for captures in a row, about 150 ms apart, until two of them show the same screen (at most `settle_max_ms`, 2.5 s by default). A capture should therefore be cheap and have no visible effect: no sound, and no window of the host's that appears or disappears for it. With `settle = "fixed"` in the config there is one capture per step.
 - `screen` is the size of that display in the units the host uses for input events (points on macOS). The engine uses it to turn the model's coordinates into positions for `perform`.
 - On failure: `{"type": "reply", "id": 1, "ok": false, "error": "..."}`. The task then fails.
 
