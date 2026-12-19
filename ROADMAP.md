@@ -91,7 +91,7 @@ Two other open-source projects cover the same ground, both MIT-licensed and both
 
 | | [OpenDive](https://github.com/zicojiao/opendive) | [Freefall](https://github.com/walidboulanouar/freefall) | ClawDive |
 |---|---|---|---|
-| Size | about 6,000 lines of Swift | about 145,000 lines of Python, Swift and Rust | about 9,000 lines of Rust and Swift |
+| Size | about 6,000 lines of Swift | about 145,000 lines of Python, Swift and Rust | about 11,000 lines of Rust and Swift |
 | Models | Gemini Live only | Any, hosted or local | Any, hosted or local |
 | Interface | Mac app, voice, shortcut | Mac app with installer, voice, shortcut; Windows and Linux previews | Command line; a Mac app preview |
 | Speed design | Persistent session, batches, settle detection | Continuous screen, commands run as they stream, a separate fast model for quick judgments | Batches; the rest is on this roadmap |
