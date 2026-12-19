@@ -126,7 +126,7 @@ If any layer fails or times out, the screenshot is not sent.
 
 ### Approval away from the screen
 
-**Status: built for ntfy, and the round trip works with a real phone.** `clawdive approval test` on a Mac mini sent a prompt through the public ntfy server; it arrived in the ntfy app, Allow was tapped, and the answer came back. A prompt raised by a real task, the race between the phone and the screen, and a prompt left unanswered have not been tried outside the test suite.
+**Status: built for ntfy, and the round trip works with a real phone.** `clawdive approval test` on a Mac mini sent a prompt through the public ntfy server; it arrived in the ntfy app on an iPhone, Allow was tapped, and the answer came back. A prompt raised by a real task, the race between the phone and the screen, and a prompt left unanswered have not been tried outside the test suite.
 
 An approval prompt can go to the user's phone through ntfy, alone or alongside the prompt on the screen; with both, the first answer counts and the other prompt is withdrawn. It lives in the engine, so it works for the command line on a screenless Mac and behind the app. See "Approval on your phone" in the README.
 
@@ -138,7 +138,7 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 
 **Still open.**
 
-- One phone, one test prompt. Which of iOS and Android that was is not recorded, and the other is untested.
+- One phone, one test prompt: an iPhone. The Android app is untested.
 - The public ntfy server allows 250 messages a day and 60 requests per five minutes from one network address. One approval costs one message and one long-lived connection, which fits easily, but a shared address (an office, a VPN) can run out through no fault of ClawDive. A blocked prompt is retried for up to about 90 seconds and then declines.
 - The topic name is the only secret on a server without accounts. A leaked config file means a stranger can approve actions.
 - A question from the model cannot be answered remotely; ntfy's buttons carry no typed text.
