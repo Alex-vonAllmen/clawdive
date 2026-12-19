@@ -34,12 +34,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         input = InputDriver(layout: KeyMap.currentLayout())
         composer.onSubmit = { [weak self] task in self?.start(task) }
 
-        // Control-Option-Space opens the task window from anywhere.
-        hotKey = HotKey(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+        // Control-Option-C opens the task window from anywhere.
+        hotKey = HotKey(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             self?.toggleComposer()
         }
         if hotKey == nil {
-            setState("The shortcut ⌃⌥Space is taken; use the menu")
+            setState("The shortcut ⌃⌥C is taken; use the menu")
         }
 
         // Escape twice in quick succession stops a running task.
@@ -64,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stateItem.isEnabled = false
         menu.addItem(stateItem)
         menu.addItem(.separator())
-        let newTask = NSMenuItem(title: "New Task…  ⌃⌥Space", action: #selector(showComposer), keyEquivalent: "")
+        let newTask = NSMenuItem(title: "New Task…  ⌃⌥C", action: #selector(showComposer), keyEquivalent: "")
         newTask.target = self
         menu.addItem(newTask)
         stopItem.target = self
