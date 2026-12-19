@@ -36,6 +36,22 @@ public enum KeyMap {
         return nil
     }
 
+    /// What each key produces with nothing held, by key code: the inverse
+    /// of a layout, for naming the key that was pressed whatever Shift made
+    /// of it. Shift-comma is the comma key, not "<".
+    public static func unshifted(in layout: [Character: KeyStroke]) -> [UInt16: Character] {
+        var keys: [UInt16: Character] = [:]
+        for (character, stroke) in layout where !stroke.shift {
+            // Two characters on one key cannot both be the unshifted one;
+            // keep the choice the same from run to run.
+            if let known = keys[stroke.code], String(known) <= String(character) {
+                continue
+            }
+            keys[stroke.code] = character
+        }
+        return keys
+    }
+
     /// The keys of the keyboard layout in use, so that a shortcut such as ⌘Z
     /// reaches the right key on QWERTZ and AZERTY keyboards.
     ///

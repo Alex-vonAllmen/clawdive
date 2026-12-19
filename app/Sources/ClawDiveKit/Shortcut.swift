@@ -85,10 +85,20 @@ public enum ShortcutText {
         return text
     }
 
+    /// Punctuation the config file writes as a word, so that it cannot be
+    /// taken for the `+` between the parts of a shortcut or lost at the end.
+    static let words: [Character: String] = ["+": "plus", "-": "minus", ",": "comma", ".": "period", "/": "slash"]
+
     /// `ctrl+alt+c` as ⌃⌥C. Text that is not a shortcut comes back as it is.
     public static func display(_ config: String) -> String {
-        let parts = config.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
-        guard let key = parts.last, !key.isEmpty else { return config }
+        var parts = config.lowercased().split(separator: "+", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        // A plus sign written as itself: "cmd++".
+        if config.hasSuffix("+"), parts.count >= 2 {
+            parts.removeLast(2)
+            parts.append("plus")
+        }
+        guard let key = parts.last, !key.isEmpty, !parts.dropLast().contains("") else { return config }
         var held: KeyModifiers = []
         for part in parts.dropLast() {
             switch part {
@@ -99,26 +109,37 @@ public enum ShortcutText {
             default: return config
             }
         }
+        if let symbol = words.first(where: { $0.value == key || (key == "dot" && $0.value == "period") })?.key {
+            return symbols(held) + String(symbol)
+        }
         return symbols(held) + (key.count == 1 ? key.uppercased() : Shortcut.display(key))
     }
 
     /// Keys with a name, by their virtual key code.
     static let named: [UInt16: String] = [
         49: "space", 36: "return", 48: "tab", 123: "left", 124: "right", 125: "down", 126: "up",
+        115: "home", 119: "end", 116: "pageup", 121: "pagedown", 51: "delete", 117: "forwarddelete",
         122: "f1", 120: "f2", 99: "f3", 118: "f4", 96: "f5", 97: "f6", 98: "f7", 100: "f8", 101: "f9",
         109: "f10", 103: "f11", 111: "f12",
     ]
 
-    /// The config file's name for a key: a named key, or a letter or digit
-    /// as the keyboard layout in use produces it. `nil` for anything else.
+    /// The config file's name for a key: a named key, or the character the
+    /// key produces on the keyboard layout in use, whether a letter, a
+    /// digit or punctuation. `nil` for a key that produces nothing to see.
     public static func keyName(keyCode: UInt16, characters: String?) -> String? {
         if let name = named[keyCode] {
             return name
         }
         guard let characters, characters.count == 1, let character = characters.lowercased().first,
-              character.isASCII, character.isLetter || character.isNumber
+              !character.isWhitespace,
+              // Keys without a character of their own report one from the
+              // private-use range.
+              character.unicodeScalars.allSatisfy({ scalar in
+                  let category = scalar.properties.generalCategory
+                  return category != .control && category != .privateUse && category != .format
+              })
         else { return nil }
-        return String(character)
+        return words[character] ?? String(character)
     }
 
     /// The config file's spelling of a key press, or `nil` if it cannot be

@@ -39,10 +39,13 @@ final class SettingsModel: ObservableObject {
 
     private let cli: () -> EngineCLI?
     private let envFile: URL
+    /// What each key produces with nothing held, on the keyboard in use.
+    private let keys: [UInt16: Character]
 
-    init(cli: @escaping () -> EngineCLI?, envFile: URL) {
+    init(cli: @escaping () -> EngineCLI?, envFile: URL, layout: [Character: KeyStroke]) {
         self.cli = cli
         self.envFile = envFile
+        self.keys = KeyMap.unshifted(in: layout)
     }
 
     private var typedPatterns: [String] {
@@ -118,13 +121,15 @@ final class SettingsModel: ObservableObject {
             if flags.contains(.option) { held.insert(.option) }
             if flags.contains(.shift) { held.insert(.shift) }
             if flags.contains(.command) { held.insert(.command) }
-            if let recorded = ShortcutText.config(
-                held: held, keyCode: event.keyCode, characters: event.charactersIgnoringModifiers) {
+            // The key itself, not what Shift makes of it: Shift-comma is
+            // recorded as the comma key.
+            let key = self.keys[event.keyCode].map(String.init) ?? event.charactersIgnoringModifiers
+            if let recorded = ShortcutText.config(held: held, keyCode: event.keyCode, characters: key) {
                 self.draft.shortcut = recorded
                 self.stopRecording()
             } else {
                 self.shortcutNote = "That cannot be a shortcut. Hold Control (⌃), Option (⌥) or Command (⌘) and "
-                    + "press a letter, a digit, Space, an arrow or a function key."
+                    + "press another key."
             }
             return nil
         }

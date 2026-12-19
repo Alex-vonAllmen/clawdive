@@ -368,9 +368,52 @@ final class ShortcutTextTests: XCTestCase {
         XCTAssertNil(ShortcutText.config(held: [], keyCode: 8, characters: "c"))
         XCTAssertNil(ShortcutText.config(held: [.shift], keyCode: 8, characters: "c"))
         XCTAssertNil(ShortcutText.config(held: [.function, .control], keyCode: 8, characters: "c"))
-        // Keys the config file has no plain name for.
-        XCTAssertNil(ShortcutText.config(held: [.control], keyCode: 27, characters: "-"))
-        XCTAssertNil(ShortcutText.config(held: [.control], keyCode: 41, characters: "ö"))
+        // Keys that produce nothing to see: none at all, a control
+        // character, or the private-use character a key without one reports.
         XCTAssertNil(ShortcutText.config(held: [.control], keyCode: 0, characters: nil))
+        XCTAssertNil(ShortcutText.config(held: [.control], keyCode: 0, characters: ""))
+        XCTAssertNil(ShortcutText.config(held: [.control], keyCode: 0, characters: "\u{1B}"))
+        XCTAssertNil(ShortcutText.config(held: [.control], keyCode: 114, characters: "\u{F746}"))
+        XCTAssertNil(ShortcutText.config(held: [.control], keyCode: 0, characters: "ab"))
+    }
+
+    func testPunctuationAndOtherLayoutsKeysCanBeRecorded() {
+        // The five the config file writes as words, and how they read back.
+        let worded: [(String, String, String)] = [
+            (",", "ctrl+alt+comma", "⌃⌥,"), (".", "ctrl+alt+period", "⌃⌥."), ("/", "ctrl+alt+slash", "⌃⌥/"),
+            ("-", "ctrl+alt+minus", "⌃⌥-"), ("+", "ctrl+alt+plus", "⌃⌥+"),
+        ]
+        for (character, config, shown) in worded {
+            XCTAssertEqual(ShortcutText.config(held: [.control, .option], keyCode: 43, characters: character), config)
+            XCTAssertEqual(ShortcutText.display(config), shown)
+        }
+        // Everything else is written as itself.
+        for character in [";", "'", "[", "]", "\\", "=", "`", "ö", "§", "<"] {
+            let config = ShortcutText.config(held: [.command, .option], keyCode: 41, characters: character)
+            XCTAssertEqual(config, "alt+cmd+\(character)")
+            XCTAssertEqual(ShortcutText.display(config ?? ""), "⌥⌘\(character.uppercased())")
+        }
+        // More keys with names.
+        XCTAssertEqual(ShortcutText.config(held: [.control], keyCode: 115, characters: "\u{F729}"), "ctrl+home")
+        XCTAssertEqual(ShortcutText.config(held: [.control], keyCode: 51, characters: "\u{7F}"), "ctrl+delete")
+        XCTAssertEqual(ShortcutText.display("ctrl+pagedown"), "⌃Pagedown")
+        // A plus sign written as itself still reads right.
+        XCTAssertEqual(ShortcutText.display("cmd++"), "⌘+")
+        XCTAssertEqual(ShortcutText.display("ctrl+dot"), "⌃.")
+    }
+
+    func testAShiftedKeyIsNamedByWhatItIsNotWhatShiftMadeOfIt() {
+        // On a US keyboard the comma key gives "<" with Shift.
+        let layout: [Character: KeyStroke] = [
+            ",": (code: 43, shift: false), "<": (code: 43, shift: true), "a": (code: 0, shift: false),
+            "A": (code: 0, shift: true),
+        ]
+        let keys = KeyMap.unshifted(in: layout)
+        XCTAssertEqual(keys[43], ",")
+        XCTAssertEqual(keys[0], "a")
+        XCTAssertNil(keys[99])
+        XCTAssertEqual(
+            ShortcutText.config(held: [.control, .shift], keyCode: 43, characters: keys[43].map(String.init)),
+            "ctrl+shift+comma")
     }
 }

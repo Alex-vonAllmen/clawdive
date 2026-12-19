@@ -40,7 +40,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let settingsWindow = SettingsWindowController()
     private lazy var settings: SettingsModel = {
-        let model = SettingsModel(cli: { [weak self] in self?.engineCLI() }, envFile: envFileURL)
+        let model = SettingsModel(
+            cli: { [weak self] in self?.engineCLI() }, envFile: envFileURL, layout: KeyMap.currentLayout())
         model.onSaved = { [weak self] in self?.restartEngine() }
         return model
     }()
