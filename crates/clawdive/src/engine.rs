@@ -255,22 +255,7 @@ pub fn wire_action(action: &Action, frame: &Frame, typing: Typing) -> Result<Val
                 Typing::Keys => "keys",
             },
         }),
-        Action::Key { keys } => {
-            let combo = KeyCombo::parse(keys).map_err(|error| anyhow!("{error}"))?;
-            let m = combo.modifiers;
-            let modifiers: Vec<&str> =
-                [(m.cmd, "cmd"), (m.shift, "shift"), (m.alt, "alt"), (m.ctrl, "ctrl"), (m.function, "fn")]
-                    .into_iter()
-                    .filter_map(|(held, name)| held.then_some(name))
-                    .collect();
-            let key = match combo.key {
-                Key::Char(character) => json!({"char": character.to_string()}),
-                // The virtual key code is the same on every Mac keyboard, so
-                // the host needs no table for named keys.
-                Key::Named(named) => json!({"named": named_key(named), "mac_key_code": keymap::named(named)}),
-            };
-            json!({"action": "key", "keys": keys, "modifiers": modifiers, "key": key})
-        }
+        Action::Key { keys } => wire_keys(keys)?,
         Action::OpenApp { app } => json!({"action": "open_app", "app": app}),
         Action::Wait { .. } | Action::Ask { .. } | Action::Done { .. } => {
             bail!("this action is handled by the engine and is never sent to the host")
@@ -468,6 +453,25 @@ fn finished(outcome: &Outcome, totals: &Totals, timings: &Timings) -> Value {
     })
 }
 
+/// A key combination as the host receives it: parsed, so that the host
+/// needs no parser of its own.
+fn wire_keys(keys: &str) -> Result<Value> {
+    let combo = KeyCombo::parse(keys).map_err(|error| anyhow!("{error}"))?;
+    let m = combo.modifiers;
+    let modifiers: Vec<&str> =
+        [(m.cmd, "cmd"), (m.shift, "shift"), (m.alt, "alt"), (m.ctrl, "ctrl"), (m.function, "fn")]
+            .into_iter()
+            .filter_map(|(held, name)| held.then_some(name))
+            .collect();
+    let key = match combo.key {
+        Key::Char(character) => json!({"char": character.to_string()}),
+        // The virtual key code is the same on every Mac keyboard, so the
+        // host needs no table for named keys.
+        Key::Named(named) => json!({"named": named_key(named), "mac_key_code": keymap::named(named)}),
+    };
+    Ok(json!({"action": "key", "keys": keys, "modifiers": modifiers, "key": key}))
+}
+
 /// Serves a host until it closes its end. `input` is read on its own thread.
 pub fn serve(
     config: &Config,
@@ -483,6 +487,9 @@ pub fn serve(
         "version": env!("CARGO_PKG_VERSION"),
         "model": model.describe(),
         "max_steps": config.agent.max_steps,
+        // The shortcut the user chose for the host's task window, in the
+        // form of a `key` action. Null if it does not parse.
+        "shortcut": wire_keys(&config.app.shortcut).ok(),
     }));
 
     loop {

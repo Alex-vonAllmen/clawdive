@@ -30,7 +30,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, coordinate mapping, step budget, action sequences | 13 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations; OpenClaw 2026.9.2 connected and listed the tools. No task started by OpenClaw's agent yet, and nothing on a Mac |
-| Everything else | 218 tests on Linux and macOS in CI |
+| Everything else | 219 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 

@@ -23,8 +23,10 @@ How a host application drives ClawDive. Protocol version 1.
 The engine's first line is one of:
 
 ```json
-{"type": "ready", "protocol": 1, "version": "0.1.0", "model": "anthropic:claude-opus-5-5", "max_steps": 40}
+{"type": "ready", "protocol": 1, "version": "0.1.0", "model": "anthropic:claude-opus-5-5", "max_steps": 40, "shortcut": {"action": "key", "keys": "ctrl+alt+c", "modifiers": ["alt", "ctrl"], "key": {"char": "c"}}}
 ```
+
+`shortcut` is the keyboard shortcut the user chose for the host's task window (`[app] shortcut` in the config file), in the same parsed form as a `key` action in a `perform` request. A host that has a task window should register it; one that has none can ignore it.
 
 ```json
 {"type": "fatal", "error": "no model server configured. ..."}

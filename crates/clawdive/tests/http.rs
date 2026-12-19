@@ -616,7 +616,13 @@ fn engine_never_asks_the_host_to_perform_a_declined_action() {
         (200, openai_batch(json!([{"action": "done", "summary": "Not sent."}]))),
     ]);
     let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
-    assert_eq!(host.recv()["type"], "ready");
+    let ready = host.recv();
+    assert_eq!(ready["type"], "ready");
+    // The app's shortcut comes parsed, in the form of a key action.
+    assert_eq!(
+        ready["shortcut"],
+        json!({"action": "key", "keys": "ctrl+alt+c", "modifiers": ["alt", "ctrl"], "key": {"char": "c"}})
+    );
     let finished = host.run("send the mail", cooperative(false));
     assert_eq!(finished["outcome"], "done");
 
