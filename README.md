@@ -218,6 +218,8 @@ Most other clients take an entry like this in their MCP configuration:
 {"mcpServers": {"clawdive": {"command": "/full/path/to/clawdive", "args": ["mcp"]}}}
 ```
 
+This works when the other agent runs on the Mac itself and can start programs there. An agent that is sandboxed, such as OpenClaw in a Docker container, cannot launch `clawdive`; it would have to reach the server over the network, and that transport is not built yet (see the roadmap).
+
 The server reads the same config file as the command line. It needs the model's API key in its environment, under the name `api_key_env` gives, so that variable has to be set for whichever program launches it.
 
 Three tools:

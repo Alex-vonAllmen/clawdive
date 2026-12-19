@@ -161,6 +161,8 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 
 **Still open.**
 
+- **A sandboxed caller cannot reach it.** The server speaks over standard input and output, so the calling agent has to be able to start `clawdive` on the Mac. OpenClaw in a Docker container cannot, and that is also the setup in which OpenClaw's own desktop control does not work, so it is the case where ClawDive is most useful. It needs the server over HTTP on the Mac (MCP's Streamable HTTP transport), bound to the loopback address, with a token the caller must present. A listener that can drive the Mac is a larger step than a program the user's own agent launches, and it is not built.
+- **Approvals through the caller.** A user who talks to OpenClaw in a chat channel wants the approval prompt there too. The way that keeps a person in the loop is a fourth tool that answers the open prompt, configured in OpenClaw so that each call to it is put to the operator by OpenClaw's own approval prompt (buttons its gateway delivers, not text its model writes). ClawDive cannot check that a person was asked: with this on, the gate is as strong as the caller's approval settings. It has to be off by default, logged as its own channel, and raced against the screen and the phone like they are raced against each other. Not built.
 - No task has been started by OpenClaw's own agent, so how well its model uses the three tools, and what it does with "still running", is unknown.
 - macOS grants Screen Recording and Accessibility per app. Which app that is when OpenClaw's gateway launches the server has not been checked.
 - A stop does not take down a prompt that is already open. The prompt stays until it is answered or times out; the action then does not run.
@@ -238,6 +240,7 @@ Not started, and it conflicts with "any model": only providers with a real-time 
 - Clicks on consequential buttons are not caught unless the model flags them (item 3 above).
 - Text containing a line break always asks for approval, because a line break submits when typed key by key. With paste typing it does not submit, so that prompt is stricter than it needs to be.
 - Prompt injection from on-screen content is mitigated by the prompt and the approval gate, not prevented.
+- A line break in typed text always asks, because it sends in chat apps. In a browser's address bar it only loads a page, and the first hands-on run of the app asked there. The gate cannot tell the two apart without knowing which field has the focus; the accessibility-label check above would give it that. Until then it stays cautious.
 
 ### Cost reporting
 
