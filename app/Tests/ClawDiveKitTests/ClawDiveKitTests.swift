@@ -396,7 +396,9 @@ final class ShortcutTextTests: XCTestCase {
         // More keys with names.
         XCTAssertEqual(ShortcutText.config(held: [.control], keyCode: 115, characters: "\u{F729}"), "ctrl+home")
         XCTAssertEqual(ShortcutText.config(held: [.control], keyCode: 51, characters: "\u{7F}"), "ctrl+delete")
-        XCTAssertEqual(ShortcutText.display("ctrl+pagedown"), "⌃Pagedown")
+        XCTAssertEqual(ShortcutText.display("ctrl+pagedown"), "⌃Page Down")
+        XCTAssertEqual(ShortcutText.display("ctrl+forwarddelete"), "⌃⌦")
+        XCTAssertEqual(ShortcutText.display("ctrl+home"), "⌃Home")
         // A plus sign written as itself still reads right.
         XCTAssertEqual(ShortcutText.display("cmd++"), "⌘+")
         XCTAssertEqual(ShortcutText.display("ctrl+dot"), "⌃.")
@@ -413,7 +415,7 @@ final class ShortcutTextTests: XCTestCase {
         XCTAssertEqual(keys[0], "a")
         XCTAssertNil(keys[99])
         XCTAssertEqual(
-            ShortcutText.config(held: [.control, .shift], keyCode: 43, characters: keys[43].map(String.init)),
+            ShortcutText.config(held: [.control, .shift], keyCode: 43, characters: keys[43].map { String($0) }),
             "ctrl+shift+comma")
     }
 }

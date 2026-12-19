@@ -123,7 +123,7 @@ final class SettingsModel: ObservableObject {
             if flags.contains(.command) { held.insert(.command) }
             // The key itself, not what Shift makes of it: Shift-comma is
             // recorded as the comma key.
-            let key = self.keys[event.keyCode].map(String.init) ?? event.charactersIgnoringModifiers
+            let key = self.keys[event.keyCode].map { String($0) } ?? event.charactersIgnoringModifiers
             if let recorded = ShortcutText.config(held: held, keyCode: event.keyCode, characters: key) {
                 self.draft.shortcut = recorded
                 self.stopRecording()
