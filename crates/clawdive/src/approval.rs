@@ -511,16 +511,26 @@ impl Resolution {
     }
 }
 
-/// How a question put to the screen and the phone at once was settled.
-enum Race {
-    /// Answered on the screen.
+/// Who answered a prompt first.
+enum Winner {
     Screen(bool),
-    /// Answered on the phone.
     Phone(bool),
-    /// Nobody answered in time.
-    TimedOut,
-    /// The screen's prompt cannot be raced; wait for the phone alone.
-    PhoneOnly,
+    /// The side channel.
+    Side(bool),
+    /// Nobody, in time.
+    Nobody,
+}
+
+/// A further way to answer a prompt, beside the screen and the phone: the
+/// agent that started the task, where the user has allowed that.
+///
+/// An answer from here is only as good as whoever is behind the channel.
+/// Nothing on this side can tell whether a person was asked.
+pub trait SideChannel {
+    /// The channel's name in the approval log.
+    fn name(&self) -> &'static str;
+    /// The answer, once there is one.
+    fn poll(&mut self) -> Option<bool>;
 }
 
 /// The interface every approval prompt goes through. It delivers the prompt
@@ -535,6 +545,7 @@ pub struct ApprovalUi<'a> {
     detail: Detail,
     audit: AuditLog,
     task: String,
+    side: Option<&'a mut dyn SideChannel>,
 }
 
 impl<'a> ApprovalUi<'a> {
@@ -549,7 +560,15 @@ impl<'a> ApprovalUi<'a> {
             detail: config.ntfy.detail,
             audit: AuditLog::new(audit_log_path(config)),
             task: task.to_string(),
+            side: None,
         })
+    }
+
+    /// Lets prompts be answered through `side` as well. The first answer
+    /// from any channel counts.
+    pub fn with_side_channel(mut self, side: &'a mut dyn SideChannel) -> ApprovalUi<'a> {
+        self.side = Some(side);
+        self
     }
 
     /// Replaces the ntfy connection. For tests.
@@ -559,83 +578,106 @@ impl<'a> ApprovalUi<'a> {
     }
 
     /// Puts the prompt to the configured channels and waits for an answer.
+    /// The first answer from any of them counts.
     fn resolve(&mut self, step: &Step, reason: Reason) -> Resolution {
-        let Some(ntfy) = self.ntfy.as_ref().filter(|_| self.ask != AskWhere::Screen) else {
+        let phone = self.ntfy.as_ref().filter(|_| self.ask != AskWhere::Screen);
+        // Nothing to race: ask on the screen and wait.
+        if phone.is_none() && self.side.is_none() {
             return Resolution::answered(self.inner.confirm(step, reason), "screen");
-        };
-        let text = approval_text(step, reason, self.detail);
-        let mut remote = match ntfy.ask("ClawDive: allow this action?", &text, self.timeout) {
-            Ok(remote) => remote,
-            Err(error) => {
-                self.inner.report(&Report::Info(format!(
-                    "could not send the approval request to your phone: {error:#}"
-                )));
-                // With the screen as a second channel the question can still
-                // be asked there. Without it, nobody can say yes.
-                if self.ask == AskWhere::Both {
-                    return Resolution::answered(self.inner.confirm(step, reason), "screen");
+        }
+
+        let mut remote = None;
+        if let Some(ntfy) = phone {
+            let text = approval_text(step, reason, self.detail);
+            match ntfy.ask("ClawDive: allow this action?", &text, self.timeout) {
+                Ok(question) => {
+                    remote = Some(question);
+                    let minutes = self.timeout.as_secs().div_ceil(60);
+                    self.inner.report(&Report::Info(format!(
+                        "waiting for approval on your phone (up to {minutes} min; no answer declines)"
+                    )));
                 }
-                return Resolution::unanswered("not_delivered");
+                Err(error) => {
+                    self.inner.report(&Report::Info(format!(
+                        "could not send the approval request to your phone: {error:#}"
+                    )));
+                    if self.side.is_none() {
+                        // With the screen as a second channel the question
+                        // can still be asked there. Without it, nobody can
+                        // say yes.
+                        if self.ask == AskWhere::Both {
+                            return Resolution::answered(self.inner.confirm(step, reason), "screen");
+                        }
+                        return Resolution::unanswered("not_delivered");
+                    }
+                }
             }
-        };
-        let minutes = self.timeout.as_secs().div_ceil(60);
-        self.inner.report(&Report::Info(format!(
-            "waiting for approval on your phone (up to {minutes} min; no answer declines)"
-        )));
+        }
         let deadline = Instant::now() + self.timeout;
 
-        // On the screen as well, if this interface's prompt can be taken
-        // down again. The first answer counts.
-        let race = if self.ask == AskWhere::Both {
-            match self.inner.begin_confirm(step, reason) {
-                Some(mut local) => loop {
-                    if let Some(answer) = local.poll(Duration::from_millis(200)) {
-                        break Race::Screen(answer);
+        let winner = {
+            // On the screen too, where it is asked for and this interface's
+            // prompt can be taken down again once another channel answers.
+            let mut local =
+                if self.ask == AskWhere::Remote { None } else { self.inner.begin_confirm(step, reason) };
+            let winner = loop {
+                match local.as_mut() {
+                    Some(local) => {
+                        if let Some(answer) = local.poll(Duration::from_millis(200)) {
+                            break Winner::Screen(answer);
+                        }
                     }
-                    if let Some(answer) = remote.poll() {
-                        local.cancel();
-                        break Race::Phone(answer);
-                    }
-                    if Instant::now() >= deadline {
-                        local.cancel();
-                        break Race::TimedOut;
-                    }
-                },
-                None => Race::PhoneOnly,
-            }
-        } else {
-            Race::PhoneOnly
-        };
-
-        let from_phone = match race {
-            Race::Screen(answer) => {
-                // Tell the phone, so a stale notification is not acted on.
-                let _ = ntfy.notify(
-                    "ClawDive: answered on the Mac",
-                    if answer { "The action was allowed." } else { "The action was declined." },
-                    "information_source",
-                );
-                return Resolution::answered(answer, "screen");
-            }
-            Race::Phone(answer) => Some(answer),
-            Race::TimedOut => None,
-            Race::PhoneOnly => loop {
-                if let Some(answer) = remote.poll() {
-                    break Some(answer);
+                    None => std::thread::sleep(Duration::from_millis(100)),
+                }
+                if let Some(answer) = remote.as_mut().and_then(|question| question.poll()) {
+                    break Winner::Phone(answer);
+                }
+                if let Some(answer) = self.side.as_mut().and_then(|side| side.poll()) {
+                    break Winner::Side(answer);
                 }
                 if Instant::now() >= deadline {
-                    break None;
+                    break Winner::Nobody;
                 }
-                std::thread::sleep(Duration::from_millis(100));
-            },
+            };
+            if !matches!(winner, Winner::Screen(_)) {
+                if let Some(local) = local.as_mut() {
+                    local.cancel();
+                }
+            }
+            winner
         };
-        match from_phone {
-            Some(answer) => {
-                let verdict = if answer { "allowed" } else { "declined" };
-                self.inner.report(&Report::Info(format!("{verdict} from your phone")));
+
+        // Tell the phone when the answer came from elsewhere: a stale
+        // notification is then not acted on, and the owner sees it when the
+        // agent answered in their place.
+        if let Some(ntfy) = phone.filter(|_| remote.is_some()) {
+            let outcome =
+                |answer: bool| if answer { "The action was allowed" } else { "The action was declined" };
+            match winner {
+                Winner::Screen(answer) => {
+                    let text = format!("{}.", outcome(answer));
+                    let _ = ntfy.notify("ClawDive: answered on the Mac", &text, "information_source");
+                }
+                Winner::Side(answer) => {
+                    let text = format!("{} by the agent that started the task, not by you.", outcome(answer));
+                    let _ = ntfy.notify("ClawDive: answered by the agent", &text, "warning");
+                }
+                Winner::Phone(_) | Winner::Nobody => {}
+            }
+        }
+        let verdict = |answer: bool| if answer { "allowed" } else { "declined" };
+        match winner {
+            Winner::Screen(answer) => Resolution::answered(answer, "screen"),
+            Winner::Phone(answer) => {
+                self.inner.report(&Report::Info(format!("{} from your phone", verdict(answer))));
                 Resolution::answered(answer, "phone")
             }
-            None => {
+            Winner::Side(answer) => {
+                let name = self.side.as_ref().map_or("side", |side| side.name());
+                self.inner.report(&Report::Info(format!("{} by the {name}", verdict(answer))));
+                Resolution::answered(answer, name)
+            }
+            Winner::Nobody => {
                 self.inner.report(&Report::Info("no answer in time; the action is declined".into()));
                 Resolution::unanswered("timed_out")
             }
@@ -645,11 +687,14 @@ impl<'a> ApprovalUi<'a> {
 
 impl Ui for ApprovalUi<'_> {
     fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
-        let channels: &[&str] = match self.ask {
-            AskWhere::Screen => &["screen"],
-            AskWhere::Remote => &["phone"],
-            AskWhere::Both => &["phone", "screen"],
+        let mut channels: Vec<&str> = match self.ask {
+            AskWhere::Screen => vec!["screen"],
+            AskWhere::Remote => vec!["phone"],
+            AskWhere::Both => vec!["phone", "screen"],
         };
+        if let Some(side) = &self.side {
+            channels.push(side.name());
+        }
         // The log comes first. A prompt that cannot be recorded is not
         // raised, and an approval that cannot be recorded does not count:
         // with the log on, nothing is approved off the record.
@@ -660,7 +705,7 @@ impl Ui for ApprovalUi<'_> {
                 return false;
             }
         };
-        if let Err(error) = self.audit.requested(&id, &self.task, step, reason, channels, self.timeout) {
+        if let Err(error) = self.audit.requested(&id, &self.task, step, reason, &channels, self.timeout) {
             self.inner.report(&Report::Info(format!(
                 "the approval log could not be written, so the action is declined: {error:#}"
             )));

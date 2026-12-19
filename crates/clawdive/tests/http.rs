@@ -731,7 +731,7 @@ fn engine_exits_when_the_host_closes_the_connection() {
 // Remote approval through ntfy.
 // ---------------------------------------------------------------------------
 
-use clawdive::approval::{ApprovalUi, Ntfy};
+use clawdive::approval::{ApprovalUi, Ntfy, SideChannel};
 use clawdive::config::{ApprovalConfig, AskWhere, Detail, NtfyConfig};
 use clawdive::ui::{PendingConfirm, Report, Ui};
 use clawdive_core::action::{Action, Step};
@@ -2345,4 +2345,232 @@ fn mcp_tells_the_caller_at_once_when_an_action_waits_for_approval() {
     assert_eq!(again["structuredContent"]["state"], "running");
     assert_eq!(again["structuredContent"]["waiting_for_approval"]["action"], "press cmd+delete");
     assert!(again["content"][0]["text"].as_str().unwrap().contains("WAITING FOR APPROVAL"));
+}
+
+/// A stand-in for the agent that started the task, as a way to answer
+/// prompts: it answers after having been asked `after` times, or never.
+struct AgentSide {
+    answer: Option<bool>,
+    after: usize,
+    polls: usize,
+}
+
+impl AgentSide {
+    fn answering(answer: bool) -> AgentSide {
+        AgentSide { answer: Some(answer), after: 3, polls: 0 }
+    }
+
+    fn silent() -> AgentSide {
+        AgentSide { answer: None, after: 0, polls: 0 }
+    }
+}
+
+impl SideChannel for AgentSide {
+    fn name(&self) -> &'static str {
+        "agent"
+    }
+
+    fn poll(&mut self) -> Option<bool> {
+        self.polls += 1;
+        self.answer.filter(|_| self.polls > self.after)
+    }
+}
+
+#[test]
+fn an_agent_allowed_to_answer_is_one_more_channel_and_is_logged_as_such() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("approvals.jsonl");
+    let logged =
+        |config: ApprovalConfig| ApprovalConfig { audit_log: log.to_str().unwrap().into(), ..config };
+    let screen_only = |timeout_secs| logged(ApprovalConfig { timeout_secs, ..ApprovalConfig::default() });
+
+    // The agent answers while the dialog on the screen is still open: its
+    // answer counts, and the dialog is taken down.
+    let mut screen = ScreenUi::new(Screen::NobodyThere);
+    let mut side = AgentSide::answering(true);
+    let mut ui =
+        ApprovalUi::new(&mut screen, &screen_only(10), "answer Sam").unwrap().with_side_channel(&mut side);
+    assert!(ui.confirm(&send_step(), Reason::DeclaredByModel));
+    drop(ui);
+    assert!(*screen.cancelled.lock().unwrap());
+    assert!(screen.infos.iter().any(|info| info == "allowed by the agent"), "{:?}", screen.infos);
+
+    // The person at the Mac answers first: theirs counts.
+    let mut screen = ScreenUi::new(Screen::Answers(false));
+    let mut side = AgentSide::answering(true);
+    let mut ui =
+        ApprovalUi::new(&mut screen, &screen_only(10), "answer Sam").unwrap().with_side_channel(&mut side);
+    assert!(!ui.confirm(&send_step(), Reason::DeclaredByModel));
+    drop(ui);
+
+    // Nobody answers anywhere: declined when the time is up.
+    let mut screen = ScreenUi::new(Screen::NobodyThere);
+    let mut side = AgentSide::silent();
+    let mut ui =
+        ApprovalUi::new(&mut screen, &screen_only(1), "answer Sam").unwrap().with_side_channel(&mut side);
+    assert!(!ui.confirm(&send_step(), Reason::DeclaredByModel));
+    drop(ui);
+
+    // Asked on the phone as well. The agent declines, and the owner's phone
+    // says who answered.
+    let ntfy = FakeNtfy::start(Phone::Silent);
+    let config = logged(ntfy.config(AskWhere::Both, 10));
+    let fast = Ntfy::new(&config.ntfy).unwrap().with_reconnect_delay(Duration::from_millis(20));
+    let mut screen = ScreenUi::new(Screen::NobodyThere);
+    let mut side = AgentSide::answering(false);
+    let mut ui = ApprovalUi::new(&mut screen, &config, "answer Sam")
+        .unwrap()
+        .with_ntfy(fast)
+        .with_side_channel(&mut side);
+    assert!(!ui.confirm(&send_step(), Reason::DeclaredByModel));
+    drop(ui);
+    let published = ntfy.published();
+    assert_eq!(published.len(), 2, "{published:?}");
+    assert_eq!(published[1]["title"], "ClawDive: answered by the agent");
+    assert_eq!(
+        published[1]["message"],
+        "The action was declined by the agent that started the task, not by you."
+    );
+
+    let records = audit_records(&log);
+    let outcomes: Vec<(Value, &str, Value)> = records
+        .chunks(2)
+        .map(|pair| {
+            (pair[0]["asked_on"].clone(), pair[1]["event"].as_str().unwrap(), pair[1]["answered_on"].clone())
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            (json!(["screen", "agent"]), "approved", json!("agent")),
+            (json!(["screen", "agent"]), "declined", json!("screen")),
+            (json!(["screen", "agent"]), "timed_out", Value::Null),
+            (json!(["phone", "screen", "agent"]), "declined", json!("agent")),
+        ]
+    );
+}
+
+/// A config file for the MCP server with phone approval, and with the agent
+/// allowed to answer prompts or not.
+fn mcp_approval_config(
+    directory: &std::path::Path,
+    model: &str,
+    ntfy: &FakeNtfy,
+    agent_may_approve: bool,
+) -> String {
+    let path = directory.join("mcp.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[model]\nbase_url = \"{model}\"\nmodel = \"fake\"\n\n[approval]\nask = \"remote\"\n\
+             timeout_secs = 20\n\n[approval.ntfy]\nserver = \"{}\"\ntopic = \"{TOPIC}\"\n\n[mcp]\n\
+             agent_may_approve = {agent_may_approve}\n",
+            ntfy.address
+        ),
+    )
+    .unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+#[test]
+fn mcp_lets_the_agent_pass_on_an_answer_only_where_the_user_turned_that_on() {
+    let delete = || {
+        vec![
+            (200, openai_batch(json!([{"action": "key", "keys": "cmd+delete", "note": "Delete the file"}]))),
+            (200, openai_batch(json!([{"action": "done", "summary": "Deleted."}]))),
+        ]
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("approvals.jsonl");
+
+    // Off, as it is unless set: the tool is not offered, and calling it
+    // anyway answers nothing.
+    let (model, _seen) = serve(delete());
+    let ntfy = FakeNtfy::start(Phone::Silent);
+    let config = mcp_approval_config(directory.path(), &model, &ntfy, false);
+    let mut client = McpClient::connected(&model, &["--config", &config], &[]);
+    let listed = client.request("tools/list", json!({}));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 3);
+    let waiting = client.call("run_task", json!({"task": "delete the old report", "wait_secs": 30}));
+    assert!(waiting["structuredContent"]["waiting_for_approval"].get("approval_id").is_none(), "{waiting}");
+    assert!(waiting["content"][0]["text"].as_str().unwrap().contains("you cannot approve it yourself"));
+    let refused = client.request(
+        "tools/call",
+        json!({"name": "answer_approval", "arguments": {"approval_id": "approval-1", "allow": true}}),
+    );
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    let still = client.call("task_status", json!({"wait_secs": 1}));
+    assert_eq!(still["structuredContent"]["approvals"], json!({"asked": 1, "approved": 0, "declined": 0}));
+    drop(client);
+
+    // On: the prompt goes to the owner's phone as before, and the agent may
+    // pass an answer on as well.
+    let (model, _seen) = serve(delete());
+    let ntfy = FakeNtfy::start(Phone::Silent);
+    let config = mcp_approval_config(directory.path(), &model, &ntfy, true);
+    let mut client = McpClient::connected(&model, &["--config", &config], &[("CLAWDIVE_AUDIT_LOG", &log)]);
+    let listed = client.request("tools/list", json!({}));
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["run_task", "task_status", "stop_task", "answer_approval"]);
+
+    let waiting = client.call("run_task", json!({"task": "delete the old report", "wait_secs": 30}));
+    let prompt = &waiting["structuredContent"]["waiting_for_approval"];
+    let id = prompt["approval_id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("approval-"), "{waiting}");
+    assert_eq!(prompt["action"], "press cmd+delete");
+    let text = waiting["content"][0]["text"].as_str().unwrap();
+    for part in [
+        "ask whether to allow it",
+        "only then",
+        &format!("answer_approval with approval_id \"{id}\""),
+        "Never decide for them",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    // An answer has to be complete and for the prompt that is open.
+    for (arguments, expected) in [
+        (json!({"approval_id": id}), "`allow` must be true or false"),
+        (
+            json!({"approval_id": "approval-other", "allow": true}),
+            "does not match the action that is waiting now",
+        ),
+        (json!({"allow": true}), "does not match the action that is waiting now"),
+    ] {
+        let refused = client.call("answer_approval", arguments);
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused["content"][0]["text"].as_str().unwrap().contains(expected), "{refused}");
+    }
+    assert_eq!(client.call("task_status", json!({"wait_secs": 0}))["structuredContent"]["state"], "running");
+
+    // The user's yes, passed on: the action runs and the task ends.
+    let ended = client.call("answer_approval", json!({"approval_id": id, "allow": true, "wait_secs": 20}));
+    assert_eq!(ended["structuredContent"]["state"], "done", "{ended}");
+    assert_eq!(ended["structuredContent"]["approvals"], json!({"asked": 1, "approved": 1, "declined": 0}));
+    let late = client.call("answer_approval", json!({"approval_id": id, "allow": true}));
+    assert!(
+        late["content"][0]["text"].as_str().unwrap().contains("No action is waiting for approval"),
+        "{late}"
+    );
+
+    // On the record as the agent's answer, and said so on the owner's phone.
+    let records = audit_records(&log);
+    let events: Vec<&str> = records.iter().map(|record| record["event"].as_str().unwrap()).collect();
+    assert_eq!(events, vec!["task_started", "requested", "approved"]);
+    assert_eq!(records[1]["asked_on"], json!(["phone", "agent"]));
+    assert_eq!(records[2]["answered_on"], "agent");
+    let titles: Vec<String> = ntfy
+        .published()
+        .iter()
+        .map(|message| message["title"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        titles,
+        vec!["ClawDive: allow this action?", "ClawDive: answered by the agent", "ClawDive finished"]
+    );
 }
