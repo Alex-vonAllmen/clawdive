@@ -70,7 +70,9 @@ What one live run showed, with a small hosted model (Claude Haiku 5.5 through Op
 
 The first real run, on a MacBook with the real `gh` and the main model (Claude Opus 5.5) doing both jobs: "What issues were closed in the past 24 hours?" was answered correctly in three steps and 15.6 seconds of model time, for $0.07, with no screenshot. The first decision took 3.4 seconds. It spent one command asking GitHub for the time, which the model is now told at the start, and it used `gh search`, which was missing from the reading commands and has been added.
 
-With the small model, the first decision took 1.2 to 2.1 seconds, not the half second hoped for. That is what a screen task now pays when tools are listed. Turning the commander's reasoning down, or a faster model, should shorten it; neither has been measured.
+The same question again after those two fixes, with Claude Haiku 5.5 as commander and `gh` allowed to read unasked: two steps, 7.7 seconds in all (6.3 of them the model), $0.0014, no prompt and no screenshot. Against the first run that is a sixth of the time and a fiftieth of the cost. The list of issues was right; the cutoff time the small model stated in its summary was off by an hour, though it had applied the right one. A smaller model is faster and cheaper, and it makes slips like that.
+
+Across these runs the first decision took 1.2 to 2.6 seconds with the small model, not the half second hoped for. That is what a screen task now pays when tools are listed. Turning the commander's reasoning down, or a faster model, should shorten it; neither has been measured.
 
 ### Jobs and their models
 
