@@ -8,6 +8,7 @@
 //! * [`agent`]: the loop that ties them together.
 //! * [`engine`]: the same loop driven by a host app over JSON Lines.
 //! * [`mcp`]: the same loop offered to other agents as an MCP server.
+//! * [`privacy`]: blanking secrets in text before it leaves the Mac.
 //! * [`ui`]: progress, confirmations and questions.
 //! * [`approval`]: approval prompts that reach the user's phone.
 //! * [`commands`]: command-line tools used in place of the screen.
@@ -25,5 +26,6 @@ pub mod desktop;
 pub mod engine;
 pub mod llm;
 pub mod mcp;
+pub mod privacy;
 pub mod prompt;
 pub mod ui;

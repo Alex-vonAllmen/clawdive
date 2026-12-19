@@ -32,7 +32,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 258 tests on Linux and macOS in CI |
+| Everything else | 267 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -72,7 +72,7 @@ The first real run, on a MacBook with the real `gh` and the main model (Claude O
 
 The same question again after those two fixes, with Claude Haiku 5.5 as commander and `gh` allowed to read unasked: two steps, 7.7 seconds in all (6.3 of them the model), $0.0014, no prompt and no screenshot. Against the first run that is a sixth of the time and a fiftieth of the cost. The list of issues was right; the cutoff time the small model stated in its summary was off by an hour, though it had applied the right one. A smaller model is faster and cheaper, and it makes slips like that.
 
-A third run asked for a comment on an issue. The command was put to the user with its exact words, the user declined, nothing was posted, and the model reported that without trying another way: 2.4 seconds of model time in two calls.
+A third run asked for a comment on an issue. The command was put to the user with its exact words, the user declined, nothing was posted, and the model reported that without trying another way: 2.4 seconds of model time in two calls. Run again and approved, the comment was posted, in 7.5 seconds of which 4 were the user's.
 
 Across these runs the first decision took 1.2 to 2.6 seconds with the small model, not the half second hoped for. That is what a screen task now pays when tools are listed. Turning the commander's reasoning down, or a faster model, should shorten it; neither has been measured.
 
@@ -87,7 +87,8 @@ Across these runs the first decision took 1.2 to 2.6 seconds with the small mode
 
 ### Still open
 
-- **Blanking secrets in command output** before it goes to a hosted model. Output is text, which makes this far more tractable than for screenshots, and it is the next step here.
+- Secrets in command output are blanked by shape before the output goes to the model (keys and tokens, private keys, passwords as name and value, one-time codes, card numbers, and the user's own patterns). It does not understand content: a password in a sentence or a private message passes. Closing that gap needs the local model described under "Keeping sensitive data on the Mac", which for text is a far lighter job than for screenshots.
+- The same blanking could run over text recognised in a screenshot. That is the second layer of the screenshot design and is not built.
 - **The first-start question in the app.** The command line has `clawdive tools`, and hints at it when tools are installed but none is listed. The Mac app should ask the same question in a window on first start; that belongs with its settings window.
 - How well a small model uses a tool it has only a usage summary for. In the live run it read the tool's help once and then guessed a subcommand that was not in the summary.
 - Whether asking by default produces too many prompts in practice. The line-break rule did, and was loosened only after real use showed it.

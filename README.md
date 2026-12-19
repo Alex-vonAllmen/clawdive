@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (258 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (267 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -164,9 +164,35 @@ The rules for commands, which are stricter than for the screen:
 
 What you should know:
 
-- **What a command prints goes to the model**, like a screenshot does. A mail search sends the subjects it finds to whichever model you configured. Blanking secrets in that text before it leaves the Mac is planned and not built.
+- **What a command prints goes to the model**, like a screenshot does. A mail search sends the subjects it finds to whichever model you configured. Secrets in it are blanked first; see the next section for what that does and does not catch.
 - **`safe` patterns are yours to get right.** A pattern ending in `**` allows any further arguments, options included.
-- **Status.** Used once on a MacBook with the real `gh`: a question about recently closed issues was answered in three steps with no screenshot. Before that, a small model was tried against a stand-in tool: it searched mail by command in about five seconds, handed a Notes task to the screen in 1.4 seconds, and a send waited for approval. A command that changes something (`gh issue comment`) was put to the user with its exact words and, declined, did not run; one that is approved has not yet been run for real.
+- **Status.** Used once on a MacBook with the real `gh`: a question about recently closed issues was answered in three steps with no screenshot. Before that, a small model was tried against a stand-in tool: it searched mail by command in about five seconds, handed a Notes task to the screen in 1.4 seconds, and a send waited for approval. A command that changes something (`gh issue comment`) was put to the user with its exact words; declined, it did not run, and approved, it did.
+
+### Secrets stay on the Mac
+
+Before a command's output is sent to the model, ClawDive blanks what looks like a secret and leaves a note in its place, such as `[withheld: GitHub token]`. The model is told to work without it. You see a line saying what was kept back.
+
+What it looks for:
+
+- keys and tokens in the forms their issuers use (GitHub, Anthropic, OpenAI, Google, AWS, Slack, Stripe, and signed web tokens),
+- private keys,
+- passwords, secrets, tokens and keys written as a name and a value, in plain text or JSON, and credentials inside URLs,
+- one-time codes as mail and messages word them,
+- payment card numbers.
+
+Add shapes of your own, or turn it off:
+
+```toml
+[privacy]
+redact = true
+patterns = ['CH\d{2}(?: ?\d{4}){4} ?\d']   # an account number, say
+```
+
+The limits, which matter:
+
+- **It goes by shape and does not understand what it reads.** A password in a sentence, a private conversation, a name, an address: anything without a telltale form passes through. This is a net for credentials, not a privacy filter for content.
+- **It covers command output only.** Screenshots are sent as they are; keeping secrets out of those is on the roadmap.
+- **It can blank something harmless** that happens to have the shape of a secret.
 
 ### A model for each job
 

@@ -238,6 +238,7 @@ How to work:
 - A command is a list: the program's name, then one argument per element. It is started directly, with no shell: no pipes, no redirection, no wildcards, no variables, no `&&` or `;`. Put a value that contains spaces in one element; do not add quotes around it.
 - If you do not know how a tool is used, read its help first: ["tool", "--help"] or ["tool", "subcommand", "--help"]. Help never needs the user's approval.
 - You see each command's output before your next turn. Long output is cut short, so ask for less where the tool lets you.
+- Where output shows `[withheld: ...]`, a secret was kept from you on purpose. Work without it; do not try to obtain it another way, and do not ask the user to tell you.
 - Every turn costs the user time. Send two commands in one turn only when the second does not depend on the first's output.
 - If a command fails or the user declines it, the rest of that turn is not run.
 - When the task is done, send "done" in a turn of its own, with a summary. If the user asked for information, put it in the summary: the summary is all they see of what the commands printed.

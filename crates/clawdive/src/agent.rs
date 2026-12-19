@@ -347,6 +347,15 @@ impl<'a> Agent<'a> {
         let native = tool_mode == ToolMode::Native;
         let system = prompt::commander_prompt(tool_mode, runner.tools());
         let tools = if native { vec![prompt::commander_tool_spec()] } else { Vec::new() };
+        // The configuration was validated when it was loaded, so the user's
+        // patterns compile; should they not, the built-in rules still apply.
+        let redactor = crate::privacy::Redactor::new(&self.config.privacy)
+            .or_else(|_| {
+                let built_in =
+                    crate::config::PrivacyConfig { patterns: Vec::new(), ..self.config.privacy.clone() };
+                crate::privacy::Redactor::new(&built_in)
+            })
+            .expect("the built-in patterns are valid");
         let opening = format!("Task: {task}\n\nIt is now {}.", crate::commands::now_for_model());
         let mut turns = vec![Turn::User(vec![Part::Text(opening)])];
         // What was run and how it went, for the screen stage if it comes to that.
@@ -556,7 +565,15 @@ impl<'a> Agent<'a> {
                         } else {
                             match runner.run(&approved) {
                                 Ok(output) => {
-                                    let text = output.for_model();
+                                    // What the command printed is about to
+                                    // leave the Mac. Secrets in it stay.
+                                    let cleaned = redactor.redact(&output.for_model());
+                                    if let Some(kept) = cleaned.summary() {
+                                        self.ui.report(&Report::Info(format!(
+                                            "kept on this Mac, blanked in what the model sees: {kept}"
+                                        )));
+                                    }
+                                    let text = cleaned.text;
                                     let short = text.lines().next().unwrap_or_default().to_string();
                                     (short, text, !output.succeeded())
                                 }
