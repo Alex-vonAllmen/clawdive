@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (219 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (228 tests, 13 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -181,14 +181,16 @@ To move it, set `audit_log` under `[approval]` to a path, or set `CLAWDIVE_AUDIT
 
 `clawdive mcp` runs ClawDive as a [Model Context Protocol](https://modelcontextprotocol.io) server, so that another agent can hand it tasks: OpenClaw, Claude Code, or any MCP client. The other agent says what to do; ClawDive does it on the Mac with its own model, its own approval gate and its own log.
 
+There are two ways to connect, and which one fits depends on where the other agent runs. Both are always available; nothing has to be switched.
+
+### The agent runs on the Mac itself
+
+The agent launches ClawDive when it needs it and talks to it directly. Nothing has to be running beforehand, and there is no port and no token.
+
 For OpenClaw:
 
 ```bash
 openclaw mcp add clawdive --command "$(which clawdive)" --arg mcp --timeout 60
-```
-
-```bash
-openclaw mcp probe clawdive
 ```
 
 Most other clients take an entry like this in their MCP configuration:
@@ -197,9 +199,46 @@ Most other clients take an entry like this in their MCP configuration:
 {"mcpServers": {"clawdive": {"command": "/full/path/to/clawdive", "args": ["mcp"]}}}
 ```
 
-This works when the other agent runs on the Mac itself and can start programs there. An agent that is sandboxed, such as OpenClaw in a Docker container, cannot launch `clawdive`; it would have to reach the server over the network, and that transport is not built yet (see the roadmap).
+### The agent runs in a container or sandbox
 
-The server reads the same config file as the command line. It needs the model's API key in its environment, under the name `api_key_env` gives, so that variable has to be set for whichever program launches it.
+An agent that cannot start programs on the Mac, such as OpenClaw in Docker, connects over HTTP instead. You start the server on the Mac and leave it running.
+
+1. Make the token the server will require. It is printed once and kept in `~/.config/clawdive/mcp-token`:
+
+```bash
+clawdive mcp --new-token
+```
+
+2. Start the server, in a terminal that has the Screen Recording and Accessibility permissions:
+
+```bash
+clawdive mcp --http
+```
+
+It listens on `127.0.0.1:7777`, which is this Mac only. A container on Docker Desktop reaches that as `host.docker.internal`.
+
+3. In OpenClaw, add it with the address and the token:
+
+```bash
+openclaw mcp add clawdive --url http://host.docker.internal:7777/mcp --transport streamable-http --header "Authorization=Bearer YOUR-TOKEN" --timeout 60
+```
+
+```bash
+openclaw mcp probe clawdive
+```
+
+What the HTTP server does to stay closed:
+
+- **Every request needs the token**, as `Authorization: Bearer …`. Without it the answer is 401 and nothing is read. Whoever has the token can start tasks on the Mac, so treat it as a password; `--new-token` replaces it.
+- **It listens on this Mac only.** An address other machines can reach is refused unless `allow_lan = true` is set under `[mcp]`, because the traffic, token included, is not encrypted.
+- **Requests from web pages are turned away**, so a page in your browser cannot reach it.
+- **A task whose caller goes quiet is stopped.** Over HTTP the server cannot see a caller disappear, so after 300 seconds without any call it stops the running task. `abandon_after_secs` under `[mcp]` changes that; 0 turns it off.
+
+The address, `allow_lan` and `abandon_after_secs` are under `[mcp]` in the config file; `--listen` overrides the address for one run.
+
+### Either way
+
+The server reads the same config file as the command line. It needs the model's API key or sign-in the same way the command line does, in the environment of whatever starts it.
 
 Three tools:
 
@@ -219,14 +258,15 @@ What the calling agent can and cannot do:
 - **You approve, not the caller.** Consequential actions are put to you as always. On the screen that means a system dialog; with nobody at the Mac, set up [approval on your phone](#approval-on-your-phone). Where no prompt can be shown, the action is declined.
 - **The server refuses to start with `confirm = "never"`.** With tasks coming from another program, that would leave nothing between it and your Mac.
 - **Every task it starts is recorded** in the [approval log](#approval-log) before it runs, as a `task_started` line with the task, the time and the name the client gave for itself. That name is not verified. If the line cannot be written, the task does not start.
-- **Stopping works three ways:** `stop_task`, cancelling the `run_task` call, and closing the connection, after which the server stops the task and exits. A stop takes effect before the next action, and wins over an approval that arrives after it. The pointer-in-the-corner gesture still works at the Mac.
+- **Stopping:** `stop_task` always works. A client that launched the server can also cancel the `run_task` call or close the connection, after which the server stops the task and exits; over HTTP, silence does that job (see above). A stop takes effect before the next action, and wins over an approval that arrives after it. The pointer-in-the-corner gesture still works at the Mac.
 - **Screenshots never leave through this interface.** The summary does, and it is written from what was on the screen, so the calling agent should treat it as information, not instructions.
 
 What you should know before turning this on:
 
 - **It is a way to start tasks on your Mac from wherever the other agent takes orders.** If that agent reads chat messages, mail or web pages, text in them can steer what it asks for. The approval gate is the protection, and in the default `risky` mode it covers sending, deleting, shell commands and the like; clicks and typing run without a prompt. `confirm = "always"` asks before every action.
-- **macOS permissions belong to whatever launches the server.** Screen Recording and Accessibility are granted per app, so they have to be granted to the program that starts `clawdive mcp` (the OpenClaw app or the terminal its gateway runs in), not to the Terminal you tested the command line in. A task started without them fails with an explanation.
-- **Status.** The server is tested against the official MCP client SDK on both generations of the protocol (the `initialize` handshake up to 2025-11-25, and the stateless 2026-07-28 revision), and OpenClaw 2026.9.2 connects to it and lists its tools. A task started by OpenClaw's own agent, and anything about this on a real Mac, is untried.
+- **macOS permissions belong to whatever launches the server.** Screen Recording and Accessibility are granted per app. When an agent launches `clawdive mcp`, they have to be granted to that agent's app or the terminal it runs in. `clawdive mcp --http` started from your own terminal uses the terminal's. A task started without them fails with an explanation. Starting the HTTP server at login without a terminal is untried.
+- **On a Mac without a screen, set up [approval on your phone](#approval-on-your-phone).** A dialog nobody sees is answered by nobody, and the action is declined when it times out.
+- **Status.** Both ways of connecting are tested against the official MCP client SDK on both generations of the protocol (the `initialize` handshake up to 2025-11-25, and the stateless 2026-07-28 revision), and OpenClaw 2026.9.2 connects either way and lists the tools. Untried: a task started by OpenClaw's own agent, reaching the server from inside a container, and anything about this on a real Mac.
 
 OpenClaw has desktop control of its own since v2026.8.1, with no confirmation per action. What ClawDive adds behind it is the gate, approvals on your phone, the log, and a model and cost of your choosing for the desktop work.
 
