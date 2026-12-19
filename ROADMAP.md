@@ -184,7 +184,7 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 
 A first version exists (see the decision below) with the shortcut and the text window. Still open:
 
-- It has not been run on a Mac.
+- It has had one hands-on session (a browser task that ended in a posted comment, with two approval dialogs). Stopping with Escape, a shortcut set in the config file, and a prompt withdrawn after an answer from the phone are untried.
 - Voice input is not started.
 - API keys are read from a plain file, `~/.config/clawdive/env`. They belong in the Keychain.
 - The app is signed ad hoc, so macOS asks for its permissions again after every rebuild. A stable signing identity and a notarised release would fix that.
@@ -211,7 +211,7 @@ The end state is a Swift app for everything the user sees and every call into ma
 
 **Built so far:** the interface between the two. `clawdive engine` runs the agent as a child process of a host app and exchanges JSON lines with it ([docs/engine-protocol.md](docs/engine-protocol.md)). The engine decides and gates; the host captures the screen, performs approved actions and talks to the user. It is tested with a scripted host, including that a declined action is never sent to the host.
 
-**A first version of the Swift app** (`app/`): a menu-bar item, Control-Option-C for a Spotlight-style task window, a status line that is left out of screenshots, native approval dialogs, in-process screen capture and input, and Escape twice to stop. It compiles and passes its unit tests on a macOS runner in CI. It has not been run on a Mac, so everything visual is untried.
+**A first version of the Swift app** (`app/`): a menu-bar item, Control-Option-C for a Spotlight-style task window, a status line that is left out of screenshots, native approval dialogs, in-process screen capture and input, and Escape twice to stop. It compiles and passes its unit tests on a macOS runner in CI. It has had one hands-on session on a MacBook, in which tasks ran from the task window and the approval dialog appeared.
 
 ### Streaming audio and video
 

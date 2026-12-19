@@ -59,7 +59,7 @@ Behind a corporate proxy, ClawDive follows `HTTPS_PROXY`, `HTTP_PROXY` and `NO_P
 
 ## The Mac app (preview)
 
-There is also a menu-bar app that puts a task window on a keyboard shortcut, in place of the terminal. It runs the same engine underneath. It has been compiled and unit-tested in CI, and nothing more: treat it as untried.
+There is also a menu-bar app that puts a task window on a keyboard shortcut, in place of the terminal. It runs the same engine underneath. It has had one hands-on session on a MacBook: tasks ran from the task window, including a comment posted on a GitHub issue through a browser, with the approval dialog raised before the post. Stopping a task, a changed shortcut and approval from a phone have not been tried in the app.
 
 Build it (this also builds the engine and puts it inside the app):
 
@@ -355,7 +355,7 @@ cargo kani -p clawdive-core
 See [ROADMAP.md](ROADMAP.md) for the intended end state, what comes next and what is open.
 
 - No voice input. Tasks are typed.
-- The graphical app is a first preview that has not been run on a Mac (see above). The command-line tool is the tested path.
+- The graphical app is a first preview with one hands-on session behind it (see above). The command-line tool is the better-tested path.
 - Screenshots only. It does not read the accessibility tree, so it sees what a person sees and nothing more.
 - Main display only.
 - Replies are not streamed, and each model call carries a full screenshot. This is slower than a real-time agent that streams video and audio; the timing line after each run shows where the seconds go.
