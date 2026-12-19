@@ -1261,7 +1261,9 @@ fn detecting() -> Config {
     config.screen.settle = Settle::Detect;
     config.screen.settle_min_ms = 0;
     config.screen.settle_poll_ms = 0;
-    config.screen.settle_max_ms = 5000;
+    // Long enough that a slow machine, on which a look at the mock's large
+    // screen takes a second, still sees the screen settle.
+    config.screen.settle_max_ms = 60_000;
     config
 }
 
