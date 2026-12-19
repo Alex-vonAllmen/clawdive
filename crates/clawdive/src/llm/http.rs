@@ -167,6 +167,46 @@ impl JsonClient {
 }
 
 impl JsonClient {
+    /// Fetches a URL as text, with a short timeout and no retries.
+    pub fn get_text(&self, url: &str, headers: &[(String, String)]) -> Result<String, LlmError> {
+        let mut request = self.agent_for(url).get(url).timeout(Duration::from_secs(15));
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        match request.call() {
+            Ok(response) => {
+                response.into_string().map_err(|e| LlmError::Protocol(format!("unreadable reply: {e}")))
+            }
+            Err(ureq::Error::Status(status, response)) => {
+                let body: String = response.into_string().unwrap_or_default().chars().take(300).collect();
+                Err(LlmError::Http { status, body })
+            }
+            Err(ureq::Error::Transport(transport)) => Err(LlmError::Transport(transport.to_string())),
+        }
+    }
+
+    /// Opens a URL whose reply arrives over time, and returns a reader for
+    /// it. The connection is given up after `lifetime`.
+    pub fn open_stream(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        lifetime: Duration,
+    ) -> Result<Box<dyn std::io::Read + Send + Sync + 'static>, LlmError> {
+        let mut request = self.agent_for(url).get(url).timeout(lifetime);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        match request.call() {
+            Ok(response) => Ok(response.into_reader()),
+            Err(ureq::Error::Status(status, response)) => {
+                let body: String = response.into_string().unwrap_or_default().chars().take(300).collect();
+                Err(LlmError::Http { status, body })
+            }
+            Err(ureq::Error::Transport(transport)) => Err(LlmError::Transport(transport.to_string())),
+        }
+    }
+
     /// Fetches JSON with a short timeout and no retries. For optional
     /// probes whose failure should be ignored.
     pub fn get_quick(&self, url: &str) -> Option<Value> {

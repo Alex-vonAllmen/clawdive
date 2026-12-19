@@ -50,6 +50,16 @@ pub enum Report {
     Info(String),
 }
 
+/// A question to the user that is still open. It lets a prompt on the screen
+/// be raced against one on the user's phone.
+pub trait PendingConfirm {
+    /// Waits up to `wait` for the answer. `None` while there is none.
+    fn poll(&mut self, wait: Duration) -> Option<bool>;
+    /// Withdraws the question, because it was answered elsewhere or timed
+    /// out.
+    fn cancel(&mut self);
+}
+
 /// How the agent reaches the user.
 pub trait Ui {
     /// Asks whether an action may run. `false` declines it.
@@ -58,6 +68,16 @@ pub trait Ui {
     fn ask(&mut self, question: &str) -> Option<String>;
     /// Shows progress.
     fn report(&mut self, report: &Report);
+    /// Starts asking whether an action may run, without waiting for the
+    /// answer. `None` if this interface can only ask and wait, in which case
+    /// its prompt cannot be raced against another channel.
+    fn begin_confirm<'a>(
+        &'a mut self,
+        _step: &Step,
+        _reason: Reason,
+    ) -> Option<Box<dyn PendingConfirm + 'a>> {
+        None
+    }
 }
 
 /// The command-line UI: progress on stderr, prompts in the terminal or in a
@@ -120,25 +140,72 @@ fn osascript(script_lines: &[&str], message: &str) -> Dialog {
     }
 }
 
+/// The AppleScript for the Allow/Deny dialog.
+const CONFIRM_SCRIPT: &[&str] = &[
+    "on run argv",
+    // Bring the dialog in front of the app the agent is driving.
+    "try",
+    "activate",
+    "end try",
+    "display dialog (item 1 of argv) with title \"ClawDive\" buttons {\"Deny\", \"Allow\"} \
+     default button \"Deny\" cancel button \"Deny\" with icon caution giving up after 300",
+    "end run",
+];
+
+/// Whether the dialog's output says the user clicked Allow. A timeout
+/// reports "gave up:true" with an empty button, which is not approval.
+fn dialog_allowed(output: &str) -> bool {
+    output.contains("button returned:Allow")
+}
+
+fn confirm_message(step: &Step, reason: Reason) -> String {
+    let action = step.action.describe();
+    let note = step.note.as_deref().map(|note| format!("\n\nThe model says: {note}")).unwrap_or_default();
+    format!("Allow this action?\n\n{action}\n\nAsked because {reason}.{note}")
+}
+
+/// An Allow/Deny dialog that is on the screen, and can be taken down again
+/// if the question is answered on the user's phone first.
+struct PendingDialog {
+    child: std::process::Child,
+}
+
+impl PendingConfirm for PendingDialog {
+    fn poll(&mut self, wait: Duration) -> Option<bool> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    let mut output = String::new();
+                    if let Some(mut stdout) = self.child.stdout.take() {
+                        use std::io::Read;
+                        let _ = stdout.read_to_string(&mut output);
+                    }
+                    // Deny, Escape and a failed dialog all decline.
+                    return Some(dialog_allowed(&output));
+                }
+                Ok(None) => {}
+                Err(_) => return Some(false),
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn cancel(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// `Some(answer)` if the dialog was shown, `None` if it could not be.
 fn dialog_confirm(message: &str) -> Option<bool> {
-    let dialog = osascript(
-        &[
-            "on run argv",
-            // Bring the dialog in front of the app the agent is driving.
-            "try",
-            "activate",
-            "end try",
-            "display dialog (item 1 of argv) with title \"ClawDive\" buttons {\"Deny\", \"Allow\"} \
-             default button \"Deny\" cancel button \"Deny\" with icon caution giving up after 300",
-            "end run",
-        ],
-        message,
-    );
+    let dialog = osascript(CONFIRM_SCRIPT, message);
     match dialog {
-        // Only an explicit Allow approves. A timeout reports "gave up:true"
-        // with an empty button, which declines.
-        Dialog::Closed(text) => Some(text.contains("button returned:Allow")),
+        // Only an explicit Allow approves.
+        Dialog::Closed(text) => Some(dialog_allowed(&text)),
         Dialog::Cancelled => Some(false),
         Dialog::Unavailable(error) => {
             eprintln!("  could not show a dialog ({error}); asking here instead");
@@ -179,11 +246,8 @@ fn parse_dialog_answer(reply: &str) -> Option<String> {
 
 impl Ui for TerminalUi {
     fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
-        let action = step.action.describe();
-        let note = step.note.as_deref().map(|note| format!("\n\nThe model says: {note}")).unwrap_or_default();
         if self.dialogs && cfg!(target_os = "macos") {
-            let message = format!("Allow this action?\n\n{action}\n\nAsked because {reason}.{note}");
-            if let Some(answer) = dialog_confirm(&message) {
+            if let Some(answer) = dialog_confirm(&confirm_message(step, reason)) {
                 return answer;
             }
         }
@@ -195,6 +259,26 @@ impl Ui for TerminalUi {
                 false
             }
         }
+    }
+
+    fn begin_confirm<'a>(&'a mut self, step: &Step, reason: Reason) -> Option<Box<dyn PendingConfirm + 'a>> {
+        // Only the dialog can be taken down again; a prompt that reads the
+        // terminal cannot be interrupted.
+        if !(self.dialogs && cfg!(target_os = "macos")) {
+            return None;
+        }
+        let mut command = Command::new("/usr/bin/osascript");
+        for line in CONFIRM_SCRIPT {
+            command.arg("-e").arg(line);
+        }
+        let child = command
+            .arg("--")
+            .arg(confirm_message(step, reason))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        Some(Box::new(PendingDialog { child }))
     }
 
     fn ask(&mut self, question: &str) -> Option<String> {
@@ -246,6 +330,14 @@ impl Ui for TerminalUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_allow_approves() {
+        assert!(dialog_allowed("button returned:Allow, gave up:false"));
+        assert!(!dialog_allowed("button returned:Deny, gave up:false"));
+        assert!(!dialog_allowed("button returned:, gave up:true"));
+        assert!(!dialog_allowed(""));
+    }
 
     #[test]
     fn dialog_answers() {

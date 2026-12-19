@@ -217,6 +217,102 @@ impl Default for AgentConfig {
     }
 }
 
+/// Where approval prompts are delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum AskWhere {
+    /// On this Mac's screen only.
+    Screen,
+    /// On the user's phone only, for a Mac without a screen or a user who
+    /// is away from it.
+    Remote,
+    /// Both at once; the first answer counts.
+    Both,
+}
+
+/// How much an approval notification says about the action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Detail {
+    /// The action in full, including text to be typed.
+    Full,
+    /// Only the kind of action and why approval is needed.
+    Minimal,
+}
+
+/// Settings for the ntfy notification service.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NtfyConfig {
+    /// The ntfy server. The public one, or your own.
+    pub server: String,
+    /// The topic your phone subscribes to. On a server without accounts the
+    /// topic name is the only secret, so it must be long and random.
+    pub topic: String,
+    /// The topic answers come back on. Defaults to the topic plus `-reply`.
+    pub reply_topic: String,
+    /// Environment variable holding an ntfy access token, for servers and
+    /// topics that need one. Empty for none.
+    pub token_env: String,
+    /// How much the notification says about the action.
+    pub detail: Detail,
+    /// Also send a notification when a task ends.
+    pub notify_finished: bool,
+}
+
+impl Default for NtfyConfig {
+    fn default() -> Self {
+        NtfyConfig {
+            server: "https://ntfy.sh".into(),
+            topic: String::new(),
+            reply_topic: String::new(),
+            token_env: String::new(),
+            detail: Detail::Full,
+            notify_finished: true,
+        }
+    }
+}
+
+impl NtfyConfig {
+    /// The topic answers come back on.
+    pub fn reply_topic(&self) -> String {
+        if self.reply_topic.is_empty() {
+            format!("{}-reply", self.topic)
+        } else {
+            self.reply_topic.clone()
+        }
+    }
+}
+
+/// Approval delivery settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ApprovalConfig {
+    /// Where prompts are delivered.
+    pub ask: AskWhere,
+    /// Seconds to wait for a remote answer. No answer declines the action.
+    pub timeout_secs: u64,
+    /// The ntfy service, used when `ask` is `remote` or `both`.
+    pub ntfy: NtfyConfig,
+}
+
+impl Default for ApprovalConfig {
+    fn default() -> Self {
+        ApprovalConfig { ask: AskWhere::Screen, timeout_secs: 300, ntfy: NtfyConfig::default() }
+    }
+}
+
+/// Whether `name` is a valid ntfy topic: letters, digits, `-` and `_`, at
+/// most 64 characters.
+pub fn is_topic_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Shortest topic accepted when no access token protects it.
+pub const MIN_SECRET_TOPIC: usize = 20;
+
 /// The whole configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -227,6 +323,8 @@ pub struct Config {
     pub screen: ScreenConfig,
     /// Agent loop settings.
     pub agent: AgentConfig,
+    /// Where approval prompts are delivered.
+    pub approval: ApprovalConfig,
 }
 
 /// A named starting point for [`ModelConfig`].
@@ -348,6 +446,32 @@ impl Config {
         if self.agent.max_steps == 0 {
             bail!("agent.max_steps must be at least 1");
         }
+        if self.approval.ask != AskWhere::Screen {
+            let ntfy = &self.approval.ntfy;
+            if !(ntfy.server.starts_with("http://") || ntfy.server.starts_with("https://")) {
+                bail!("approval.ntfy.server must start with http:// or https://");
+            }
+            if ntfy.topic.is_empty() {
+                bail!(
+                    "remote approval needs a topic. Run `clawdive approval new-topic` and put the \
+                     result under [approval.ntfy] in the config file"
+                );
+            }
+            if !is_topic_name(&ntfy.topic) || !is_topic_name(&ntfy.reply_topic()) {
+                bail!("approval.ntfy topics may contain only letters, digits, - and _, up to 64 characters");
+            }
+            // Whoever can read the topic can approve actions on this Mac.
+            if ntfy.token_env.is_empty() && ntfy.topic.len() < MIN_SECRET_TOPIC {
+                bail!(
+                    "approval.ntfy.topic is too short to be a secret ({} characters; at least {MIN_SECRET_TOPIC} \
+                     are needed without an access token). Generate one with `clawdive approval new-topic`",
+                    ntfy.topic.len()
+                );
+            }
+            if self.approval.timeout_secs == 0 {
+                bail!("approval.timeout_secs must be at least 1");
+            }
+        }
         Ok(())
     }
 
@@ -444,6 +568,24 @@ stop_corner = true
 # autocorrect, but it replaces the clipboard for a moment (plain text is put
 # back; a copied image or file is lost). "keys" types key by key instead.
 typing = "paste"
+
+[approval]
+# Where approval prompts go. "screen": this Mac only. "remote": your phone
+# only, for a Mac without a screen or when you are away from it. "both":
+# both at once, and the first answer counts.
+ask = "screen"
+# Seconds to wait for an answer from your phone. No answer declines.
+timeout_secs = 300
+
+# Remote prompts go through ntfy (https://ntfy.sh, or a server of your own).
+# Run `clawdive approval new-topic` for a topic, subscribe to it in the ntfy
+# app on your phone, and paste it here. Anyone who knows the topic can approve
+# actions on this Mac, so treat it as a password.
+# [approval.ntfy]
+# server = "https://ntfy.sh"
+# topic = ""
+# detail = "full"          # "minimal" keeps typed text out of notifications
+# notify_finished = true   # also notify when a task ends
 "#,
             base_url = m.base_url,
             api_key_env = m.api_key_env,
@@ -538,6 +680,48 @@ mod tests {
         let mut config = Config { model: Preset::Anthropic.model_config(), ..Config::default() };
         config.model.pricing = Some(Pricing { input: -1.0, ..Pricing::FREE });
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn approval_settings() {
+        assert_eq!(Config::default().approval.ask, AskWhere::Screen);
+        let parsed: Config = toml::from_str(
+            "[approval]\nask = \"both\"\ntimeout_secs = 60\n\n[approval.ntfy]\n\
+             topic = \"cd-3f9a7c21e84b5d06a1c2\"\ndetail = \"minimal\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.approval.ask, AskWhere::Both);
+        assert_eq!(parsed.approval.timeout_secs, 60);
+        assert_eq!(parsed.approval.ntfy.detail, Detail::Minimal);
+        assert_eq!(parsed.approval.ntfy.server, "https://ntfy.sh");
+        assert_eq!(parsed.approval.ntfy.reply_topic(), "cd-3f9a7c21e84b5d06a1c2-reply");
+
+        let mut config = Config { model: Preset::Anthropic.model_config(), ..Config::default() };
+        config.approval.ask = AskWhere::Remote;
+        assert!(config.validate().unwrap_err().to_string().contains("needs a topic"));
+        config.approval.ntfy.topic = "short".into();
+        assert!(config.validate().unwrap_err().to_string().contains("too short to be a secret"));
+        config.approval.ntfy.topic = "has spaces and is long enough".into();
+        assert!(config.validate().is_err());
+        config.approval.ntfy.topic = "cd-3f9a7c21e84b5d06a1c2".into();
+        config.validate().unwrap();
+        // A short topic is acceptable when an access token protects it.
+        config.approval.ntfy.topic = "mac-mini".into();
+        config.approval.ntfy.token_env = "NTFY_TOKEN".into();
+        config.validate().unwrap();
+        // None of this matters while prompts stay on the screen.
+        let mut local = Config { model: Preset::Anthropic.model_config(), ..Config::default() };
+        local.approval.ntfy.topic = "x".into();
+        local.validate().unwrap();
+    }
+
+    #[test]
+    fn topic_names() {
+        assert!(is_topic_name("abc_DEF-123"));
+        assert!(!is_topic_name(""));
+        assert!(!is_topic_name("a/b"));
+        assert!(!is_topic_name("a b"));
+        assert!(!is_topic_name(&"a".repeat(65)));
     }
 
     #[test]

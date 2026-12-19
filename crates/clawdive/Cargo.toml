@@ -15,6 +15,7 @@ clawdive-core = { path = "../clawdive-core" }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 native-tls = "0.2"
 serde = { version = "1", features = ["derive"] }

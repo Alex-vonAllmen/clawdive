@@ -712,3 +712,463 @@ fn engine_exits_when_the_host_closes_the_connection() {
     let status = child.wait().unwrap();
     assert!(status.success());
 }
+
+// ---------------------------------------------------------------------------
+// Remote approval through ntfy.
+// ---------------------------------------------------------------------------
+
+use clawdive::approval::{ApprovalUi, Ntfy};
+use clawdive::config::{ApprovalConfig, AskWhere, Detail, NtfyConfig};
+use clawdive::ui::{PendingConfirm, Report, Ui};
+use clawdive_core::action::{Action, Step};
+use clawdive_core::policy::Reason;
+use std::sync::{Arc, Mutex};
+
+/// What the person holding the phone does.
+#[derive(Clone, Copy)]
+enum Phone {
+    Allow,
+    Deny,
+    /// Never taps anything.
+    Silent,
+    /// An answer arrives with a code that is not this question's.
+    WrongCode,
+    /// Taps Allow, but only after the reply topic has been listened to this
+    /// many times.
+    AllowAfterPolls(usize),
+}
+
+const TOPIC: &str = "clawdive-test-0123456789abcdef";
+
+/// A stand-in ntfy server with a scripted phone behind it.
+struct FakeNtfy {
+    address: String,
+    /// Every message published, in order.
+    published: Arc<Mutex<Vec<Value>>>,
+    /// The `authorization` header of every request, in order.
+    authorizations: Arc<Mutex<Vec<Option<String>>>>,
+    /// The query string of every check of the reply topic.
+    polls: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeNtfy {
+    fn start(phone: Phone) -> FakeNtfy {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("binding a local port");
+        let address = format!("http://{}", server.server_addr().to_ip().expect("an IP address"));
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let authorizations = Arc::new(Mutex::new(Vec::new()));
+        let polls = Arc::new(Mutex::new(Vec::new()));
+        let (published_in, authorizations_in, polls_in) =
+            (published.clone(), authorizations.clone(), polls.clone());
+        thread::spawn(move || {
+            // The code of the question that is open, taken from its buttons.
+            let mut code = String::new();
+            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(30)) {
+                let authorization = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.equiv("authorization"))
+                    .map(|header| header.value.to_string());
+                authorizations_in.lock().unwrap().push(authorization);
+                let url = request.url().to_string();
+                let reply = if *request.method() == tiny_http::Method::Post && url == "/" {
+                    let mut text = String::new();
+                    let _ = request.as_reader().read_to_string(&mut text);
+                    let message: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    if let Some(body) = message.pointer("/actions/0/body").and_then(Value::as_str) {
+                        code = body.trim_start_matches("allow ").to_string();
+                    }
+                    published_in.lock().unwrap().push(message);
+                    json!({"id": "m1", "time": 1_700_000_000, "event": "message"}).to_string()
+                } else if url.starts_with(&format!("/{TOPIC}-reply/json")) {
+                    let mut polls = polls_in.lock().unwrap();
+                    polls.push(url.clone());
+                    let answer =
+                        |text: String| json!({"event": "message", "message": text}).to_string() + "\n";
+                    match phone {
+                        Phone::Allow => answer(format!("allow {code}")),
+                        Phone::Deny => answer(format!("deny {code}")),
+                        Phone::Silent => String::new(),
+                        Phone::WrongCode => answer("allow 00000000000000000000000000000000".to_string()),
+                        Phone::AllowAfterPolls(count) if polls.len() > count => {
+                            answer(format!("allow {code}"))
+                        }
+                        Phone::AllowAfterPolls(_) => String::new(),
+                    }
+                } else {
+                    let _ =
+                        request.respond(tiny_http::Response::from_string("not found").with_status_code(404));
+                    continue;
+                };
+                let _ = request.respond(tiny_http::Response::from_string(reply));
+            }
+        });
+        FakeNtfy { address, published, authorizations, polls }
+    }
+
+    fn config(&self, ask: AskWhere, timeout_secs: u64) -> ApprovalConfig {
+        ApprovalConfig {
+            ask,
+            timeout_secs,
+            ntfy: NtfyConfig { server: self.address.clone(), topic: TOPIC.into(), ..NtfyConfig::default() },
+        }
+    }
+
+    fn published(&self) -> Vec<Value> {
+        self.published.lock().unwrap().clone()
+    }
+}
+
+/// What the screen's prompt does when it is raced against the phone.
+#[derive(Clone, Copy, PartialEq)]
+enum Screen {
+    /// Cannot be raced at all (like a prompt that reads the terminal).
+    Blocking(bool),
+    /// Can be raced, and the user at the Mac answers at once.
+    Answers(bool),
+    /// Can be raced, and nobody is at the Mac.
+    NobodyThere,
+}
+
+struct ScreenUi {
+    screen: Screen,
+    infos: Vec<String>,
+    blocking_confirms: usize,
+    cancelled: Arc<Mutex<bool>>,
+}
+
+impl ScreenUi {
+    fn new(screen: Screen) -> ScreenUi {
+        ScreenUi { screen, infos: Vec::new(), blocking_confirms: 0, cancelled: Arc::new(Mutex::new(false)) }
+    }
+}
+
+struct ScreenPrompt {
+    answer: Option<bool>,
+    cancelled: Arc<Mutex<bool>>,
+}
+
+impl PendingConfirm for ScreenPrompt {
+    fn poll(&mut self, wait: Duration) -> Option<bool> {
+        if self.answer.is_none() {
+            thread::sleep(wait.min(Duration::from_millis(20)));
+        }
+        self.answer
+    }
+
+    fn cancel(&mut self) {
+        *self.cancelled.lock().unwrap() = true;
+    }
+}
+
+impl Ui for ScreenUi {
+    fn confirm(&mut self, _: &Step, _: Reason) -> bool {
+        self.blocking_confirms += 1;
+        matches!(self.screen, Screen::Blocking(true) | Screen::Answers(true))
+    }
+
+    fn ask(&mut self, _: &str) -> Option<String> {
+        None
+    }
+
+    fn report(&mut self, report: &Report) {
+        if let Report::Info(text) = report {
+            self.infos.push(text.clone());
+        }
+    }
+
+    fn begin_confirm<'a>(&'a mut self, _: &Step, _: Reason) -> Option<Box<dyn PendingConfirm + 'a>> {
+        let answer = match self.screen {
+            Screen::Blocking(_) => return None,
+            Screen::Answers(answer) => Some(answer),
+            Screen::NobodyThere => None,
+        };
+        Some(Box::new(ScreenPrompt { answer, cancelled: self.cancelled.clone() }))
+    }
+}
+
+fn send_step() -> Step {
+    Step {
+        action: Action::Type { text: "the launch codes".into() },
+        declared_consequential: true,
+        note: Some("Reply to Sam".into()),
+    }
+}
+
+/// Puts one approval question through `ApprovalUi` and returns the answer.
+fn approve(ntfy: &FakeNtfy, config: &ApprovalConfig, screen: &mut ScreenUi) -> bool {
+    let fast = Ntfy::new(&config.ntfy).unwrap().with_reconnect_delay(Duration::from_millis(20));
+    let mut ui = ApprovalUi::new(screen, config).unwrap().with_ntfy(fast);
+    let _ = ntfy;
+    ui.confirm(&send_step(), Reason::DeclaredByModel)
+}
+
+#[test]
+fn phone_allows_an_action() {
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    let mut screen = ScreenUi::new(Screen::Blocking(false));
+    assert!(approve(&ntfy, &ntfy.config(AskWhere::Remote, 5), &mut screen));
+    // The screen was not asked: the Mac may have none.
+    assert_eq!(screen.blocking_confirms, 0);
+    assert!(screen.infos.iter().any(|info| info == "allowed from your phone"), "{:?}", screen.infos);
+
+    let published = ntfy.published();
+    assert_eq!(published.len(), 1);
+    let question = &published[0];
+    assert_eq!(question["topic"], TOPIC);
+    assert_eq!(question["title"], "ClawDive: allow this action?");
+    assert_eq!(question["priority"], 4);
+    let text = question["message"].as_str().unwrap();
+    assert!(text.contains("type \"the launch codes\""), "{text}");
+    assert!(text.contains("Reply to Sam"));
+
+    // Two buttons that post this question's code to the reply topic.
+    let actions = question["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    let allow = actions[0]["body"].as_str().unwrap();
+    let deny = actions[1]["body"].as_str().unwrap();
+    let code = allow.strip_prefix("allow ").unwrap();
+    assert_eq!(code.len(), 32);
+    assert_eq!(deny, format!("deny {code}"));
+    for action in actions {
+        assert_eq!(action["action"], "http");
+        assert_eq!(action["method"], "POST");
+        assert_eq!(action["url"], format!("{}/{TOPIC}-reply", ntfy.address));
+        assert!(action.get("headers").is_none());
+    }
+    // Replies are read from just before the question was accepted.
+    let listened = ntfy.polls.lock().unwrap()[0].clone();
+    assert!(listened.ends_with("/json?since=1699999998"), "{listened}");
+}
+
+#[test]
+fn phone_denies_an_action() {
+    let ntfy = FakeNtfy::start(Phone::Deny);
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    assert!(!approve(&ntfy, &ntfy.config(AskWhere::Remote, 5), &mut screen));
+    assert!(screen.infos.iter().any(|info| info == "declined from your phone"));
+}
+
+#[test]
+fn no_answer_or_a_wrong_code_declines() {
+    for phone in [Phone::Silent, Phone::WrongCode] {
+        let ntfy = FakeNtfy::start(phone);
+        let mut screen = ScreenUi::new(Screen::Blocking(true));
+        assert!(!approve(&ntfy, &ntfy.config(AskWhere::Remote, 1), &mut screen));
+        assert!(screen.infos.iter().any(|info| info.contains("no answer in time")), "{:?}", screen.infos);
+        // It kept listening until the time ran out.
+        assert!(ntfy.polls.lock().unwrap().len() > 3);
+    }
+}
+
+#[test]
+fn each_question_gets_its_own_code() {
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    let config = ntfy.config(AskWhere::Remote, 5);
+    let mut screen = ScreenUi::new(Screen::Blocking(false));
+    assert!(approve(&ntfy, &config, &mut screen));
+    assert!(approve(&ntfy, &config, &mut screen));
+    let published = ntfy.published();
+    assert_ne!(published[0]["actions"][0]["body"], published[1]["actions"][0]["body"]);
+}
+
+#[test]
+fn an_unreachable_server_declines_or_falls_back_to_the_screen() {
+    let unreachable = ApprovalConfig {
+        ask: AskWhere::Remote,
+        timeout_secs: 2,
+        ntfy: NtfyConfig {
+            server: "http://127.0.0.1:9".into(),
+            topic: TOPIC.into(),
+            ..NtfyConfig::default()
+        },
+    };
+    // Phone only: nobody can say yes.
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    let mut ui = ApprovalUi::new(&mut screen, &unreachable).unwrap();
+    assert!(!ui.confirm(&send_step(), Reason::DeclaredByModel));
+    assert_eq!(screen.blocking_confirms, 0);
+    assert!(screen.infos.iter().any(|info| info.contains("could not send the approval request")));
+
+    // Phone and screen: the screen can still be asked.
+    let both = ApprovalConfig { ask: AskWhere::Both, ..unreachable };
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    let mut ui = ApprovalUi::new(&mut screen, &both).unwrap();
+    assert!(ui.confirm(&send_step(), Reason::DeclaredByModel));
+    assert_eq!(screen.blocking_confirms, 1);
+}
+
+#[test]
+fn asked_on_both_the_phone_answers_first_and_the_screen_prompt_is_taken_down() {
+    let ntfy = FakeNtfy::start(Phone::AllowAfterPolls(2));
+    let mut screen = ScreenUi::new(Screen::NobodyThere);
+    assert!(approve(&ntfy, &ntfy.config(AskWhere::Both, 5), &mut screen));
+    assert!(*screen.cancelled.lock().unwrap());
+    assert!(screen.infos.iter().any(|info| info == "allowed from your phone"));
+}
+
+#[test]
+fn asked_on_both_the_screen_answers_first_and_the_phone_is_told() {
+    for answer in [true, false] {
+        let ntfy = FakeNtfy::start(Phone::Silent);
+        let mut screen = ScreenUi::new(Screen::Answers(answer));
+        assert_eq!(approve(&ntfy, &ntfy.config(AskWhere::Both, 5), &mut screen), answer);
+        assert!(!*screen.cancelled.lock().unwrap());
+        let published = ntfy.published();
+        assert_eq!(published.len(), 2);
+        assert_eq!(published[1]["title"], "ClawDive: answered on the Mac");
+        let told = published[1]["message"].as_str().unwrap();
+        assert_eq!(told.contains("allowed"), answer);
+    }
+}
+
+#[test]
+fn asked_on_both_with_nobody_anywhere_declines() {
+    let ntfy = FakeNtfy::start(Phone::Silent);
+    let mut screen = ScreenUi::new(Screen::NobodyThere);
+    assert!(!approve(&ntfy, &ntfy.config(AskWhere::Both, 1), &mut screen));
+    assert!(*screen.cancelled.lock().unwrap(), "the screen prompt is taken down on timeout");
+}
+
+#[test]
+fn minimal_detail_keeps_the_action_out_of_the_notification() {
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    let mut config = ntfy.config(AskWhere::Remote, 5);
+    config.ntfy.detail = Detail::Minimal;
+    let mut screen = ScreenUi::new(Screen::Blocking(false));
+    assert!(approve(&ntfy, &config, &mut screen));
+    let text = ntfy.published()[0]["message"].as_str().unwrap().to_string();
+    assert!(!text.contains("launch codes") && !text.contains("Sam"), "{text}");
+    assert!(text.contains("typing text"));
+}
+
+#[test]
+fn an_access_token_is_sent_with_every_request_and_given_to_the_buttons() {
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    let mut config = ntfy.config(AskWhere::Remote, 5);
+    // Cargo sets this to "clawdive" for the test process.
+    config.ntfy.token_env = KEY_VARIABLE.into();
+    let mut screen = ScreenUi::new(Screen::Blocking(false));
+    assert!(approve(&ntfy, &config, &mut screen));
+    let seen = ntfy.authorizations.lock().unwrap().clone();
+    assert!(seen.len() >= 2);
+    assert!(seen.iter().all(|header| header.as_deref() == Some("Bearer clawdive")), "{seen:?}");
+    assert_eq!(ntfy.published()[0]["actions"][0]["headers"]["Authorization"], "Bearer clawdive");
+}
+
+fn approval_config_file(
+    directory: &std::path::Path,
+    model: &str,
+    ntfy: &FakeNtfy,
+    ask: &str,
+) -> std::path::PathBuf {
+    let path = directory.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[model]\nbase_url = \"{model}\"\nmodel = \"fake\"\n\n[approval]\nask = \"{ask}\"\ntimeout_secs = 20\n\n\
+             [approval.ntfy]\nserver = \"{}\"\ntopic = \"{TOPIC}\"\n",
+            ntfy.address
+        ),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn binary_takes_approval_from_the_phone() {
+    for (phone, allowed) in [(Phone::Allow, true), (Phone::Deny, false)] {
+        let (model, _seen) = serve(vec![
+            (200, openai_batch(json!([{"action": "key", "keys": "cmd+delete", "note": "Delete the file"}]))),
+            (200, openai_batch(json!([{"action": "done", "summary": "Finished the job."}]))),
+        ]);
+        let ntfy = FakeNtfy::start(phone);
+        let directory = tempfile::tempdir().unwrap();
+        let config = approval_config_file(directory.path(), &model, &ntfy, "remote");
+        let output = clawdive()
+            .args(["run", "delete it", "-v", "--config"])
+            .arg(&config)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stderr.contains("approval prompts go to your phone"), "stderr: {stderr}");
+        assert_eq!(stderr.contains("allowed from your phone"), allowed, "stderr: {stderr}");
+        assert_eq!(stderr.contains("declined by the user"), !allowed, "stderr: {stderr}");
+
+        // The question, then a notification that the task ended.
+        let published = ntfy.published();
+        assert_eq!(published.len(), 2, "{published:?}");
+        assert!(published[0]["message"].as_str().unwrap().contains("press cmd+delete"));
+        assert_eq!(published[1]["title"], "ClawDive finished");
+        assert_eq!(published[1]["message"], "Finished the job.");
+    }
+}
+
+#[test]
+fn engine_takes_approval_from_the_phone_and_cancels_the_hosts_prompt() {
+    let (model, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+delete"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "ok"}]))),
+    ]);
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    let directory = tempfile::tempdir().unwrap();
+    let config = approval_config_file(directory.path(), &model, &ntfy, "both");
+    let mut host = EngineHost::start(&["--config", config.to_str().unwrap()]);
+    assert_eq!(host.recv()["type"], "ready");
+
+    // The host shows its prompt but nobody is at the Mac to answer it.
+    host.send(json!({"type": "run", "task": "delete it"}));
+    let finished = loop {
+        let message = host.recv();
+        match message["type"].as_str() {
+            Some("finished") => break message,
+            Some("capture") => {
+                let mut reply = capture_reply();
+                reply["type"] = json!("reply");
+                reply["id"] = message["id"].clone();
+                host.send(reply);
+            }
+            Some("perform") => host.send(json!({"type": "reply", "id": message["id"], "ok": true})),
+            _ => {}
+        }
+    };
+    assert_eq!(finished["outcome"], "done");
+    let confirms = host.of_type("confirm");
+    assert_eq!(confirms.len(), 1);
+    // The phone's answer ended the question, so the host is told to take its
+    // prompt down, and the action then ran.
+    let cancels = host.of_type("cancel");
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0]["id"], confirms[0]["id"]);
+    assert_eq!(host.of_type("perform").len(), 1);
+}
+
+#[test]
+fn approval_commands() {
+    let output = clawdive().args(["approval", "new-topic"]).output().unwrap();
+    assert!(output.status.success());
+    let topic = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(topic.starts_with("clawdive-") && topic.len() == 41, "{topic}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Treat it as a password"));
+
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    let (model, _seen) = serve(vec![]);
+    let directory = tempfile::tempdir().unwrap();
+    let config = approval_config_file(directory.path(), &model, &ntfy, "screen");
+    let output = clawdive().args(["approval", "test", "--config"]).arg(&config).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "allowed");
+    assert_eq!(ntfy.published()[0]["title"], "ClawDive: test prompt");
+}
+
+#[test]
+fn binary_refuses_remote_approval_without_a_secret_topic() {
+    let output = clawdive()
+        .args(["run", "x", "--base-url", "http://127.0.0.1:9", "--model", "m", "--approval", "remote"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("remote approval needs a topic"));
+}
