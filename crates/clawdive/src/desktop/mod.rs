@@ -87,6 +87,21 @@ pub trait Desktop {
 /// Downscales a capture to the configured limits and encodes it as JPEG.
 pub fn prepare(capture: &RawCapture, config: &ScreenConfig) -> Result<Shot> {
     let decoded = image::load_from_memory(&capture.bytes).context("decoding the screenshot")?;
+    encode(decoded, capture.screen, config)
+}
+
+/// [`prepare`] for a capture that settle detection has already looked at,
+/// so that it is not decoded a second time.
+pub fn prepare_look(look: crate::settle::Look, config: &ScreenConfig) -> Result<Shot> {
+    let (raw, decoded) = look.into_parts();
+    let decoded = match decoded {
+        Some(decoded) => decoded,
+        None => image::load_from_memory(&raw.bytes).context("decoding the screenshot")?,
+    };
+    encode(decoded, raw.screen, config)
+}
+
+fn encode(decoded: image::DynamicImage, screen: Size, config: &ScreenConfig) -> Result<Shot> {
     let original = Size { w: decoded.width(), h: decoded.height() };
     if original.w == 0 || original.h == 0 {
         return Err(anyhow!("the screenshot is empty"));
@@ -105,11 +120,7 @@ pub fn prepare(capture: &RawCapture, config: &ScreenConfig) -> Result<Shot> {
         .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
         .context("encoding the screenshot as JPEG")?;
     let base64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-    Ok(Shot {
-        image: Image { media_type: "image/jpeg".into(), base64, size: target },
-        jpeg,
-        screen: capture.screen,
-    })
+    Ok(Shot { image: Image { media_type: "image/jpeg".into(), base64, size: target }, jpeg, screen })
 }
 
 /// Whether `id` looks like a bundle identifier (`com.apple.Safari`). Used

@@ -167,6 +167,16 @@ impl Default for ModelConfig {
     }
 }
 
+/// How long to wait after an action before looking at the screen again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Settle {
+    /// Until the screen has stopped changing.
+    Detect,
+    /// Always `settle_ms`.
+    Fixed,
+}
+
 /// Screenshot settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -177,15 +187,33 @@ pub struct ScreenConfig {
     pub max_patches: u32,
     /// JPEG quality, 1-100.
     pub jpeg_quality: u8,
-    /// Milliseconds to let the screen settle after an action.
+    /// How to wait after an action.
+    pub settle: Settle,
+    /// The wait after an action when `settle` is `fixed`, in milliseconds.
     pub settle_ms: u64,
+    /// With `detect`: the longest wait for the screen to stop changing.
+    pub settle_max_ms: u64,
+    /// With `detect`: the wait before the first look, which gives a change
+    /// time to begin.
+    pub settle_min_ms: u64,
+    /// With `detect`: the least time between two looks.
+    pub settle_poll_ms: u64,
 }
 
 impl Default for ScreenConfig {
     fn default() -> Self {
         // 1568 / 1568 is within every current Claude model's image limits, so
         // the API does not resize the screenshot again.
-        ScreenConfig { max_edge: 1568, max_patches: 1568, jpeg_quality: 80, settle_ms: 700 }
+        ScreenConfig {
+            max_edge: 1568,
+            max_patches: 1568,
+            jpeg_quality: 80,
+            settle: Settle::Detect,
+            settle_ms: 700,
+            settle_max_ms: 2500,
+            settle_min_ms: 120,
+            settle_poll_ms: 150,
+        }
     }
 }
 
@@ -600,6 +628,9 @@ impl Config {
         if !(1..=100).contains(&self.screen.jpeg_quality) {
             bail!("screen.jpeg_quality must be between 1 and 100");
         }
+        if self.screen.settle_max_ms > 60_000 || self.screen.settle_min_ms > self.screen.settle_max_ms {
+            bail!("screen.settle_max_ms must be at most 60000 and not below screen.settle_min_ms");
+        }
         if self.agent.max_steps == 0 {
             bail!("agent.max_steps must be at least 1");
         }
@@ -748,6 +779,11 @@ fallbacks = true
 max_edge = {max_edge}
 max_patches = {max_patches}
 jpeg_quality = {jpeg_quality}
+# After an action, "detect" waits until the screen has stopped changing, up to
+# settle_max_ms: short when nothing moves, longer while a page loads. "fixed"
+# always waits settle_ms.
+settle = "detect"
+settle_max_ms = {settle_max_ms}
 settle_ms = {settle_ms}
 
 [agent]
@@ -862,6 +898,7 @@ patterns = []
             max_patches = config.screen.max_patches,
             jpeg_quality = config.screen.jpeg_quality,
             settle_ms = config.screen.settle_ms,
+            settle_max_ms = config.screen.settle_max_ms,
             max_steps = config.agent.max_steps,
             confirm_ui = match config.agent.confirm_ui {
                 ConfirmUi::Dialog => "dialog",

@@ -42,10 +42,19 @@ pub struct MockDesktop {
     /// Frontmost applications to report first, one per query, before
     /// falling back to `front`. Lets a test move focus mid-run.
     pub front_script: VecDeque<Option<String>>,
+    /// What the screen shows in the captures that follow an action, one
+    /// entry per capture; `None` is the plain screen. Captures beyond the
+    /// list show `resting`. Lets a test keep the screen changing for a
+    /// while after each action.
+    pub after_action: Vec<Option<Block>>,
+    /// What the screen shows once `after_action` is used up.
+    pub resting: Option<Block>,
+    /// Captures taken since the last action.
+    since_action: usize,
     /// Set to make the desktop report that the user asked for a stop.
     pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The generated screenshot, built once per size.
-    cached: Option<(Size, Vec<u8>)>,
+    /// The generated screenshots, built once per size and content.
+    cached: Vec<(Size, Option<Block>, Vec<u8>)>,
 }
 
 impl MockDesktop {
@@ -59,8 +68,12 @@ impl MockDesktop {
             missing_apps: Vec::new(),
             front: None,
             front_script: VecDeque::new(),
+            after_action: Vec::new(),
+            resting: None,
+            // The first screenshot of a run is of a screen at rest.
+            since_action: usize::MAX,
             stop: std::sync::Arc::default(),
-            cached: None,
+            cached: Vec::new(),
         }
     }
 
@@ -87,9 +100,23 @@ impl Default for MockDesktop {
     }
 }
 
+/// A bright rectangle on the generated screen: left, top, width, height.
+pub type Block = (u32, u32, u32, u32);
+
 /// A plain PNG of the given size.
 pub fn png(width: u32, height: u32) -> Vec<u8> {
+    png_with(width, height, None)
+}
+
+/// A PNG of the given size with a bright block on it, standing for whatever
+/// is on the screen at that moment: a window, a banner, a text cursor.
+pub fn png_with(width: u32, height: u32, block: Option<Block>) -> Vec<u8> {
     let image = image::RgbImage::from_fn(width, height, |x, y| {
+        if let Some((left, top, wide, high)) = block {
+            if x >= left && x < left + wide && y >= top && y < top + high {
+                return image::Rgb([255, 255, 255]);
+            }
+        }
         // A coarse gradient, so the JPEG is not a single flat colour.
         image::Rgb([(x / 16 % 256) as u8, (y / 16 % 256) as u8, 96])
     });
@@ -107,11 +134,14 @@ impl Desktop for MockDesktop {
 
     fn capture(&mut self) -> Result<RawCapture> {
         self.events.push(Event::Capture);
-        let bytes = match &self.cached {
-            Some((size, bytes)) if *size == self.pixels => bytes.clone(),
-            _ => {
-                let bytes = png(self.pixels.w, self.pixels.h);
-                self.cached = Some((self.pixels, bytes.clone()));
+        let block = self.after_action.get(self.since_action).copied().unwrap_or(self.resting);
+        self.since_action = self.since_action.saturating_add(1);
+        let known = self.cached.iter().find(|(size, shown, _)| *size == self.pixels && *shown == block);
+        let bytes = match known {
+            Some((_, _, bytes)) => bytes.clone(),
+            None => {
+                let bytes = png_with(self.pixels.w, self.pixels.h, block);
+                self.cached.push((self.pixels, block, bytes.clone()));
                 bytes
             }
         };
@@ -119,6 +149,7 @@ impl Desktop for MockDesktop {
     }
 
     fn perform(&mut self, approved: &Approved, frame: &Frame) -> Result<()> {
+        self.since_action = 0;
         let action = approved.action().clone();
         let points = match &action {
             Action::Click { at, .. } | Action::Move { at } | Action::Scroll { at, .. } => {

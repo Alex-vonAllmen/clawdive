@@ -4,11 +4,12 @@
 //! action, act, repeat).
 
 use crate::commands::CommandRunner;
-use crate::config::{Config, ToolMode};
-use crate::desktop::{prepare, Desktop, Frame, Shot};
+use crate::config::{Config, Settle, ToolMode};
+use crate::desktop::{prepare, prepare_look, Desktop, Frame, Shot};
 use crate::llm::pricing::{CallUsage, Totals};
 use crate::llm::{images_to_skip, AssistantTurn, Model, Part, Request, ToolResult, Turn};
 use crate::prompt;
+use crate::settle::{Look, Verdict, Watch};
 use crate::ui::{Report, Ui};
 use anyhow::Result;
 use clawdive_core::action::{Action, Step};
@@ -145,6 +146,10 @@ pub struct Agent<'a> {
     commander: Option<(&'a dyn Model, ToolMode)>,
     /// What runs commands. `None` without [`Agent::with_commands`].
     runner: Option<&'a mut dyn CommandRunner>,
+    /// The last look at the screen taken while waiting for it to settle,
+    /// kept as long as nothing has happened since. It is the screenshot the
+    /// model gets next, which saves capturing the same screen again.
+    settled: Option<Look>,
 }
 
 /// How the command-line stage ended.
@@ -208,6 +213,7 @@ impl<'a> Agent<'a> {
             timings: Timings::default(),
             commander: None,
             runner: None,
+            settled: None,
         }
     }
 
@@ -234,13 +240,73 @@ impl<'a> Agent<'a> {
     }
 
     fn shoot_untimed(&mut self, label: &str) -> Result<Shot> {
-        let capture = self.desktop.capture()?;
-        let shot = prepare(&capture, &self.config.screen)?;
+        let shot = match self.settled.take() {
+            // The screen as it was when it settled, with nothing done since.
+            Some(look) => prepare_look(look, &self.config.screen)?,
+            None => prepare(&self.desktop.capture()?, &self.config.screen)?,
+        };
         if let Some(dir) = &self.options.trace_dir {
             let _ = std::fs::create_dir_all(dir);
             let _ = std::fs::write(dir.join(format!("{label}.jpg")), &shot.jpeg);
         }
         Ok(shot)
+    }
+
+    /// Waits after an action for the screen to stop changing.
+    ///
+    /// With `settle = "fixed"`, and in a dry run where nothing happened,
+    /// this is a plain pause. Otherwise the screen is looked at repeatedly
+    /// until two looks in a row show the same thing or the longest wait is
+    /// over. The last look is kept as the next screenshot.
+    fn settle(&mut self) {
+        let screen = &self.config.screen;
+        let started = Instant::now();
+        self.settled = None;
+        if screen.settle == Settle::Fixed || self.options.dry_run {
+            std::thread::sleep(Duration::from_millis(screen.settle_ms));
+            self.timings.settle += started.elapsed();
+            return;
+        }
+        let (least, longest, between) = (
+            Duration::from_millis(screen.settle_min_ms),
+            Duration::from_millis(screen.settle_max_ms),
+            Duration::from_millis(screen.settle_poll_ms),
+        );
+        // Give the change time to begin: two looks taken at once after a
+        // click would agree before anything had moved.
+        std::thread::sleep(least);
+        let mut watch = Watch::new();
+        let mut earlier: Option<Look> = None;
+        let mut looks = 0u32;
+        let last = loop {
+            let looked = Instant::now();
+            let mut look = match self.desktop.capture() {
+                Ok(raw) => Look::new(raw),
+                // The screenshot after the step will report the failure;
+                // waiting here is all that can be done.
+                Err(_) => break None,
+            };
+            looks += 1;
+            let settled = earlier
+                .as_mut()
+                .is_some_and(|earlier| watch.observe(look.changed_since(earlier)) == Verdict::Settled);
+            if settled || started.elapsed() >= longest {
+                break Some(look);
+            }
+            earlier = Some(look);
+            if let Some(rest) = between.checked_sub(looked.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        };
+        if last.is_none() {
+            let fixed = Duration::from_millis(screen.settle_ms);
+            if let Some(rest) = fixed.checked_sub(started.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+        self.settled = last;
+        self.timings.settle += started.elapsed();
+        self.trace(&format!("\tsettled after {} in {looks} look(s)", seconds(started.elapsed())));
     }
 
     fn trace(&self, line: &str) {
@@ -626,7 +692,6 @@ impl<'a> Agent<'a> {
         let space: CoordSpace = self.config.model.coordinates.into();
         let mode: ConfirmMode = self.config.agent.confirm.into();
         let native = self.config.model.tool_mode == ToolMode::Native;
-        let settle = Duration::from_millis(self.config.screen.settle_ms);
 
         let first = match self.shoot("step-000") {
             Ok(shot) => shot,
@@ -762,6 +827,8 @@ impl<'a> Agent<'a> {
                         if let Some(id) = front {
                             self.desktop.activate(&id);
                         }
+                        // A dialog has come and gone since the last look.
+                        self.settled = None;
                         screen_may_have_changed = true;
                         results.push(ActionResult::ok(match answer {
                             Some(answer) => format!("The user answered: {answer}"),
@@ -771,6 +838,8 @@ impl<'a> Agent<'a> {
                     Action::Wait { ms } => {
                         std::thread::sleep(Duration::from_millis(*ms));
                         self.timings.settle += Duration::from_millis(*ms);
+                        // The model waited for something to change.
+                        self.settled = None;
                         screen_may_have_changed = true;
                         results.push(ActionResult::ok(format!("Waited {ms} ms.")));
                     }
@@ -827,6 +896,9 @@ impl<'a> Agent<'a> {
 
                         match authorization {
                             Authorization::Declined(_) => {
+                                // The prompt has come and gone since the
+                                // last look at the screen.
+                                self.settled = None;
                                 self.ui.report(&Report::Result {
                                     ok: false,
                                     text: "declined by the user".into(),
@@ -880,8 +952,7 @@ impl<'a> Agent<'a> {
                                     };
                                 }
                                 self.ui.report(&Report::Result { ok: !failed, text: text.clone() });
-                                std::thread::sleep(settle);
-                                self.timings.settle += settle;
+                                self.settle();
                                 screen_may_have_changed = true;
                                 if failed {
                                     results.push(ActionResult::failed(text));

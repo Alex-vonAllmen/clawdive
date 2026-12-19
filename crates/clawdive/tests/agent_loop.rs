@@ -2,13 +2,13 @@
 //! scripted user. No network, no real screen.
 
 use clawdive::agent::{Agent, Outcome, RunOptions};
-use clawdive::config::{Config, Confirm, Coordinates, Preset, ToolMode};
+use clawdive::config::{Config, Confirm, Coordinates, Preset, Settle, ToolMode};
 use clawdive::desktop::mock::{Event, MockDesktop};
 use clawdive::llm::pricing::{CallUsage, Cost, Tokens};
 use clawdive::llm::{AssistantTurn, LlmError, Model, Part, Request, ToolCall, Turn};
 use clawdive::ui::{Report, Ui};
 use clawdive_core::action::{Action, Button, ModelPoint, Step};
-use clawdive_core::geometry::ScreenPoint;
+use clawdive_core::geometry::{ScreenPoint, Size};
 use clawdive_core::policy::Reason;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -111,6 +111,9 @@ fn text(text: &str) -> Result<AssistantTurn, LlmError> {
 
 fn config() -> Config {
     let mut config = Config { model: Preset::Anthropic.model_config(), ..Config::default() };
+    // A fixed pause of no length, so that a test sees exactly the
+    // screenshots the loop itself takes. Settle detection has tests of its own.
+    config.screen.settle = Settle::Fixed;
     config.screen.settle_ms = 0;
     config
 }
@@ -1243,4 +1246,174 @@ fn secrets_in_what_a_command_prints_stay_on_the_mac() {
         .with_commands(&commander, ToolMode::Native, &mut tools)
         .run("do the thing");
     assert!(result_text(&commander, 1).ends_with(&format!("hello password: hunter22 and {token}")));
+}
+
+// --- Waiting for the screen to settle -----------------------------------------
+
+/// A config that waits for the screen to stop changing, with the waits
+/// between looks cut to nothing so that a test does not sleep.
+fn detecting() -> Config {
+    let mut config = config();
+    config.screen.settle = Settle::Detect;
+    config.screen.settle_min_ms = 0;
+    config.screen.settle_poll_ms = 0;
+    config.screen.settle_max_ms = 5000;
+    config
+}
+
+/// A window that covers a third of the mock's 3024x1964 screen, at a place.
+fn window(at: u32) -> Option<(u32, u32, u32, u32)> {
+    Some((at, 200, 1200, 1000))
+}
+
+#[test]
+fn a_still_screen_costs_two_looks_and_the_second_is_the_models_screenshot() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "type", "text": "hello"})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let config = detecting();
+    let outcome = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("type it");
+    assert_eq!(outcome, Outcome::Done { summary: "ok".into(), steps: 2 });
+    // The opening screenshot, then two looks after the action that agree.
+    // No further capture is taken for the model: it gets the second look.
+    assert_eq!(desktop.captures(), 3);
+    assert_eq!(image_count(&model.requests.borrow()[1]), 2);
+}
+
+#[test]
+fn a_screen_that_is_still_changing_is_waited_for() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "open_app", "app": "Safari"})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    // A window slides in over four captures, then stays where it is.
+    desktop.after_action = vec![window(100), window(400), window(700), window(1000)];
+    desktop.resting = window(1000);
+    let mut ui = ScriptedUi::default();
+    let config = detecting();
+    Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("open it");
+    // One opening screenshot; four looks at a moving window; a fifth that
+    // matches the fourth.
+    assert_eq!(desktop.captures(), 6);
+}
+
+#[test]
+fn a_small_animation_does_not_hold_the_task_up_and_a_large_one_stops_at_the_longest_wait() {
+    let script = || {
+        ScriptedModel::new(vec![
+            call(json!({"action": "key", "keys": "return"})),
+            call(json!({"action": "done", "summary": "ok"})),
+        ])
+    };
+    // A banner, about two percent of the screen, that never stops moving.
+    let banner = |step: u32| Some((2000 + step * 40, 100, 420, 280));
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    desktop.after_action = (0..40).map(banner).collect();
+    let mut ui = ScriptedUi::default();
+    let config = detecting();
+    Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("press it");
+    // The opening screenshot, one look to compare against, and three more
+    // that each show only that small region changing.
+    assert_eq!(desktop.captures(), 5);
+
+    // A third of the screen that never stops: given up on when the longest
+    // wait is over, not before and not much after.
+    // A small screen, so that a look costs little next to the wait.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    desktop.pixels = Size { w: 640, h: 400 };
+    desktop.after_action = (0..2000).map(|step| Some((20 + (step % 2) * 330, 40, 250, 200))).collect();
+    let mut ui = ScriptedUi::default();
+    let mut config = detecting();
+    config.screen.settle_max_ms = 300;
+    config.screen.settle_poll_ms = 20;
+    let started = std::time::Instant::now();
+    Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("press it");
+    let waited = started.elapsed();
+    assert!(waited >= std::time::Duration::from_millis(300), "{waited:?}");
+    assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+    assert!(desktop.captures() >= 4, "{}", desktop.captures());
+}
+
+#[test]
+fn each_action_of_a_batch_waits_for_the_screen_and_only_the_last_look_is_kept() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"actions": [
+            {"action": "key", "keys": "cmd+l"},
+            {"action": "type", "text": "example.com"},
+            {"action": "key", "keys": "return"}
+        ]})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let config = detecting();
+    Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("go there");
+    // The opening screenshot, and two looks after each of the three actions.
+    assert_eq!(desktop.captures(), 7);
+    // Captures and actions alternate: nothing is done to a screen that has
+    // not been seen to be still.
+    let order: String = desktop
+        .events
+        .iter()
+        .map(|event| match event {
+            Event::Capture => 'c',
+            Event::Perform { .. } => 'P',
+            Event::Activate(_) => 'a',
+        })
+        .collect();
+    assert_eq!(order, "cPccPccPcc");
+}
+
+#[test]
+fn a_look_is_not_reused_once_something_else_has_happened() {
+    // A wait the model asked for, and a declined prompt, both come after the
+    // look that settled the action before them.
+    let model = ScriptedModel::new(vec![
+        call(json!({"actions": [{"action": "type", "text": "draft"}, {"action": "wait", "ms": 1}]})),
+        call(json!({"actions": [
+            {"action": "type", "text": "more"},
+            {"action": "key", "keys": "cmd+return"}
+        ]})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: vec![false].into(), ..ScriptedUi::default() };
+    let config = detecting();
+    Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("write it");
+    // Opening; two looks after "draft", then a fresh capture because the
+    // model waited; two looks after "more", then a fresh one because a
+    // prompt was shown and declined.
+    assert_eq!(desktop.captures(), 7);
+}
+
+#[test]
+fn a_fixed_pause_and_a_dry_run_take_no_extra_looks() {
+    let script = || {
+        ScriptedModel::new(vec![
+            call(json!({"action": "type", "text": "hello"})),
+            call(json!({"action": "done", "summary": "ok"})),
+        ])
+    };
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let fixed = config();
+    Agent::new(&model, &mut desktop, &mut ui, &fixed, RunOptions::default()).run("type it");
+    assert_eq!(desktop.captures(), 2);
+
+    // Nothing is performed in a dry run, so there is nothing to wait for.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut config = detecting();
+    config.screen.settle_ms = 0;
+    let options = RunOptions { dry_run: true, ..RunOptions::default() };
+    Agent::new(&model, &mut desktop, &mut ui, &config, options).run("type it");
+    assert_eq!(desktop.captures(), 2);
 }

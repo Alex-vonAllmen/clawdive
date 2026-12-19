@@ -32,7 +32,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 272 tests on Linux and macOS in CI |
+| Everything else | 283 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -117,16 +117,27 @@ Three real models used it as intended in a test against the live OpenRouter serv
 **Still open.**
 
 - The effect on time and cost for a real task has not been measured. The Notes task that took ten calls should now take two or three.
-- Each action in a sequence is still followed by the fixed 0.7 s pause. Whether shorter gaps are safe on a real Mac is unknown, and is what item 2 replaces.
+- Each action in a sequence is followed by the wait for the screen to settle (item 2). Whether that is enough between two actions on a real Mac is untested.
 - `open_app` now waits until the app is in front before the next action runs. That wait has not run on a real Mac.
 
 ### 2. Screen-settle detection
 
-**Why.** The fixed 0.7 s pause after every action is 18% of the time, and it is wrong in both directions: too long after a key press, too short for a page load.
+**Status: built, not yet run on a real Mac.**
 
-**Shape.** After an action, capture frames until two in a row match, up to a ceiling, then send the last one. This needs screen capture that is cheap to repeat, which means capturing in-process (ScreenCaptureKit) instead of launching `screencapture` each time. That change also cuts the 10% spent on screenshots. With the Swift app decided, this lives in the app, behind the engine's `capture` request.
+After an action the engine looks at the screen repeatedly and goes on once two looks in a row show the same thing, up to `settle_max_ms` (2.5 s by default). The last look is the screenshot the model gets, so a settled screen costs no extra capture. `settle = "fixed"` keeps the old fixed pause.
 
-**Open questions.** How to compare frames cheaply, and what to do with screens that never settle (video, animations, a blinking cursor).
+Looks are compared as a 64 by 40 grid of average brightness, which answers the two questions this item started with:
+
+- What never stops but does not matter, such as a blinking text cursor, the pointer and the clock, changes a handful of cells. Up to 0.4% of the grid counts as a still screen.
+- A small region that keeps changing, such as a spinner or an animated banner (up to 6% of the grid), is let go after three looks in a row. A screen that keeps changing all over, such as a video, is given up on at `settle_max_ms`.
+
+Two captures that are the same bytes are the same screen and are not decoded. Otherwise a look at a 3024 by 1964 screenshot costs about 60 ms on top of the capture (measured on a Linux build with a generated image; a real screenshot will cost somewhat more).
+
+**Still open.**
+
+- No measurement on a real Mac. On the command line a capture launches `screencapture`, which took 0.25 to 0.34 s each in the hands-on runs, so two looks cost about what the fixed pause did and the gain is mostly the capture that is no longer repeated. In the app, which captures in-process, the gain should be larger. Neither is measured.
+- The thresholds are judgment, not data. They need a run against real pages, in particular ones with video or animated advertising.
+- A page that loads in stages can look still between two stages. The first look comes 120 ms after the action and the second 150 ms later; a page that has shown nothing new in that time is taken as settled.
 
 ### 3. Accessibility-label check on clicks
 
