@@ -56,6 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var restarting = false
     /// A restart that has to wait for the running task to end.
     private var restartWhenIdle = false
+    /// What happened in each task, kept on disk for looking at afterwards.
+    private let taskLog = TaskLog(folder: TaskLog.standardFolder)
     /// Notices a newer build of this app on disk, and whether one is there.
     private var buildWatch: BuildWatch?
     private var updateReady = false
@@ -118,6 +120,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         engine?.terminate()
+    }
+
+    /// Opens the record of the most recent task: its steps, what came of
+    /// each, and how it ended.
+    @objc private func showLastTask() {
+        guard let file = taskLog.latest else {
+            overlay.show("No task has run yet", for: 4)
+            return
+        }
+        NSWorkspace.shared.open(file)
     }
 
     // MARK: Updates
@@ -269,6 +281,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateItem.target = self
         updateItem.isHidden = true
         menu.addItem(updateItem)
+        let lastTask = NSMenuItem(title: "Show Last Task", action: #selector(showLastTask), keyEquivalent: "")
+        lastTask.target = self
+        menu.addItem(lastTask)
         menu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
@@ -508,6 +523,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handle(_ message: JSONObject) {
         guard let engine, let type = message["type"] as? String else { return }
+        // Everything that says how the task went is kept, for afterwards.
+        if taskRunning, let line = TaskLog.line(for: message) {
+            taskLog.note(line)
+        }
         switch type {
         case "ready":
             guard (message["protocol"] as? NSNumber)?.intValue == Wire.protocolVersion else {
@@ -652,6 +671,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // answered elsewhere and no reply is wanted.
                 guard self.openConfirmID == id else { return }
                 self.openConfirmID = nil
+                self.taskLog.note(approved ? "    the user allowed it" : "    the user declined it")
                 engine.reply(to: message, ["approved": approved])
             }
 
@@ -688,14 +708,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case "finished":
             finishTask()
-            let text = message["text"] as? String ?? ""
+            taskLog.end()
+            var text = message["text"] as? String ?? ""
             let outcome = message["outcome"] as? String ?? ""
-            let prefix = outcome == "done" ? "Done" : outcome == "stopped" ? "Stopped" : "Did not finish"
+            var prefix = outcome == "done" ? "Done" : outcome == "stopped" ? "Stopped" : "Did not finish"
+            var kind: StatusOverlay.Kind = outcome == "done" ? .done : outcome == "stopped" ? .notice : .problem
+            // The agent's own word that it did not get there is not a "Done".
+            let admitted = "Not achieved:"
+            if outcome == "done", text.hasPrefix(admitted) {
+                prefix = "Not achieved"
+                kind = .problem
+                text = String(text.dropFirst(admitted.count)).trimmingCharacters(in: .whitespaces)
+            }
+            if kind == .problem {
+                text += text.isEmpty ? "" : "\n"
+                text += "What it tried is in the menu: Show Last Task."
+            }
             // A longer answer stays up longer: it is all the user sees of it.
             let reading = min(max(12, Double(text.count) / 12), 40)
-            overlay.show(
-                prefix, detail: text, kind: outcome == "done" ? .done : outcome == "stopped" ? .notice : .problem,
-                for: reading)
+            overlay.show(prefix, detail: text, kind: kind, for: reading)
             if let usage = message["usage"] as? JSONObject, let lines = usage["summary"] as? [String], let last = lines.last {
                 setState(last)
             }
@@ -841,6 +872,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         taskRunning = true
+        taskLog.begin(task: task)
         setMood(.working)
         stopItem.isEnabled = true
         overlay.show("Starting…", kind: .working)

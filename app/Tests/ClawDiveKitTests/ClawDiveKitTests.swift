@@ -679,6 +679,55 @@ final class ShortcutTextTests: XCTestCase {
         XCTAssertTrue(TextReader.isWarm)
     }
 
+    // MARK: The record of a task
+
+    func testATaskIsWrittenDownStepByStepAndOldTasksAreRemoved() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("clawdive-tasks-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let log = TaskLog(folder: folder)
+        log.keep = 2
+        XCTAssertNil(log.latest)
+
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        log.begin(task: "find the transcript", at: start)
+        log.note("step 1 of 40: open app \"Safari\"", at: start.addingTimeInterval(2))
+        log.end()
+        log.begin(task: "second", at: start.addingTimeInterval(60))
+        log.begin(task: "third", at: start.addingTimeInterval(120))
+        log.note("ended: done after 1 step(s)", at: start.addingTimeInterval(125))
+        log.end()
+
+        // Two are kept, the newest first.
+        XCTAssertEqual(log.files.count, 2)
+        let newest = try String(contentsOf: try XCTUnwrap(log.latest), encoding: .utf8)
+        XCTAssertTrue(newest.contains("task: third"), newest)
+        XCTAssertTrue(newest.contains("ended: done after 1 step(s)"), newest)
+        XCTAssertFalse(log.files.contains { (try? String(contentsOf: $0, encoding: .utf8))?.contains("find the transcript") == true })
+        // Only the user may read it.
+        let mode = try FileManager.default.attributesOfItem(atPath: try XCTUnwrap(log.latest).path)[.posixPermissions]
+        XCTAssertEqual((mode as? NSNumber)?.intValue, 0o600)
+    }
+
+    func testEngineMessagesBecomeLinesOfTheRecord() {
+        XCTAssertEqual(
+            TaskLog.line(for: ["type": "step", "number": 3, "max": 40, "action": "click at (10, 20)", "note": "Open the menu."]),
+            "step 3 of 40: click at (10, 20)  [Open the menu.]")
+        XCTAssertEqual(TaskLog.line(for: ["type": "result", "ok": false, "text": "nothing there"]), "    did not work: nothing there")
+        XCTAssertNil(TaskLog.line(for: ["type": "result", "ok": true, "text": ""]))
+        XCTAssertEqual(TaskLog.line(for: ["type": "info", "text": "not there yet: trying another way"]),
+                       "    note: not there yet: trying another way")
+        XCTAssertEqual(TaskLog.line(for: ["type": "model_text", "text": " I could not find it. "]),
+                       "    the model said: I could not find it.")
+        let ended = TaskLog.line(for: [
+            "type": "finished", "outcome": "done", "steps": 7, "text": "Not achieved: no download link.",
+            "usage": ["summary": ["usage: 7 model calls", "cost: $0.21"]],
+        ])
+        XCTAssertEqual(ended, "ended: done after 7 step(s): Not achieved: no download link.\n          usage: 7 model calls\n          cost: $0.21")
+        // Messages about the machinery are not part of the story.
+        XCTAssertNil(TaskLog.line(for: ["type": "capture"]))
+        XCTAssertNil(TaskLog.line(for: ["type": "call", "model_ms": 900]))
+    }
+
     // MARK: A newer build on disk
 
     func testANewerBuildIsNoticedOnceItHasSettled() throws {
