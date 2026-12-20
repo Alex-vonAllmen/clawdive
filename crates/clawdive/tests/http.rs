@@ -1584,6 +1584,23 @@ fn a_recording_is_sent_to_the_voice_model_and_its_text_printed() {
 }
 
 #[test]
+fn the_version_names_the_commit_it_was_built_from() {
+    let output = clawdive().arg("--version").output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // "clawdive 0.1.0 (1a2b3c4d5)": two builds of one version can be told apart.
+    let rest = text
+        .strip_prefix(concat!("clawdive ", env!("CARGO_PKG_VERSION")))
+        .unwrap_or_else(|| panic!("{text}"));
+    if !rest.is_empty() {
+        let commit = rest
+            .strip_prefix(" (")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit()), "{text}");
+    }
+}
+
+#[test]
 fn approval_commands() {
     let output = clawdive().args(["approval", "new-topic"]).output().unwrap();
     assert!(output.status.success());

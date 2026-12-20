@@ -16,7 +16,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "clawdive", version, about = "A desktop agent for macOS that works with any model.")]
+#[command(
+    name = "clawdive",
+    version = env!("CLAWDIVE_VERSION"),
+    about = "A desktop agent for macOS that works with any model."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
