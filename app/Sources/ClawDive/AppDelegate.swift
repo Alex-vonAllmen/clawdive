@@ -56,6 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var restarting = false
     /// A restart that has to wait for the running task to end.
     private var restartWhenIdle = false
+    /// The model the engine reported when it started, for the task record.
+    private var modelName = "model unknown"
     /// What happened in each task, kept on disk for looking at afterwards.
     private let taskLog = TaskLog(folder: TaskLog.standardFolder)
     /// Notices a newer build of this app on disk, and whether one is there.
@@ -555,7 +557,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // screen, and what text its last capture holds.
             engine.send(["type": "hello", "can": ["inspect", "windows", "read_text", "focus"]])
             setMood(.idle)
-            setState("Ready · \(message["model"] as? String ?? "model unknown")")
+            modelName = message["model"] as? String ?? "model unknown"
+            setState("Ready · \(modelName)")
             offerToolsOnce()
             // The shortcut from the config file, `[app] shortcut`.
             if let wire = message["shortcut"] as? JSONObject {
@@ -886,6 +889,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         taskRunning = true
         taskLog.begin(task: task)
+        taskLog.note("model: \(modelName)")
         setMood(.working)
         stopItem.isEnabled = true
         overlay.show("Starting…", kind: .working)
