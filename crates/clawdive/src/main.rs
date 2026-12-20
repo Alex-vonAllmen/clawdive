@@ -106,6 +106,18 @@ enum Command {
         #[command(subcommand)]
         command: ApprovalCommand,
     },
+    /// Keep API keys in the macOS Keychain, where ClawDive finds them
+    /// without a terminal having to set them.
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+    /// Run the server for other agents (`clawdive mcp --http`) at login,
+    /// without a terminal.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
     /// Print the configuration after applying the file and flags.
     Config {
         #[command(flatten)]
@@ -166,6 +178,49 @@ struct ToolChoice {
     allow: Vec<String>,
     read_freely: bool,
     remove: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// Store a key under the name the configuration uses for it, such as
+    /// ANTHROPIC_API_KEY. The value is asked for and not shown; it can
+    /// also be piped in.
+    Set {
+        /// The name, as in `api_key_env` in the config file.
+        name: String,
+    },
+    /// Remove a stored key.
+    Remove {
+        /// The name it was stored under.
+        name: String,
+    },
+    /// Show the keys the configuration names and where each is found.
+    List {
+        #[command(flatten)]
+        settings: Settings,
+        /// As JSON, for programs.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// Start the server now and at every login from now on.
+    Install {
+        #[command(flatten)]
+        settings: Settings,
+        /// The address to listen on, in place of `[mcp] listen`.
+        #[arg(long)]
+        listen: Option<String>,
+    },
+    /// Stop the server and do not start it at login any more.
+    Uninstall,
+    /// Stop the server and start it again, as after a change of settings
+    /// or of permissions.
+    Restart,
+    /// Show whether the server runs, and the end of its log.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -317,6 +372,15 @@ fn open_desktop(typing: Typing) -> Result<Box<dyn Desktop>> {
     desktop::native(typing)
 }
 
+/// The desktop for a task. It holds the screen until the task is over, so
+/// that a task started meanwhile from somewhere else is turned away.
+fn open_task_desktop(typing: Typing, holder: &str) -> Result<Box<dyn Desktop>> {
+    if use_mock_desktop() {
+        return Ok(Box::new(MockDesktop::new()));
+    }
+    desktop::native_for_task(typing, holder)
+}
+
 /// Checks the macOS permissions a run needs and explains how to grant them.
 #[cfg(target_os = "macos")]
 fn check_permissions(needs_input: bool) -> Result<()> {
@@ -374,7 +438,7 @@ fn print_outcome(outcome: &Outcome) {
 
 fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> Result<Outcome> {
     let model = llm::build(&config.model)?;
-    let mut desktop = open_desktop(config.agent.typing)?;
+    let mut desktop = open_task_desktop(config.agent.typing, "a task from the command line")?;
     let mut ui = TerminalUi { verbose: flags.verbose, dialogs: config.agent.confirm_ui == ConfirmUi::Dialog };
 
     ui.report(&Report::Info(format!("model: {}", model.describe())));
@@ -514,7 +578,9 @@ fn command_engine(settings: &Settings, dry_run: bool, trace_dir: Option<PathBuf>
     let options = RunOptions { dry_run, trace_dir };
     let input = Box::new(std::io::BufReader::new(std::io::stdin()));
     let output = Box::new(std::io::stdout());
-    clawdive::engine::serve(&config, model.as_ref(), options, input, output)?;
+    // The host's screen is the user's, shared with tasks started elsewhere.
+    let lock = if use_mock_desktop() { None } else { clawdive::desktop::lock::default_path() };
+    clawdive::engine::serve(&config, model.as_ref(), options, lock, input, output)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -574,10 +640,11 @@ fn command_mcp(
         // Checked per task, so that a missing permission comes back to the
         // caller as that task's error, with the way to grant it.
         check_permissions(needs_input)?;
-        open_desktop(typing)
+        open_task_desktop(typing, "a task from another agent")
     });
     let options = clawdive::mcp::Options { run: RunOptions { dry_run, trace_dir }, wait_secs };
     if transport.http {
+        report_permissions();
         let http = clawdive::mcp::HttpOptions {
             listen: transport.listen.clone().unwrap_or_else(|| config.mcp.listen.clone()),
             token: clawdive::mcp::read_token()?,
@@ -593,6 +660,282 @@ fn command_mcp(
     clawdive::mcp::serve(&config, options, open, input, output)?;
     Ok(ExitCode::SUCCESS)
 }
+
+/// Reads a key's value: typed without being shown, or piped in.
+fn read_secret(name: &str) -> Result<String> {
+    let mut value = String::new();
+    if std::io::stdin().is_terminal() {
+        eprint!("Value for {name} (not shown as you type or paste): ");
+        std::io::stderr().flush().ok();
+        // The terminal stops showing what is typed until the line is in.
+        let echo = |setting: &str| {
+            let _ = std::process::Command::new("/bin/stty").arg(setting).status();
+        };
+        echo("-echo");
+        let read = std::io::stdin().lock().read_line(&mut value);
+        echo("echo");
+        eprintln!();
+        read.context("reading the value")?;
+    } else {
+        std::io::stdin().lock().read_line(&mut value).context("reading the value")?;
+    }
+    Ok(value.trim().to_string())
+}
+
+/// The names of the keys a configuration uses, each once.
+fn key_names(config: &Config) -> Vec<String> {
+    let mut names = vec![config.model.api_key_env.clone()];
+    if let Some(commander) = &config.models.commander {
+        names.push(commander.api_key_env.clone());
+    }
+    names.retain(|name| !name.is_empty());
+    names.dedup();
+    names
+}
+
+fn command_key(command: &KeyCommand) -> Result<ExitCode> {
+    use clawdive::secrets::{self, Keychain};
+    let keychain = || -> Result<Keychain> {
+        let keychain = Keychain::login();
+        if !cfg!(target_os = "macos") || !keychain.exists() {
+            bail!(
+                "the Keychain is a macOS feature. Here, set the variable in the environment, or put a line \
+                 NAME=value into {}",
+                secrets::env_file()
+                    .map_or_else(|| "the env file".to_string(), |file| file.display().to_string())
+            );
+        }
+        Ok(keychain)
+    };
+    match command {
+        KeyCommand::Set { name } => {
+            let keychain = keychain()?;
+            if !secrets::is_name(name) {
+                bail!("{name:?} is not a name a key can have: use capital letters, digits and underscores");
+            }
+            let value = read_secret(name)?;
+            if value.is_empty() {
+                bail!("no value was given, so nothing was stored");
+            }
+            keychain.set(name, &value)?;
+            eprintln!("Stored {name} in the Keychain. ClawDive reads it from there when {name} is not set.");
+            Ok(ExitCode::SUCCESS)
+        }
+        KeyCommand::Remove { name } => {
+            if keychain()?.remove(name)? {
+                eprintln!("Removed {name} from the Keychain.");
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!("There is no {name} in the Keychain.");
+                Ok(ExitCode::from(1))
+            }
+        }
+        KeyCommand::List { settings, json } => {
+            let config = settings.resolve()?;
+            let found: Vec<(String, Option<secrets::Source>)> = key_names(&config)
+                .into_iter()
+                .map(|name| {
+                    let source = secrets::find(&name).map(|(_, source)| source);
+                    (name, source)
+                })
+                .collect();
+            if *json {
+                let keys: Vec<serde_json::Value> = found
+                    .iter()
+                    .map(|(name, source)| {
+                        let source = source.map(|source| match source {
+                            secrets::Source::Environment => "environment",
+                            secrets::Source::Keychain => "keychain",
+                            secrets::Source::File => "file",
+                        });
+                        serde_json::json!({"name": name, "source": source})
+                    })
+                    .collect();
+                let has_keychain = cfg!(target_os = "macos") && Keychain::login().exists();
+                println!("{}", serde_json::json!({"keys": keys, "keychain": has_keychain}));
+                return Ok(ExitCode::SUCCESS);
+            }
+            if found.is_empty() {
+                println!("The configuration names no key (a local model needs none).");
+            }
+            for (name, source) in &found {
+                match source {
+                    Some(source) => println!("{name}: {}", source.describe()),
+                    None => println!("{name}: not found"),
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn command_service(_command: &ServiceCommand) -> Result<ExitCode> {
+    bail!("`clawdive service` sets up a macOS launch agent and works on macOS only")
+}
+
+#[cfg(target_os = "macos")]
+fn command_service(command: &ServiceCommand) -> Result<ExitCode> {
+    use clawdive::service::{self, Launchd, Plan};
+    let home = service::home()?;
+    let (plist, log) = (service::plist_path(&home), service::log_path(&home));
+    let launchd = Launchd::for_this_user()?;
+    let show = |launchd: &Launchd| -> Result<bool> {
+        let state = launchd.state()?;
+        match &state {
+            None => println!("The service is not installed."),
+            Some(state) if state.running => {
+                println!(
+                    "The server is running (process {}).",
+                    state.pid.map_or("?".into(), |pid| pid.to_string())
+                );
+            }
+            Some(state) => match state.last_exit {
+                Some(code) => println!(
+                    "The server is not running: it ended with status {code} and is started again every 30 \
+                     seconds. The log below says why."
+                ),
+                None => println!("The server is not running yet."),
+            },
+        }
+        let lines = service::log_tail(&log, 12);
+        if !lines.is_empty() {
+            println!("\nThe end of {}:", log.display());
+            for line in lines {
+                println!("  {line}");
+            }
+        }
+        Ok(state.is_some_and(|state| state.running))
+    };
+    match command {
+        ServiceCommand::Install { settings, listen } => {
+            let config = settings.resolve()?;
+            config.validate()?;
+            if config.agent.confirm == Confirm::Never {
+                bail!("the server does not run with confirm = \"never\"; use \"risky\" or \"always\"");
+            }
+            // The service has no terminal's variables: what it needs has to
+            // be where it can find it by itself.
+            let token_file = clawdive::mcp::token_path()
+                .filter(|path| std::fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty()));
+            if token_file.is_none() {
+                bail!("there is no token for callers yet. Make one first: clawdive mcp --new-token");
+            }
+            let program = std::env::current_exe()
+                .and_then(|program| program.canonicalize())
+                .context("finding this program's own file")?;
+            if service::is_build_output(&program) {
+                bail!(
+                    "this copy of clawdive is a build inside a source tree ({}), which the next build \
+                     replaces. Install it first (cargo install --path crates/clawdive) and run that copy",
+                    program.display()
+                );
+            }
+            for name in key_names(&config) {
+                match clawdive::secrets::find(&name) {
+                    Some((_, clawdive::secrets::Source::Environment)) => eprintln!(
+                        "warning: {name} is set in this terminal only, and the service will not see it. \
+                         Store it where the service finds it: clawdive key set {name}"
+                    ),
+                    Some(_) => {}
+                    None if config.model.provider == Provider::Anthropic => {}
+                    None => eprintln!(
+                        "warning: {name} was not found, so the server will not start. Store it: clawdive key \
+                         set {name}"
+                    ),
+                }
+            }
+            let plan = Plan {
+                program,
+                config: settings.config.clone().map(|path| path.canonicalize().unwrap_or(path)),
+                listen: listen.clone(),
+                path: std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+                log: log.clone(),
+            };
+            for file in [&plist, &log] {
+                if let Some(directory) = file.parent() {
+                    std::fs::create_dir_all(directory)
+                        .with_context(|| format!("creating {}", directory.display()))?;
+                }
+            }
+            if launchd.state()?.is_some() {
+                launchd.unload()?;
+            }
+            std::fs::write(&plist, plan.plist()).with_context(|| format!("writing {}", plist.display()))?;
+            launchd.load(&plist)?;
+            println!("Installed. The server starts now and at every login: {}", plan.arguments().join(" "));
+            println!();
+            println!("macOS grants Screen Recording and Accessibility to the program that asks, and that is");
+            println!("now clawdive itself, not your terminal. The server asks for both when it starts. In");
+            println!("System Settings > Privacy & Security, turn clawdive on under Screen Recording and");
+            println!("under Accessibility, then run: clawdive service restart");
+            println!("After an update of clawdive macOS may want both granted again.");
+            println!();
+            std::thread::sleep(Duration::from_secs(2));
+            show(&launchd)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        ServiceCommand::Uninstall => {
+            let known = launchd.state()?.is_some();
+            if known {
+                launchd.unload()?;
+            }
+            let had_file = plist.exists();
+            if had_file {
+                std::fs::remove_file(&plist).with_context(|| format!("removing {}", plist.display()))?;
+            }
+            if known || had_file {
+                println!(
+                    "Stopped. The server no longer starts at login. Its log stays at {}.",
+                    log.display()
+                );
+            } else {
+                println!("The service was not installed.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ServiceCommand::Restart => {
+            if launchd.state()?.is_none() {
+                bail!("the service is not installed. Install it with: clawdive service install");
+            }
+            launchd.restart()?;
+            std::thread::sleep(Duration::from_secs(2));
+            show(&launchd)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        ServiceCommand::Status => Ok(if show(&launchd)? { ExitCode::SUCCESS } else { ExitCode::from(1) }),
+    }
+}
+
+/// Says in the server's log which permissions it has, and asks macOS for
+/// the ones it lacks, which puts this program on the lists in System
+/// Settings. A server started at login has no terminal to borrow them from.
+#[cfg(target_os = "macos")]
+fn report_permissions() {
+    use clawdive::desktop::macos;
+    if use_mock_desktop() {
+        return;
+    }
+    let screen = macos::screen_recording_granted();
+    let input = macos::accessibility_granted();
+    let word = |granted: bool| if granted { "granted" } else { "NOT granted" };
+    eprintln!("clawdive mcp: Screen Recording {}, Accessibility {}", word(screen), word(input));
+    if !screen {
+        macos::request_screen_recording();
+    }
+    if !input {
+        macos::request_accessibility();
+    }
+    if !screen || !input {
+        eprintln!(
+            "clawdive mcp: tasks will fail until both are granted to the program that runs this server, in \
+             System Settings > Privacy & Security. Restart the server afterwards."
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn report_permissions() {}
 
 fn command_approval(command: &ApprovalCommand) -> Result<ExitCode> {
     match command {
@@ -1104,6 +1447,8 @@ fn main() -> ExitCode {
             command_mcp(settings, *dry_run, trace_dir.clone(), *wait_secs, &transport)
         }
         Command::Approval { command } => command_approval(command),
+        Command::Key { command } => command_key(command),
+        Command::Service { command } => command_service(command),
         Command::Doctor { settings } => command_doctor(settings),
         Command::Init { preset, path, force } => command_init(*preset, path.clone(), *force),
         Command::Config { settings, json: false } => command_config(settings),

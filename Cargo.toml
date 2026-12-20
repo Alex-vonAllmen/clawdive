@@ -6,7 +6,7 @@ members = ["crates/clawdive-core", "crates/clawdive"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

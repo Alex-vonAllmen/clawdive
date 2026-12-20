@@ -238,12 +238,11 @@ pub fn join_url(base: &str, path: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
 }
 
-/// Reads an API key from the environment variable named `var`.
+/// The API key named `var`: from the environment variable of that name,
+/// or else from where keys are kept on this machine (see
+/// [`crate::secrets`]).
 pub fn key_from_env(var: &str) -> Option<String> {
-    if var.is_empty() {
-        return None;
-    }
-    std::env::var(var).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+    crate::secrets::key(var)
 }
 
 #[cfg(test)]

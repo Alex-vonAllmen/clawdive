@@ -1,6 +1,7 @@
 //! The desktop: taking screenshots and performing approved actions.
 
 pub mod keymap;
+pub mod lock;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod mock;
@@ -247,6 +248,21 @@ pub(crate) fn parse_bundle_id(output: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 pub fn native(typing: Typing) -> Result<Box<dyn Desktop>> {
     Ok(Box::new(macos::MacDesktop::new(typing)?))
+}
+
+/// The desktop for a task: [`native`], holding the screen until it is
+/// dropped, so that a second task started meanwhile is turned away.
+/// `holder` says in a few words who this task is from.
+#[cfg(target_os = "macos")]
+pub fn native_for_task(typing: Typing, holder: &str) -> Result<Box<dyn Desktop>> {
+    let lock = lock::DesktopLock::acquire_default(holder)?;
+    Ok(Box::new(macos::MacDesktop::new(typing)?.holding(lock)))
+}
+
+/// The desktop for a task on this platform.
+#[cfg(not(target_os = "macos"))]
+pub fn native_for_task(typing: Typing, _holder: &str) -> Result<Box<dyn Desktop>> {
+    native(typing)
 }
 
 /// The desktop for this platform.

@@ -32,7 +32,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 309 tests on Linux and macOS in CI |
+| Everything else | 322 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -165,14 +165,40 @@ Two other open-source projects cover the same ground, both MIT-licensed and both
 | Size | about 6,000 lines of Swift | about 145,000 lines of Python, Swift and Rust | about 11,000 lines of Rust and Swift |
 | Models | Gemini Live only | Any, hosted or local | Any, hosted or local |
 | Interface | Mac app, voice, shortcut | Mac app with installer, voice, shortcut; Windows and Linux previews | Command line; a Mac app preview |
-| Speed design | Persistent session, batches, settle detection | Continuous screen, commands run as they stream, a separate fast model for quick judgments | Batches; the rest is on this roadmap |
-| Screens for sensitive content before sending | No | Blacks out password fields; can limit capture to one app | No |
+| Speed design | Persistent session, batches, settle detection | Continuous screen, commands run as they stream, a separate fast model for quick judgments | Batches, settle detection, command-line tools before the screen |
+| Screens for sensitive content before sending | No | Blacks out password fields; can limit capture to one app | Blacks out the windows of private apps and, in the app, text that looks like a secret |
 | Approval away from the Mac | No | No | Yes, through ntfy |
 | Machine-checked safety rules | No | No | Yes |
 
 This is from reading their documentation and source, not from running them. Freefall in particular already offers most of ClawDive's intended end state and is the one to try first for someone who simply wants such a tool today.
 
 That leaves ClawDive two reasons to exist beyond its checked core, and neither project offers them: the next two items.
+
+### DeskDive
+
+[DeskDive](https://github.com/lymvista/DeskDive) (MIT or Apache-2.0) is a third, read in December 2026 at v0.4.1: about 93,000 lines of Rust in one program for Linux (X11 and Wayland), macOS and Windows, with release downloads for five targets. Again from reading source and documentation, not from running it; its benchmark figures are its own.
+
+What it has that ClawDive does not:
+
+- **Three operating systems today.** ClawDive is macOS only, with Windows on this roadmap.
+- **The user's own input takes over.** A real mouse movement or key press pauses the agent at once and releases held keys. ClawDive has the corner gesture and Escape twice in the app.
+- **No typing into password fields.** On macOS it refuses to type while Secure Input is on, or when the focused field is a secure text field or cannot be identified.
+- **Five model roles**: speech, brain, decide, motor and verify. The motor role is a grounding model that turns "the Send button" into coordinates, so the main model need not be good at pixel positions; verify checks after an action that it had its effect. Voice sessions work, over Gemini Live and Qwen Omni.
+- **A stall guard.** It pauses after three actions that changed neither the screen nor the focus.
+- A resident background process with one writer at a time, a terminal console, a tray icon, an on-screen overlay, optional recording, and a command that registers it with Claude Code, Codex, OpenCode and Cursor.
+
+What ClawDive has that it does not, as far as its source shows:
+
+- **Approval away from the machine.** DeskDive's confirmation is a click on a card on the local screen, by design, and its own server for agents cannot answer it. On a Mac that nobody sits at there is no one to click. ClawDive asks on the phone as well, and keeps a log of every prompt.
+- **The real label under a click.** DeskDive matches its word list against the model's own description of what it clicks; for a click given as coordinates it relies on the optional decide model looking at the screenshot, and allows the click where none is configured. ClawDive asks macOS what control is at that point.
+- **Machine-checked rules.** DeskDive has about 1,300 tests and no proofs.
+- **Privacy for what is sent.** DeskDive leaves its own overlay out of screenshots and nothing else; keys are in a file readable by the owner. ClawDive blanks private apps and secrets, and can keep keys in the Keychain.
+- **Command-line tools before the screen**, with the user's list of what may run. DeskDive runs four fixed launchers (open an address, start an app, focus a window, paste).
+- **A whole task over HTTP.** DeskDive's server for agents speaks over standard input and output and offers single steps (look, act); the calling agent has to be the vision model and sees every screenshot. ClawDive takes a whole task, also from an agent in a container.
+
+Worth borrowing, in this order: the pause on the user's own input; no typing into secure fields; the stall guard (ClawDive already compares screens to detect settling, so this is nearly free); later a grounding model as one more job, and a command that registers ClawDive with coding agents.
+
+One thing to decide when Windows comes up: DeskDive's capture and input for Windows and Linux exist and are licensed for reuse. Writing those again is the slowest way to get there.
 
 ### Keeping sensitive data on the Mac
 
@@ -245,15 +271,15 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 - The HTTP server has no encryption of its own, which is why it stays on the loopback address by default. For another machine on the network it needs TLS in front, or a tunnel.
 - There is one token, with no expiry and no per-client identity. Whoever holds it is the caller.
 - Over HTTP a vanished caller cannot be seen, so silence stands in for it: a task is stopped after 300 seconds without a call. A caller that starts a task and comes back much later finds it stopped. Whether that default suits how OpenClaw's agent actually polls is unknown.
-- Two servers at once (one launched by a local agent, one on HTTP), or a server and the command line, can each run a task on the same desktop at the same time. Nothing stops that yet; it needs a lock that all of them share.
-- Starting the HTTP server at login, without a terminal, is untried: macOS would ask for Screen Recording and Accessibility for `clawdive` itself.
+- One task at a time on the screen is now enforced by a lock that the command line, the server and the app's engine share; a second task is turned away with a message. A task that only runs command-line tools takes the lock too, which is stricter than it has to be.
+- Starting the HTTP server at login is built (`clawdive service install`, a launch agent) and has not run on a real Mac. The permissions are then `clawdive`'s own, and an unsigned build may lose them with every update. The better home for this server is the Mac app, which already holds the permissions, captures in-process, reads text and leaves private apps out of the capture itself; that needs the server's tasks to run through the app's side of the engine protocol.
 - **Approvals through the agent** are built as an option, off by default (`[mcp] agent_may_approve`): one more tool passes the user's answer on, raced against the screen and the phone, logged as the agent's answer and announced on the owner's phone. It is untried with a real agent. Its weakness is by design and cannot be closed from this side: ClawDive sees a tool call, not a person. What would close it is the calling agent requiring its operator's confirmation for that one tool; whether OpenClaw can do that per tool, rather than per server, has not been worked out.
 - The first task that needed approval, started by OpenClaw's agent, showed its prompt on the Mac mini and nowhere else: the caller was told only when its wait ran out, and the server's log said nothing. Both are fixed (a waiting call is answered as soon as a prompt has been open for a moment, and the log says what is waiting and how it ended), but what OpenClaw's model then does with that answer has not been seen.
 - The prompt in that run cut the typed text short. Prompts now show typed text whole up to 2,000 characters and say what they leave out beyond that.
 - macOS grants Screen Recording and Accessibility per app. Which app that is when OpenClaw's gateway launches the server has not been checked.
 - A stop does not take down a prompt that is already open. The prompt stays until it is answered or times out; the action then does not run.
 - When the client disconnects while a prompt is open, the server exits after five seconds and the log keeps the prompt as unsettled. A dialog left on the screen then does nothing.
-- The API key has to be in the environment of whatever launches the server. Keychain storage (see Housekeeping) would remove that.
+- API keys can be kept in the macOS Keychain (`clawdive key set`) and are found there by the server, the app and the command line alike. The Keychain is reached through macOS's `security` tool, which protects a key at rest but hands it to any program running as the same user.
 - The client's name in the log is whatever it says it is. Over standard input and output there is nothing to verify it against; the trust is in who configured the client to launch the server.
 - One task at a time, and only the latest is remembered. A queue has not been needed.
 - The protocol's own tasks extension (`io.modelcontextprotocol/tasks`) could replace the polling tools once clients support it. Not looked at closely.
@@ -344,4 +370,5 @@ Not started, and not next. The engine, the gate, the model adapters, the MCP ser
 ### Housekeeping
 
 - The repository's description on GitHub is not set.
+- Releases: the build script and the workflow exist and the script runs in CI, but no release has been published, and nothing is signed with an Apple Developer ID or notarized. A stable signing identity would also let macOS keep the permissions across updates.
 - The names `clawdive` and `clawdive-core` are free on crates.io but nothing is published there.
