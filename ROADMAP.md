@@ -122,7 +122,7 @@ Three real models used it as intended in a test against the live OpenRouter serv
 
 ### 2. Screen-settle detection
 
-**Status: built, not yet run on a real Mac.**
+**Status: built. A simple task has run with it in the Mac app; what it saves there has not been measured.**
 
 After an action the engine looks at the screen repeatedly and goes on once two looks in a row show the same thing, up to `settle_max_ms` (2.5 s by default). The last look is the screenshot the model gets, so a settled screen costs no extra capture. `settle = "fixed"` keeps the old fixed pause.
 
@@ -141,7 +141,7 @@ Two captures that are the same bytes are the same screen and are not decoded. Ot
 
 ### 3. Accessibility-label check on clicks
 
-**Status: built, not yet run on a real Mac.**
+**Status: built, and seen working in the Mac app: the approval prompt named the button under the click.**
 
 Before a click the engine asks the desktop what is under the pointer. A button, link or menu item whose label says that it sends, pays, deletes or publishes is asked about, whatever the model said, and the prompt names the control. The word list covers English and German and the common French, Italian and Spanish words; the user can add words and can turn the check off.
 
@@ -399,7 +399,7 @@ Where it meets what exists: ClawDive now refuses to type into password fields, b
 
 Not started. It is a Swift app (see the decision below): a menu-bar process, a global shortcut, a floating text window, microphone capture and its own permission grants, plus signing so those grants survive updates. It drives the engine through the protocol in [docs/engine-protocol.md](docs/engine-protocol.md).
 
-**Voice input** is built and has not run on a real Mac: a second shortcut opens the task window listening, the text appears for the user to check, and Return runs it. Still open there: how well macOS's on-device recognition does with app names and mixed languages; whether pressing Return is the right end of a spoken task or a pause should end it; a recording is at most two minutes; and there are no spoken replies.
+**Voice input** is built. The first try on a real Mac failed before a word was heard: macOS's own recognition works only while Siri or Dictation is switched on, and macOS does not offer to switch them on when an app asks for speech recognition. The app now says so and points to a voice model, which needs neither. How it works: a second shortcut opens the task window listening, the text appears for the user to check, and Return runs it. Still open there: how well macOS's on-device recognition does with app names and mixed languages; whether pressing Return is the right end of a spoken task or a pause should end it; a recording is at most two minutes; and there are no spoken replies.
 
 ### A separate agent pointer
 
