@@ -15,6 +15,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let spokenTaskItem = NSMenuItem(
         title: "New Spoken Task…", action: #selector(showVoiceComposer), keyEquivalent: "")
     private let stopItem = NSMenuItem(title: "Stop Task", action: #selector(stopTask), keyEquivalent: "")
+    /// Shown once a newer build of the app is on disk.
+    private let updateItem = NSMenuItem(
+        title: "Restart to Update", action: #selector(restartToUpdate), keyEquivalent: "")
     private let composer = Composer()
     private let overlay = StatusOverlay()
     private var hotKey: HotKey?
@@ -53,6 +56,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var restarting = false
     /// A restart that has to wait for the running task to end.
     private var restartWhenIdle = false
+    /// Notices a newer build of this app on disk, and whether one is there.
+    private var buildWatch: BuildWatch?
+    private var updateReady = false
+    private var updateTimer: Timer?
 
     private let settingsWindow = SettingsWindowController()
     private lazy var settings: SettingsModel = {
@@ -106,10 +113,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         checkPermissions()
         startEngine()
+        watchForNewBuild()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         engine?.terminate()
+    }
+
+    // MARK: Updates
+
+    /// Starts looking, every two seconds, for a newer build of this app in
+    /// the place this one was started from.
+    private func watchForNewBuild() {
+        if CommandLine.arguments.contains(Relaunch.marker) {
+            overlay.show("ClawDive was updated and has restarted", kind: .done, for: 6)
+        }
+        // Only an app bundle can be opened again by its path.
+        guard Bundle.main.bundleURL.pathExtension == "app", let app = Bundle.main.executablePath else { return }
+        var paths = [app]
+        let engine = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/clawdive-engine").path
+        if FileManager.default.fileExists(atPath: engine) {
+            paths.append(engine)
+        }
+        buildWatch = BuildWatch(paths: paths)
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.lookForNewBuild() }
+        RunLoop.main.add(timer, forMode: .common)
+        updateTimer = timer
+    }
+
+    /// Whether a restart would take something from the user: a task that
+    /// is running, a window they are in, a question they are answering.
+    private var busy: Bool {
+        taskRunning || composer.isVisible || modalOpen || settingsWindow.isVisible || dictation != nil
+    }
+
+    private func lookForNewBuild() {
+        if !updateReady {
+            guard buildWatch?.check() == true else { return }
+            updateReady = true
+            updateItem.isHidden = false
+            if busy {
+                overlay.show(
+                    "A newer ClawDive is ready",
+                    detail: "It restarts by itself as soon as you are done here, or from the menu: Restart to Update.",
+                    kind: .notice, for: 8)
+            }
+        }
+        if !busy {
+            relaunch()
+        }
+    }
+
+    /// The menu's Restart to Update. A running task is not cut off; any
+    /// other window gives way, because the user asked.
+    @objc private func restartToUpdate() {
+        if taskRunning {
+            overlay.show(
+                "A task is running", detail: "ClawDive restarts with the new build when it ends.", kind: .notice,
+                for: 6)
+            return
+        }
+        relaunch()
+    }
+
+    /// Quits, and has the app on disk opened once this copy is gone.
+    private func relaunch() {
+        updateTimer?.invalidate()
+        updateTimer = nil
+        guard Relaunch.start(waitingFor: ProcessInfo.processInfo.processIdentifier, bundle: Bundle.main.bundlePath)
+        else {
+            overlay.show(
+                "ClawDive could not restart itself", detail: "Quit it and open it again to use the new build.",
+                kind: .problem, for: 10)
+            return
+        }
+        NSApp.terminate(nil)
     }
 
     /// The app has no menu bar of its own, but the standard editing
@@ -188,6 +266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopItem.target = self
         stopItem.isEnabled = false
         menu.addItem(stopItem)
+        updateItem.target = self
+        updateItem.isHidden = true
+        menu.addItem(updateItem)
         menu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self

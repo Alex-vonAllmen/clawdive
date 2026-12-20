@@ -583,6 +583,10 @@ struct SettingsView: View {
 final class SettingsWindowController {
     private var window: NSWindow?
 
+    /// Whether the window is on the screen, where it may hold changes that
+    /// have not been saved.
+    var isVisible: Bool { window?.isVisible == true }
+
     /// Shows the window on `tab`, with freshly read settings.
     func show(_ model: SettingsModel, tab: SettingsTab? = nil) {
         if let tab {

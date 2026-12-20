@@ -83,3 +83,4 @@ NOTE
 else
     echo "signed as: $IDENTITY"
 fi
+echo "A copy of ClawDive that is running from here restarts with this build by itself, once it is idle."

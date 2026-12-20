@@ -662,6 +662,50 @@ final class ShortcutTextTests: XCTestCase {
         XCTAssertTrue(TextReader.isWarm)
     }
 
+    // MARK: A newer build on disk
+
+    func testANewerBuildIsNoticedOnceItHasSettled() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("clawdive-watch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let (app, engine) = (folder.appendingPathComponent("ClawDive"), folder.appendingPathComponent("clawdive-engine"))
+        try Data("one".utf8).write(to: app)
+        try Data("engine".utf8).write(to: engine)
+        let old = Date(timeIntervalSinceNow: -3600)
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: app.path)
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: engine.path)
+
+        let watch = BuildWatch(paths: [app.path, engine.path])
+        // Nothing has changed: however often it is asked.
+        XCTAssertFalse(watch.check())
+        XCTAssertFalse(watch.check())
+        XCTAssertFalse(watch.check())
+
+        // A build removes a file for a moment: not yet.
+        try FileManager.default.removeItem(at: app)
+        XCTAssertFalse(watch.check())
+        // The new file is there, and is then written again when it is signed.
+        try Data("two, a newer build".utf8).write(to: app)
+        XCTAssertFalse(watch.check())
+        try Data("two, a newer build, signed".utf8).write(to: app)
+        XCTAssertFalse(watch.check())
+        XCTAssertFalse(watch.check())
+        // It has stayed the same for two checks: the build is complete.
+        XCTAssertTrue(watch.check())
+        XCTAssertTrue(watch.check())
+    }
+
+    func testTheRestartWaitsForThisCopyAndHandsThePathOverAsAnArgument() {
+        let arguments = Relaunch.arguments(waitingFor: 4321, bundle: "/Users/me/My Apps/Claw'Dive.app")
+        XCTAssertEqual(arguments[0], "-c")
+        // The path is not part of the script, where its space and quote
+        // would be read as shell.
+        XCTAssertFalse(arguments[1].contains("My Apps"))
+        XCTAssertTrue(arguments[1].contains("kill -0 \"$1\""))
+        XCTAssertTrue(arguments[1].contains("open \"$2\" --args \"$3\""))
+        XCTAssertEqual(Array(arguments[3...]), ["4321", "/Users/me/My Apps/Claw'Dive.app", Relaunch.marker])
+    }
+
     // MARK: The end of a spoken task
 
     /// Feeds a detector `seconds` of sound at one loudness, in pieces the
