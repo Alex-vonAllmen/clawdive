@@ -166,6 +166,6 @@ mod tests {
         assert_eq!(Action::OpenApp { app: "a".into() }.kind(), Change);
         assert_eq!(Action::Wait { ms: 1 }.kind(), Pause);
         assert_eq!(Action::Ask { question: "q".into() }.kind(), Terminal);
-        assert_eq!(Action::Done { summary: "s".into() }.kind(), Terminal);
+        assert_eq!(Action::Done { summary: "s".into(), achieved: true }.kind(), Terminal);
     }
 }

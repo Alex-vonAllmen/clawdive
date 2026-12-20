@@ -26,6 +26,10 @@ use std::time::{Duration, Instant};
 /// Distance from the top-left corner, in points, that counts as the stop
 /// gesture.
 const STOP_MARGIN: u32 = 2;
+/// How often a task that the model gives up on, with turns to spare, is
+/// sent back to it to try another way.
+const MAX_EARLY_ENDS: u32 = 2;
+
 /// Consecutive unusable replies tolerated before the run fails.
 const MAX_STRIKES: u32 = 3;
 
@@ -750,8 +754,26 @@ impl<'a> Agent<'a> {
                 }
 
                 match &step.action {
-                    Action::Done { summary } => {
+                    Action::Done { summary, achieved: true } => {
                         return Stage::Finished(Outcome::Done { summary: summary.clone(), steps: number });
+                    }
+                    // What the command-line tools could not do, the screen
+                    // may: the task goes on there instead of ending here.
+                    Action::Done { summary, achieved: false } => {
+                        let mut note = String::new();
+                        if !tried.is_empty() {
+                            note.push_str("Before the screen, command-line tools were tried:\n");
+                            for line in &tried {
+                                note.push_str(&format!("- {line}\n"));
+                            }
+                        }
+                        if !summary.trim().is_empty() {
+                            note.push_str(&format!("They did not achieve the task: {}", summary.trim()));
+                        }
+                        self.ui.report(&Report::Info(
+                            "not achieved with command-line tools: continuing on the screen".into(),
+                        ));
+                        return Stage::Screen(Some(note));
                     }
                     Action::UseScreen { reason } => {
                         let mut note = String::new();
@@ -935,6 +957,7 @@ impl<'a> Agent<'a> {
         // action, starting the task among it, is not a takeover.
         let mut last_pointer: Option<(i64, i64)> = None;
         let mut has_acted = false;
+        let mut early_ends = 0u32;
         let yielding = self.config.agent.user_input != UserInput::Ignore && !self.options.dry_run;
 
         loop {
@@ -1049,8 +1072,30 @@ impl<'a> Agent<'a> {
                 }
 
                 match &step.action {
-                    Action::Done { summary } => {
-                        return Outcome::Done { summary: summary.clone(), steps: number };
+                    Action::Done { summary, achieved } => {
+                        // A task given up on with turns to spare is sent
+                        // back, twice at most: the model is to try the ways
+                        // it has not tried before it may say so again.
+                        let left = budget.max().saturating_sub(number);
+                        if *achieved || early_ends >= MAX_EARLY_ENDS || left < 3 {
+                            let summary = if *achieved {
+                                summary.clone()
+                            } else {
+                                format!("Not achieved: {}", summary.trim())
+                            };
+                            return Outcome::Done { summary, steps: number };
+                        }
+                        early_ends += 1;
+                        self.trace(&format!("{number}\tnot achieved, sent back: {}", summary.trim()));
+                        self.ui.report(&Report::Info("not there yet: trying another way".into()));
+                        results.push(ActionResult::ok(format!(
+                            "Not accepted yet. You say the task is not achieved, and {left} turns are left. Before giving \
+                             up, go through the ways you have not tried: another site or source, a search in \
+                             other words, the page's own search, links and menus further down the page, the \
+                             address typed directly, a download or an export where reading fails, another \
+                             app. Take the most promising one now. Send \"done\" with \"achieved\": false \
+                             again only when none is left, and say then which ways you tried."
+                        )));
                     }
                     Action::Ask { question } => {
                         let front = self.desktop.frontmost();

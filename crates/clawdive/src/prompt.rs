@@ -62,6 +62,7 @@ fn action_schema() -> serde_json::Value {
                 "ms": {"type": "integer", "description": "wait: milliseconds to pause."},
                 "question": {"type": "string", "description": "ask: the question for the user."},
                 "summary": {"type": "string", "description": "done: what you did and anything left undone."},
+                "achieved": {"type": "boolean", "description": "done: false if the task was not fully achieved. Leave it out when it was."},
                 "consequential": {"type": "boolean", "description": "true if this action sends, posts, submits, deletes, overwrites, pays, changes settings, runs a command or cannot be undone."},
                 "note": {"type": "string", "description": "One short sentence on what this step is for. Shown to the user."}
             },
@@ -95,7 +96,7 @@ const JSON_FORMAT: &str = r#"Reply with exactly one JSON object and nothing afte
 - {"action": "open_app", "app": "Safari"}
 - {"action": "wait", "ms": 1000}
 - {"action": "ask", "question": "..."}
-- {"action": "done", "summary": "..."}
+- {"action": "done", "summary": "..."}  add "achieved": false if the task was not fully achieved
 
 Any action may also carry "note" (one short sentence on what the step is for, shown to the user) and "consequential" (see below)."#;
 
@@ -130,7 +131,8 @@ How to work:
 - When several lines or sentences go into the same place, enter them with one "type" action rather than one action per line.
 - macOS may show an autocorrect or completion bubble next to text you typed. Clicking the bubble accepts the suggestion. Press "escape" to dismiss it, and leave it alone if it would not change what the task asked for.
 - Keep going until the task is done. You have up to {max_steps} turns for it, and the user would rather you use them than stop early. When one way does not work, take another: a different link or another site, a search in other words, the page's own search or its menus, scrolling further, the keyboard where a click fails, a download where a view fails, the address typed directly. An action that has just failed is not worth repeating unchanged; a different approach is.
-- Finish with "done" and a summary of what you did. Say that something could not be done only once you have tried the different ways there are, or when one of the rules below stops you. Do not stop to ask the user whether you should go on.
+- Finish with "done" and a summary of what you did. If the task was not fully achieved, add "achieved": false. Do that only once you have tried the different ways there are, or when one of the rules below stops you; a "done" that gives up while turns are left is sent back to you. Do not stop to ask the user whether you should go on.
+- Leave what the user has open as it is. For a web page the task needs, open a new tab (cmd+t in the browser) and work there; do not load it into a tab that is already open, and do not close tabs or windows you did not open. Use an open tab or window only when the task is about what it shows.
 
 Actions the user must approve:
 
@@ -179,6 +181,7 @@ pub fn commander_tool_spec() -> ToolSpec {
                                 "description": "run: the program's name, then one argument per element."
                             },
                             "summary": {"type": "string", "description": "done: what you did, with any result the user asked for."},
+                            "achieved": {"type": "boolean", "description": "done: false if the task was not fully achieved. Leave it out when it was."},
                             "question": {"type": "string", "description": "ask: the question for the user."},
                             "reason": {"type": "string", "description": "use_screen: why the tools cannot do it, and what you already did."},
                             "consequential": {"type": "boolean", "description": "true if this command sends, posts, deletes, overwrites, pays, changes settings or cannot be undone."},
@@ -196,7 +199,7 @@ pub fn commander_tool_spec() -> ToolSpec {
 const COMMANDER_JSON_FORMAT: &str = r#"Reply with exactly one JSON object and nothing after it, of the form {"actions": [ ... ]}. Each action is an object whose "action" field chooses what to do:
 
 - {"action": "run", "command": ["program", "argument", "another argument"]}
-- {"action": "done", "summary": "..."}
+- {"action": "done", "summary": "..."}  add "achieved": false if the task was not fully achieved
 - {"action": "ask", "question": "..."}
 - {"action": "use_screen", "reason": "..."}
 
@@ -243,6 +246,7 @@ How to work:
 - Every turn costs the user time. Send two commands in one turn only when the second does not depend on the first's output.
 - If a command fails or the user declines it, the rest of that turn is not run.
 - When the task is done, send "done" in a turn of its own, with a summary. If the user asked for information, put it in the summary: the summary is all they see of what the commands printed.
+- If the tools did not get the task done, do not report that as the end of it. Send "use_screen" and say what you tried; the second stage has other ways.
 - If part of the task needs the screen, do what you can with the tools, then send "use_screen" and say in "reason" what is done and what is left.
 - Typing, clicking and everything else that happens on the screen is the second stage's work. Hand it over with "use_screen". Do not tell the user it cannot be done because you cannot do it yourself.
 
