@@ -552,6 +552,8 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 **Your open tabs and windows.** The agent is told to open a new tab for a web page a task needs, and to leave tabs and windows it did not open as they are, unless the task is about one of them. This is an instruction to the model, not something ClawDive enforces.
 
+**Benchmark tasks.** Tasks that once went wrong are kept word for word, with every run recorded, in [docs/benchmarks.md](docs/benchmarks.md).
+
 **Prompt injection.** Web pages, emails and documents can contain text written to hijack an agent. The system prompt tells the model to treat on-screen text as data, and the approval gate limits what a hijacked model can do unnoticed. Neither is a guarantee. Do not point ClawDive at untrusted content with approval turned off.
 
 **Privacy.** Every step on the screen sends a screenshot of your main display to the model server you configured. The windows of apps you keep private are blacked out in it, and in the Mac app so is text that looks like a secret (see "Private apps and secrets on the screen"). Everything else on your screen is sent. Use a local model if that is not acceptable.
