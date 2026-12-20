@@ -158,7 +158,7 @@ Before a click the engine asks the desktop what is under the pointer. A button, 
 
 ## Two things no alternative does
 
-Two other open-source projects cover the same ground, both MIT-licensed and both started in the same week as ClawDive.
+Two other open-source projects cover the same ground, both MIT-licensed and both started in the same week as ClawDive. Two more, DeskDive and NOCA, were read later and have sections of their own below, each with a list of what to borrow.
 
 | | [OpenDive](https://github.com/zicojiao/opendive) | [Freefall](https://github.com/walidboulanouar/freefall) | ClawDive |
 |---|---|---|---|
@@ -196,9 +196,48 @@ What ClawDive has that it does not, as far as its source shows:
 - **Command-line tools before the screen**, with the user's list of what may run. DeskDive runs four fixed launchers (open an address, start an app, focus a window, paste).
 - **A whole task over HTTP.** DeskDive's server for agents speaks over standard input and output and offers single steps (look, act); the calling agent has to be the vision model and sees every screenshot. ClawDive takes a whole task, also from an agent in a container.
 
-Borrowed since, and built: the pause on the user's own input, no typing into password fields, and the stall guard (see Safety in the README). None of the three has run on a real Mac. Differences from DeskDive's versions: ClawDive goes on by itself a few seconds after the user stops, where DeskDive waits to be resumed; on the command line it notices the mouse only; and it blocks typed text but not key presses in a password field. Still worth borrowing later: a grounding model as one more job, and a command that registers ClawDive with coding agents.
+Borrowed since, and built: the pause on the user's own input, no typing into password fields, and the stall guard (see Safety in the README). None of the three has run on a real Mac. Differences from DeskDive's versions: ClawDive goes on by itself a few seconds after the user stops, where DeskDive waits to be resumed; on the command line it notices the mouse only; and it blocks typed text but not key presses in a password field.
+
+Still to borrow from DeskDive, in the order that looks most useful:
+
+1. **A grounding model as one more job.** A small model that turns "the Send button" into a point, so that the main model need not be good at pixel positions. It widens the choice of main model, local ones included, which is the point of one model per job. Where it meets what exists: the label check already asks macOS what is at a point; the reverse question, where a named control is, can often be answered by the accessibility tree without any model (see NOCA below).
+2. **A check that an action had its effect.** DeskDive's verify role looks again after an action. ClawDive notices only the weaker case, several steps in a row that changed nothing (the stall guard). A check per action costs a model call each time, so it belongs behind a setting and on a cheap model.
+3. **Key presses in a password field.** ClawDive refuses typed text there and lets single key presses through. A model could spell a password out key by key. Refuse those too, apart from Tab, Return and Escape.
+4. **Letting go of what is held when the user takes over.** DeskDive releases held keys and buttons the moment it pauses. Whether a ClawDive pause in the middle of a drag leaves the mouse button down has not been checked.
+5. **A command that registers ClawDive with coding agents.** One command that writes the MCP entry for Claude Code, Codex, Cursor and OpenCode, where today each is a line to copy from the README.
+6. **Recording a task.** DeskDive can record what it did. This is the first stage of idea 4 below (replayable tasks) and is better built there.
 
 One thing to decide when Windows comes up: DeskDive's capture and input for Windows and Linux exist and are licensed for reuse. Writing those again is the slowest way to get there.
+
+### NOCA
+
+[NOCA](https://github.com/NVIDIA/NOCA) (Apache-2.0) is NVIDIA's research toolkit for computer-use agents, read in December 2026 at v0.0.1: about 120,000 lines of Go and 130,000 of Python. From its documentation and source layout, not from running it, and without its paper.
+
+It answers a different question. NOCA runs an agent against a machine that can be thrown away: the agent sits in a sandbox (NVIDIA OpenShell) with no provider keys, and reaches a separate target, a virtual machine or a computer over SSH, through three services installed there for the screen, the browser and the terminal, on Linux, macOS and Windows. It is driven from a command line and built for experiments and benchmark runs. ClawDive acts on the Mac its user is logged in to, where that containment does not apply: pointed at your own Mac, NOCA's sandbox protects the machine the agent runs on, not the one it acts on.
+
+What it has that ClawDive does not:
+
+- **The agent never holds the keys.** Model requests leave the sandbox through a router on the host, which adds the credentials.
+- **A planner, executors and an assessor.** A task succeeds only when every requirement in the request is backed by recorded evidence; the model saying it is done does not count.
+- **Tasks that survive.** State is in a database, so a task can be paused, resumed and recovered after a crash. Approvals given before a crash are dropped.
+- **Actions bound to what the model saw.** Every action names the screen state it was decided on, and the target refuses it if the screen has changed since.
+- **The accessibility tree as a way to read the screen**, with search and paging, on all three systems. Values of secure fields are left out.
+- **Limits on work**: steps, model calls per step, and model calls per task.
+- **Signed parts.** The services and the agent image are signed, and the signature is checked before they are installed.
+
+What ClawDive has that it does not, as far as its documentation shows: protection for what is on the screen of a machine in real use (private apps, secrets, password fields); approval that asks only about consequential steps and reaches a phone, where NOCA asks about every change at its command line or about none; being a tool another agent calls with a whole task (NOCA uses MCP servers and offers none); a hotkey, voice and an app; command-line tools tried first on a cheap model; and proofs of the approval rules.
+
+To borrow from NOCA, in this order:
+
+1. **Refuse an action aimed at a screen that has since changed.** Within one model call ClawDive already holds back later actions once an earlier one has changed the screen. Not covered: the screen changing by itself while the model was deciding, such as a dialog or a notification appearing where the click will land. The fine print of the screen made for the stall guard is enough to compare the screenshot the model saw with the screen at the moment of the click, for the price of one more look. A changed screen would send the model a new screenshot in place of the click.
+2. **A limit on cost per task.** `max_steps` limits steps; nothing limits money. The cost of every call is already counted, so a `[agent] max_cost` that ends the task with a clear reason is small. It matters most for tasks an agent starts over MCP, which nobody watches.
+3. **A completion check for tasks nobody watches.** One call to a cheap model at the end, with the request, the list of steps and the last screenshot: is each thing asked for done? Off by default for tasks started at the Mac, where the user sees the result, and on for tasks over MCP, whose caller otherwise gets the model's own word.
+4. **The accessibility tree before the screenshot.** A third way to read the screen, between command-line tools and pixels: text, with no image tokens, and nothing sent of windows that were not asked about. It suits the rule that the screen is the last resort. Not every app exposes a useful tree, so it is an addition, not a replacement.
+5. **Keys out of the process that reads the screen.** In the app, the engine reads untrusted screen content and holds the model key in the same process. A small separate process that adds the key to requests would mean a subverted engine has nothing to leak. This belongs with idea 5 below (credentials).
+6. **Tasks that survive a restart of the server.** A task started over MCP is lost when the server restarts, with its approvals. Keeping task state on disk would let a caller ask what became of it. Resuming a half-done task on a real desktop is harder than on a virtual machine and is not part of this.
+7. **Checked signatures on releases.** Today a release carries checksums. See Housekeeping.
+
+Not worth taking: the sandbox and the virtual machines, which solve a problem ClawDive does not have, and the planner with parallel executors, which is built for benchmark scores and costs the latency ClawDive is trying to save.
 
 ### Keeping sensitive data on the Mac
 
