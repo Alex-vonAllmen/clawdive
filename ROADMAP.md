@@ -465,5 +465,5 @@ Not started, and not next. The engine, the gate, the model adapters, the MCP ser
 ### Housekeeping
 
 - The repository's description on GitHub is not set.
-- Releases: v0.1.0 is published with the command-line program for both kinds of Mac; the app is not in it, because it is not merged yet. Nothing is signed with an Apple Developer ID or notarized. A stable signing identity would also let macOS keep the permissions across updates.
+- Releases: v0.1.0 is published with the command-line program for both kinds of Mac; the app is not in it, because it is not merged yet. Nothing is signed with an Apple Developer ID or notarized. A stable signing identity lets macOS keep the permissions across updates: with a self-made certificate, a rebuilt app on macOS 27 kept its Screen Recording and Accessibility grants, where an ad-hoc signed one lost them at every build.
 - The names `clawdive` and `clawdive-core` are free on crates.io but nothing is published there.
