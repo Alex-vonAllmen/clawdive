@@ -77,9 +77,9 @@ What the Keychain gives you here: the key is encrypted with your login password 
 
 Behind a corporate proxy, ClawDive follows `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. Model servers on this machine are always reached directly.
 
-## The Mac app (preview)
+## The Mac app
 
-There is also a menu-bar app that puts a task window on a keyboard shortcut, in place of the terminal. It runs the same engine underneath. It has had one hands-on session on a MacBook: tasks ran from the task window, including a comment posted on a GitHub issue through a browser, with the approval dialog raised before the post. Stopping a task, a changed shortcut and approval from a phone have not been tried in the app. The settings window and the menu-bar icon have been compiled and unit-tested in CI and not yet seen on a Mac.
+There is a menu-bar app that puts a task window on a keyboard shortcut, in place of the terminal. It runs the same engine underneath. Its test plan passed on a MacBook Air with macOS 27 on 20 December 2026: tasks from the task window, the settings window, the button named in an approval prompt, private apps left out of screenshots, a secret blacked out, a spoken task, the pause when you take the mouse, and no typing into a password field. Earlier it had posted a comment on a GitHub issue through a browser, with the approval dialog raised before the post. Stopping a task, a changed shortcut and approval from a phone have not been tried in the app. The settings window and the menu-bar icon have been compiled and unit-tested in CI and not yet seen on a Mac.
 
 Build it (this also builds the engine and puts it inside the app):
 
@@ -704,7 +704,7 @@ The tests run on Linux and macOS against a scripted model, a recording mock desk
 
 ### Releases
 
-`scripts/build-release.sh` builds what a release offers: the command-line program for both kinds of Mac in one file, the app where the tree has it, and their checksums. CI runs it on macOS for every change. Pushing a tag that matches the version in `Cargo.toml`, such as `v0.1.0`, makes the Release workflow build the files and publish them as a GitHub release. Started by hand, the workflow builds the same files and keeps them with the run, publishing nothing.
+`scripts/build-release.sh` builds what a release offers: the command-line program for both kinds of Mac in one file, the app where the tree has it, and their checksums. CI runs it on macOS for every change. Pushing a tag that matches the version in `Cargo.toml`, such as `v0.2.0`, makes the Release workflow build the files and publish them as a GitHub release. Started by hand, the workflow builds the same files and keeps them with the run, publishing nothing.
 
 ## Licence
 

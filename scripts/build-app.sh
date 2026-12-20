@@ -16,6 +16,8 @@ cd "$(dirname "$0")/.."
 # For a release, the engine is built beforehand for both kinds of Mac and
 # passed in, and the app is built for both as well:
 #   CLAWDIVE_ENGINE_BINARY=build/release/clawdive CLAWDIVE_UNIVERSAL=1 scripts/build-app.sh
+# The app carries the version of the engine inside it.
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 ENGINE="${CLAWDIVE_ENGINE_BINARY:-}"
 if [ -z "$ENGINE" ]; then
     cargo build --release -p clawdive
@@ -47,7 +49,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key><string>ClawDive</string>
     <key>CFBundleExecutable</key><string>ClawDive</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>

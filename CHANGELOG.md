@@ -1,0 +1,42 @@
+# Changes
+
+## 0.2.0
+
+The first version with the Mac app in it.
+
+**The Mac app.** A menu-bar app with a task window on a shortcut, in place of the terminal: typed and spoken tasks, a settings window, a status panel that shows each step and the model's reason for it, a record of every task (menu: Show Last Task), and a restart by itself when a newer build is put in its place.
+
+**Faster.**
+
+- Three tools are built into the stage before the screen. `fetch` reads a public web page as text, `download` saves one into Downloads, and `applescript` runs a script. A lookup that took dozens of screen steps can be a few commands.
+- A wait the model asks for ends as soon as the screen has changed and come to rest.
+- The screen is watched after each action and the agent goes on when it is still, in place of a fixed pause.
+- Several actions per model call.
+
+**Safer.**
+
+- The button or link under a click is looked up, and a click on Send, Pay, Delete and the like is asked about by its name.
+- Apps you keep private are left out of screenshots, and text that looks like a secret is blacked out, on the Mac, before anything is sent.
+- Nothing is typed into a password field, one key at a time included.
+- The agent pauses when you use the mouse or keyboard yourself.
+- A click is not made if the spot it aims at changed while the model was deciding.
+- A task ends at a cost limit as well as a step limit, and is ended when it is stuck.
+- `fetch` and `download` reach public web addresses only, never this Mac or the local network.
+
+**More persistent.** The agent is told to keep trying other ways, and a task it gives up on with turns to spare is sent back to it twice. A task that still fails is reported as not achieved, not as done.
+
+**Models.**
+
+- A spoken task can be written down by a voice model, also one that runs on the Mac through Ollama.
+- `clawdive calibrate` finds out which coordinate system a model answers in. Most models are right in only one.
+- Keys can be kept in the macOS Keychain (`clawdive key set`).
+
+**Running without a terminal.** `clawdive service install` starts the server for other agents at login. One task runs at a time.
+
+**For trying things out.** Fourteen benchmark tasks in `docs/benchmarks.md`, and scripts that try a model on a pictured screen in `scripts/model-trials`.
+
+Not in this version, and not hidden: nothing is signed with an Apple Developer ID, so macOS asks before the first start; the built-in tools, the early end of waits, the check before a click and `calibrate` were built after the last session on a real Mac and have not run on one.
+
+## 0.1.0
+
+The command-line program: tasks on the screen with any model, the approval gate with its proofs, approval on a phone, the server for other agents, and command-line tools before the screen.

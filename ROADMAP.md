@@ -20,19 +20,21 @@ A desktop agent for macOS that feels immediate and works with any model. It cove
 
 ## Where it stands
 
-ClawDive today is a command-line tool that works one step at a time: screenshot, one model call, one action.
+ClawDive today is a Mac app and a command-line tool around one engine. A task is first tried with command-line and built-in tools, by a small model, and goes to the screen only if they cannot do it.
 
 What has been confirmed, and how:
 
 | Area | Status |
 |---|---|
-| Runs on a real Mac | Yes, on one MacBook Air: app launch, shortcuts, clicks, paste typing with non-ASCII text, approval dialog |
+| Runs on a real Mac | Yes, on one MacBook Air with macOS 27. The app's test plan passed there on 20 December 2026: tasks from the task window, settings, the label under a click, private apps left out, secrets blacked out, a spoken task with a local voice model, the pause when the user takes the mouse, and no typing into a password field |
 | Claude on the Anthropic API | Used for all hands-on runs (Claude Opus 5.5) |
 | OpenRouter | Four models completed a short task against the live service, with the mock desktop |
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 334 tests on Linux and macOS in CI |
+| Other models | Fifteen open-weights models tried through ClawDive for clicking, commands and a planted instruction; see [docs/open-weights-models.md](docs/open-weights-models.md) |
+| Not yet on a real Mac | Everything built on the night of 20 December 2026: the built-in tools `fetch`, `download` and `applescript`, waits that end early, the check before a click, `clawdive calibrate` |
+| Everything else | About 360 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -495,5 +497,5 @@ Not started, and not next. The engine, the gate, the model adapters, the MCP ser
 ### Housekeeping
 
 - The repository's description on GitHub is not set.
-- Releases: v0.1.0 is published with the command-line program for both kinds of Mac; the app is not in it, because it is not merged yet. Nothing is signed with an Apple Developer ID or notarized. A stable signing identity lets macOS keep the permissions across updates: with a self-made certificate, a rebuilt app on macOS 27 kept its Screen Recording and Accessibility grants, where an ad-hoc signed one lost them at every build.
+- Releases: v0.1.0 is published with the command-line program for both kinds of Mac, without the app. The app is merged since, and the version in the tree is 0.2.0: pushing the tag `v0.2.0` publishes a release with the app in it. Nothing is signed with an Apple Developer ID or notarized. A stable signing identity lets macOS keep the permissions across updates: with a self-made certificate, a rebuilt app on macOS 27 kept its Screen Recording and Accessibility grants, where an ad-hoc signed one lost them at every build.
 - The names `clawdive` and `clawdive-core` are free on crates.io but nothing is published there.
