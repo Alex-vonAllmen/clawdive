@@ -837,14 +837,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.messageText = "ClawDive asks"
         alert.informativeText = question
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        alert.accessoryView = field
+        // The answer goes to the model like any other text, and the field
+        // sits right where a question about a password appears.
+        let caution = NSTextField(wrappingLabelWithString:
+            "Your answer is sent to the model. Do not type a password or a code here.")
+        caution.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        caution.textColor = .secondaryLabelColor
+        caution.frame = NSRect(x: 0, y: 0, width: 320, height: 30)
+        let field = NSTextField(frame: NSRect(x: 0, y: 36, width: 320, height: 24))
+        let below = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
+        below.addSubview(caution)
+        below.addSubview(field)
+        alert.accessoryView = below
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Skip")
         alert.window.initialFirstResponder = field
         guard runModal(alert) == .alertFirstButtonReturn else { return nil }
+        // OK with nothing typed is an answer too: "done", after a request
+        // to do something by hand. Only Skip leaves the question open.
         let answer = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        return answer.isEmpty ? nil : answer
+        return answer.isEmpty ? "OK" : answer
     }
 
     private func report(problem: String, detail: String) {
