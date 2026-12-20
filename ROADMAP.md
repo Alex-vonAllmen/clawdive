@@ -196,7 +196,7 @@ What ClawDive has that it does not, as far as its source shows:
 - **Command-line tools before the screen**, with the user's list of what may run. DeskDive runs four fixed launchers (open an address, start an app, focus a window, paste).
 - **A whole task over HTTP.** DeskDive's server for agents speaks over standard input and output and offers single steps (look, act); the calling agent has to be the vision model and sees every screenshot. ClawDive takes a whole task, also from an agent in a container.
 
-Borrowed since, and built: the pause on the user's own input, no typing into password fields, and the stall guard (see Safety in the README). None of the three has run on a real Mac. Differences from DeskDive's versions: ClawDive goes on by itself a few seconds after the user stops, where DeskDive waits to be resumed; on the command line it notices the mouse only; and it blocks typed text but not key presses in a password field.
+Borrowed since, and built: the pause on the user's own input, no typing into password fields, and the stall guard (see Safety in the README). The pause has been seen working in the Mac app: the agent stopped when the mouse was moved and went on afterwards. The other two have not run on a real Mac. Differences from DeskDive's versions: ClawDive goes on by itself a few seconds after the user stops, where DeskDive waits to be resumed; on the command line it notices the mouse only; and it blocks typed text but not key presses in a password field.
 
 Still to borrow from DeskDive, in the order that looks most useful:
 
