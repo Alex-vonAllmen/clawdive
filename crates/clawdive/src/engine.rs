@@ -323,19 +323,23 @@ fn wire_area(value: &Value) -> Option<Area> {
 }
 
 impl RemoteDesktop {
-    /// Sends an optional request, if the host said it answers it, and
-    /// returns the list its reply carries under `key`.
-    fn optional_list(&mut self, request: &str, key: &str) -> Option<Vec<Value>> {
+    /// Sends an optional request and returns the list its reply carries
+    /// under `key`. `Ok(None)` when the host never said it answers such a
+    /// request; an error, with the reason, when it said so and did not.
+    fn optional_list(&mut self, request: &str, key: &str) -> Result<Option<Vec<Value>>> {
         let mut host = self.host.borrow_mut();
         host.drain();
         if !host.can.iter().any(|name| name == request) {
-            return None;
+            return Ok(None);
         }
-        let reply = host.request(json!({"type": request}), LIST_TIMEOUT).ok()?;
-        if reply_error(&reply).is_some() {
-            return None;
+        let reply = host.request(json!({"type": request}), LIST_TIMEOUT)?;
+        if let Some(error) = reply_error(&reply) {
+            bail!("{error}");
         }
-        reply.get(key).and_then(Value::as_array).cloned()
+        match reply.get(key).and_then(Value::as_array) {
+            Some(list) => Ok(Some(list.clone())),
+            None => bail!("the reply to \"{request}\" has no \"{key}\""),
+        }
     }
 }
 
@@ -404,7 +408,17 @@ impl Desktop for RemoteDesktop {
     fn windows(&mut self) -> Option<Vec<Window>> {
         // A window the host describes badly makes the whole list unusable:
         // leaving it out could leave a private window unblanked.
-        self.optional_list("windows", "windows")?
+        let windows = match self.optional_list("windows", "windows") {
+            Ok(windows) => windows?,
+            Err(error) => {
+                // The caller only learns that the list is missing. Why it
+                // is missing is said here, where it is still known.
+                let text = format!("the list of windows could not be read: {error:#}");
+                self.host.borrow_mut().send(json!({"type": "info", "text": text}));
+                return None;
+            }
+        };
+        windows
             .iter()
             .map(|window| {
                 Some(Window {
@@ -418,18 +432,12 @@ impl Desktop for RemoteDesktop {
     }
 
     fn read_text(&mut self) -> Result<Option<Vec<TextLine>>> {
-        {
-            let mut host = self.host.borrow_mut();
-            host.drain();
-            if !host.can.iter().any(|name| name == "read_text") {
-                return Ok(None);
-            }
-        }
-        // The host said it can read. If it does not manage to, the capture
-        // has not been checked, and the caller does not send it.
-        let lines = self
-            .optional_list("read_text", "lines")
-            .context("the host could not read the text in its capture")?;
+        // A host that said it can read and does not manage to has not
+        // checked the capture: that is an error, and the caller does not
+        // send the screenshot.
+        let Some(lines) = self.optional_list("read_text", "lines")? else {
+            return Ok(None);
+        };
         lines
             .iter()
             .map(|line| {

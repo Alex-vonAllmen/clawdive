@@ -825,6 +825,43 @@ fn engine_blanks_private_windows_and_secrets_before_the_model_sees_the_screen() 
 }
 
 #[test]
+fn engine_says_why_the_screen_could_not_be_checked() {
+    // A host that reads text and fails: no screenshot goes out, and the
+    // person is told what the host said, not only that something failed.
+    let (address, seen) = serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Looked."}])))]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["windows", "read_text"]}));
+    let finished = host.run("look", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("read_text") => json!({"ok": false, "error": "the text could not be read: out of memory"}),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "failed");
+    let text = finished["text"].as_str().unwrap();
+    assert!(text.contains("could not be checked for secrets"), "{text}");
+    assert!(text.contains("the text could not be read: out of memory"), "{text}");
+    assert!(seen.try_iter().next().is_none());
+
+    // The same for a window list the host fails to give: the reason is
+    // passed on before the task ends.
+    let (address, seen) = serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Looked."}])))]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.windows = Value::Null;
+    let finished = host.run("look", cooperative(true));
+    assert_eq!(finished["outcome"], "failed");
+    let infos: Vec<&str> = host.of_type("info").iter().filter_map(|m| m["text"].as_str()).collect();
+    assert!(
+        infos
+            .iter()
+            .any(|text| text.contains("the list of windows could not be read") && text.contains("has no")),
+        "{infos:?}"
+    );
+    assert!(seen.try_iter().next().is_none());
+}
+
+#[test]
 fn engine_asks_the_host_about_password_fields_and_yields_to_the_user() {
     // The host can say where the keyboard's focus is. It is in a password
     // field, so nothing is typed and the model is told why.
