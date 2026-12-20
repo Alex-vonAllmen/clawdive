@@ -148,6 +148,14 @@ public struct SettingsSnapshot: Equatable {
     public var modelPreset = ""
     public var modelName = ""
     public var apiKeyEnv = ""
+    /// How the model names a position on the screen: "image_pixels" or
+    /// "normalized_1000". Most models are right in only one of the two.
+    public var coordinates = "image_pixels"
+    /// The built-in tools: reading the web and saving from it, whether a
+    /// download is asked about, and running AppleScript.
+    public var builtinWeb = true
+    public var downloadAsks = true
+    public var builtinAppleScript = true
     public var commanderEnabled = false
     public var commanderPreset = ""
     public var commanderModel = ""
@@ -228,6 +236,11 @@ public struct SettingsSnapshot: Equatable {
         modelPreset = json["model_preset"] as? String ?? ""
         modelName = text(model, "model")
         apiKeyEnv = text(model, "api_key_env")
+        coordinates = text(model, "coordinates", coordinates)
+        let builtins = section("builtins")
+        builtinWeb = (builtins["web"] as? NSNumber)?.boolValue ?? builtinWeb
+        downloadAsks = (builtins["download_asks"] as? NSNumber)?.boolValue ?? downloadAsks
+        builtinAppleScript = (builtins["applescript"] as? NSNumber)?.boolValue ?? builtinAppleScript
         if let commander = section("models")["commander"] as? JSONObject {
             commanderEnabled = true
             commanderPreset = json["commander_preset"] as? String ?? ""
@@ -296,6 +309,14 @@ public struct SettingsSnapshot: Equatable {
             set["models.commander"] = NSNull()
         }
 
+        // A new service brings its own coordinate system with it; the
+        // choice is only written when it is the one thing that changed.
+        if coordinates != old.coordinates, modelPreset == old.modelPreset {
+            set["model.coordinates"] = coordinates
+        }
+        if builtinWeb != old.builtinWeb { set["builtins.web"] = builtinWeb }
+        if downloadAsks != old.downloadAsks { set["builtins.download_asks"] = downloadAsks }
+        if builtinAppleScript != old.builtinAppleScript { set["builtins.applescript"] = builtinAppleScript }
         if shortcut != old.shortcut { set["app.shortcut"] = shortcut }
         if confirm != old.confirm { set["agent.confirm"] = confirm }
         if maxSteps != old.maxSteps { set["agent.max_steps"] = max(maxSteps, 1) }

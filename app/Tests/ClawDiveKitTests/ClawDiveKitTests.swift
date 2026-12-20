@@ -255,6 +255,28 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(set["privacy.patterns"] as? [String], ["ACC-\\d+"])
     }
 
+    func testTheCoordinateSystemAndTheBuiltInToolsAreSavedOnlyWhenChanged() throws {
+        let saved = try snapshot()
+        XCTAssertEqual(saved.coordinates, "image_pixels")
+        XCTAssertTrue(saved.builtinWeb && saved.downloadAsks && saved.builtinAppleScript)
+        var draft = saved
+        draft.coordinates = "normalized_1000"
+        draft.downloadAsks = false
+        draft.builtinAppleScript = false
+        let set = try changes(draft.arguments(changingFrom: saved))
+        XCTAssertEqual(set.keys.sorted(), ["builtins.applescript", "builtins.download_asks", "model.coordinates"])
+        XCTAssertEqual(set["model.coordinates"] as? String, "normalized_1000")
+        XCTAssertEqual(set["builtins.download_asks"] as? Bool, false)
+
+        // A new service replaces the model's settings, its coordinate
+        // system among them, so an old choice is not written over it.
+        draft = saved
+        draft.modelPreset = "openai"
+        draft.coordinates = "normalized_1000"
+        let other = try changes(draft.arguments(changingFrom: saved))
+        XCTAssertNil(other["model.coordinates"])
+    }
+
     func testTheLimitsOfATaskAreSavedOnlyWhenChanged() throws {
         let saved = try snapshot()
         var draft = saved

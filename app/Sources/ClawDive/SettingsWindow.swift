@@ -242,6 +242,41 @@ final class SettingsModel: ObservableObject {
         }
     }
 
+    /// Asks the engine to find out which coordinate system the model
+    /// answers in, by having it click things on a picture, and to save it.
+    /// It works on the saved settings, so changes are saved first.
+    func calibrate() {
+        guard !busy else { return }
+        guard !changed else {
+            note("Save your changes first: the check uses the model that is saved.", failed: true)
+            return
+        }
+        guard let cli = cli() else {
+            note("The engine was not found.", failed: true)
+            return
+        }
+        busy = true
+        note("Asking the model to click four things on a test picture, in each system. This takes about half a minute…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = cli.run(["calibrate", "--set"], timeout: 240)
+            // Its last line says what it found, and whether it saved.
+            let said = result.stdout.split(whereSeparator: \.isNewline).map(String.init)
+            let summary = said.suffix(2).joined(separator: " ")
+            DispatchQueue.main.async {
+                self.busy = false
+                if summary.isEmpty {
+                    self.note("The check did not run: \(result.problem)", failed: true)
+                    return
+                }
+                self.note(summary, failed: !result.succeeded)
+                if result.succeeded {
+                    self.onSaved?()
+                    self.load(keepingMessage: true)
+                }
+            }
+        }
+    }
+
     /// Fills in what a newly chosen service brings with it.
     func modelPresetChanged() {
         if draft.modelPreset == saved.modelPreset {
@@ -438,6 +473,16 @@ struct SettingsView: View {
                 TextField("Model", text: $model.draft.modelName, prompt: Text("its name, as the service spells it"))
                 SecureField("API key", text: $model.apiKey, prompt: Text("leave empty to keep the one in use"))
                 hint(model.keyHint)
+                Picker("Positions on the screen", selection: $model.draft.coordinates) {
+                    Text("In pixels of the screenshot").tag("image_pixels")
+                    Text("On a grid from 0 to 1000").tag("normalized_1000")
+                }
+                Button("Find out which this model uses") { model.calibrate() }
+                    .disabled(model.busy)
+                hint("A model names where to click in one of two ways, and most are right in only one: with the "
+                    + "wrong one it looks as if it could not click. Claude uses pixels. For another model, let "
+                    + "ClawDive find out: it has the model click four things on a test picture, which costs eight "
+                    + "short calls, and saves what works.")
             }
             Section("The model that decides and runs commands") {
                 Toggle("Use a separate, faster model for this", isOn: $model.draft.commanderEnabled)
@@ -499,6 +544,24 @@ struct SettingsView: View {
                 hint("Where one of these tools can do a task, ClawDive uses it in place of the screen: the task "
                     + "takes seconds, and no screenshot is sent anywhere. Before a tool changes anything, ClawDive "
                     + "shows you the exact command and waits for your yes. Nothing is used until you switch it on.")
+            }
+            Section("Built in") {
+                Toggle(isOn: $model.draft.builtinWeb) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Read the web without the browser").font(.headline)
+                        Text("Fetches a public page as text, and saves files into Downloads. It does not reach "
+                            + "this Mac or your local network, and never overwrites a file.")
+                    }
+                }
+                Toggle("Ask before a file is saved into Downloads", isOn: $model.draft.downloadAsks)
+                    .disabled(!model.draft.builtinWeb)
+                Toggle(isOn: $model.draft.builtinAppleScript) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Run AppleScript").font(.headline)
+                        Text("The direct way to ask an app for something or have it do something. You are asked "
+                            + "about every script, and macOS asks once per app whether ClawDive may control it.")
+                    }
+                }
             }
             if model.tools.isEmpty {
                 Section {
