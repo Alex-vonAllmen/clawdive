@@ -253,14 +253,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             Both are granted to ClawDive in System Settings › Privacy & Security. \
             Quit and reopen ClawDive after changing them.
+
+            If a switch there is already on and this still says NOT granted, the switch \
+            belongs to an earlier build of the app: macOS ties it to the app's signature, \
+            and a rebuilt app has a new one. Reset removes the old entries so that macOS \
+            asks again.
             """
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Open Privacy Settings")
+        alert.addButton(withTitle: "Reset…")
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertSecondButtonReturn,
-           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
-            NSWorkspace.shared.open(url)
+        switch alert.runModal() {
+        case .alertSecondButtonReturn:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
+                NSWorkspace.shared.open(url)
+            }
+        case .alertThirdButtonReturn:
+            resetPermissions()
+        default:
+            break
         }
+    }
+
+    /// Removes this app's entries from the Screen Recording and Accessibility
+    /// lists. An entry left by an earlier build shows as switched on and
+    /// grants nothing, and macOS does not ask again while it is there.
+    private func resetPermissions() {
+        let id = Bundle.main.bundleIdentifier ?? "dev.clawdive.app"
+        let tool = EngineCLI(executable: URL(fileURLWithPath: "/usr/bin/tccutil"), environment: [:])
+        let failed = ["ScreenCapture", "Accessibility"].filter { tool.run(["reset", $0, id]).status != 0 }
+        let alert = NSAlert()
+        if failed.isEmpty {
+            alert.messageText = "Permissions were reset"
+            alert.informativeText = """
+                Quit ClawDive and open it again. macOS asks for Screen Recording and \
+                Accessibility once more; allow both, then quit and reopen ClawDive a last time.
+                """
+        } else {
+            alert.messageText = "The reset did not work"
+            alert.informativeText = """
+                In System Settings › Privacy & Security, select ClawDive under Screen Recording \
+                and under Accessibility, remove it with the minus button, then reopen ClawDive.
+                """
+        }
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     // MARK: Settings

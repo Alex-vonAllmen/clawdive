@@ -3,8 +3,12 @@
 #
 # macOS ties the Screen Recording and Accessibility grants to the app's
 # signature. With the default ad-hoc signature they must be granted again
-# after every rebuild. To keep them, sign with a stable identity:
+# after every rebuild, and the old entry in System Settings stays switched on
+# while granting nothing. To keep them, sign with a stable identity:
 #   CLAWDIVE_SIGN_IDENTITY="Apple Development: you@example.com (TEAMID)" scripts/build-app.sh
+# A code-signing certificate in your keychain named "ClawDive Dev" is used
+# without being asked for; `security find-identity -v -p codesigning` lists
+# what you have.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -53,6 +57,25 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --sign "${CLAWDIVE_SIGN_IDENTITY:--}" "$APP/Contents/MacOS/clawdive-engine"
-codesign --force --sign "${CLAWDIVE_SIGN_IDENTITY:--}" "$APP"
+IDENTITY="${CLAWDIVE_SIGN_IDENTITY:-}"
+if [ -z "$IDENTITY" ]; then
+    KNOWN="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    case "$KNOWN" in *'"ClawDive Dev"'*) IDENTITY="ClawDive Dev" ;; esac
+fi
+codesign --force --sign "${IDENTITY:--}" "$APP/Contents/MacOS/clawdive-engine"
+codesign --force --sign "${IDENTITY:--}" "$APP"
 echo "built $APP"
+if [ -z "$IDENTITY" ]; then
+    cat <<'NOTE'
+
+This build has a new ad-hoc signature, so the Screen Recording and
+Accessibility grants of an earlier build no longer apply, although their
+switches still show as on. Remove the old entries, then open the app and
+allow both again:
+  tccutil reset ScreenCapture dev.clawdive.app
+  tccutil reset Accessibility dev.clawdive.app
+Signing with a stable identity avoids this; see the top of this script.
+NOTE
+else
+    echo "signed as: $IDENTITY"
+fi
