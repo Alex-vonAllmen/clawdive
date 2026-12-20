@@ -288,7 +288,7 @@ model = "lfm3-audio:2b"
 api_key_env = ""
 ```
 
-In the Mac app this is set under Settings > General: choose "By a voice model", then Ollama, OpenRouter or OpenAI, or type another server's address. Fetch the model once with `ollama pull lfm3-audio:2b` (1.7 GB). `gemma4:e2b` (4.6 GB), the model Ollama's own documentation uses for this, works as well.
+In the Mac app this is set under Settings > Models, with the other models: switch on "Use a voice model for spoken tasks", then choose Ollama, OpenRouter or OpenAI, or type another server's address. Fetch the model once with `ollama pull lfm3-audio:2b` (1.7 GB). `gemma4:e2b` (4.6 GB), the model Ollama's own documentation uses for this, works as well.
 
 `clawdive transcribe recording.wav` does the same from the command line and prints the text.
 

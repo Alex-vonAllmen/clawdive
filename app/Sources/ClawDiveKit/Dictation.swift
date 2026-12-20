@@ -101,7 +101,7 @@ public enum DictationError: LocalizedError, Equatable {
             return "No microphone was found."
         case .dictationOff:
             return "macOS recognises speech only while Dictation or Siri is switched on. Switch Dictation on in "
-                + "System Settings > Keyboard, or let a voice model turn speech into text (Settings > General), which needs neither."
+                + "System Settings > Keyboard, or let a voice model turn speech into text (Settings > Models), which needs neither."
         case .failed(let reason):
             return "Listening stopped: \(reason)"
         }

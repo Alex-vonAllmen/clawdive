@@ -385,33 +385,15 @@ struct SettingsView: View {
                     : model.shortcutNote)
             }
             Section("Saying a task instead of typing it") {
-                Picker("Speech becomes text", selection: $model.draft.voiceEngine) {
-                    Text("On this Mac, by macOS").tag("apple")
-                    Text("By a voice model").tag("model")
-                }
                 TextField("Language", text: $model.draft.voiceLanguage, prompt: Text("the Mac's own, or de-CH, en-GB…"))
                 if model.draft.voiceEngine == "apple" {
                     Toggle("Never send what I say to Apple", isOn: $model.draft.voiceOnDeviceOnly)
-                    hint("With this on, a language that macOS cannot recognise on the Mac itself is refused "
-                        + "rather than sent to Apple's servers. The words appear as you speak; Return runs the task.")
+                    hint("macOS turns what you say into text, and the words appear as you speak; Return runs the "
+                        + "task. With the switch on, a language that macOS cannot recognise on the Mac itself is "
+                        + "refused rather than sent to Apple's servers. This needs Dictation or Siri switched on "
+                        + "in System Settings. A voice model can do the job instead: see Models.")
                 } else {
-                    Picker("Service", selection: Binding(
-                        get: { model.draft.voiceService },
-                        set: { model.draft.chooseVoiceService($0) }
-                    )) {
-                        if model.draft.voiceService.isEmpty {
-                            Text(model.draft.voiceServer.isEmpty ? "Choose one" : "Another server").tag("")
-                        }
-                        ForEach(VoiceService.all) { service in
-                            Text(service.title).tag(service.name)
-                        }
-                    }
-                    TextField("Server", text: $model.draft.voiceServer, prompt: Text("its address, ending in /v1"))
-                    TextField("Model", text: $model.draft.voiceModel, prompt: Text("its name, as the server spells it"))
-                    if !model.draft.voiceKeyEnv.isEmpty {
-                        SecureField("API key", text: $model.voiceApiKey, prompt: Text("leave empty to keep the one in use"))
-                    }
-                    hint(model.voiceModelHint)
+                    hint("A voice model turns what you say into text. Which one is set under Models.")
                 }
                 hint("The shortcut for a spoken task is voice_shortcut under [app] in the config file "
                     + "(Control-Option-V unless changed).")
@@ -466,6 +448,34 @@ struct SettingsView: View {
                 }
                 hint("This job reads no screenshots, so a small model is enough and much quicker. Without it, the "
                     + "model above does both jobs.")
+            }
+            Section("The model that turns speech into text") {
+                Toggle("Use a voice model for spoken tasks", isOn: Binding(
+                    get: { model.draft.voiceEngine == "model" },
+                    set: { model.draft.voiceEngine = $0 ? "model" : "apple" }
+                ))
+                if model.draft.voiceEngine == "model" {
+                    Picker("Service", selection: Binding(
+                        get: { model.draft.voiceService },
+                        set: { model.draft.chooseVoiceService($0) }
+                    )) {
+                        if model.draft.voiceService.isEmpty {
+                            Text(model.draft.voiceServer.isEmpty ? "Choose…" : "Another server").tag("")
+                        }
+                        ForEach(VoiceService.all) { service in
+                            Text(service.title).tag(service.name)
+                        }
+                    }
+                    TextField("Server", text: $model.draft.voiceServer, prompt: Text("its address, ending in /v1"))
+                    TextField("Model", text: $model.draft.voiceModel, prompt: Text("its name, as the server spells it"))
+                    if !model.draft.voiceKeyEnv.isEmpty {
+                        SecureField("API key", text: $model.voiceApiKey, prompt: Text("leave empty to keep the one in use"))
+                    }
+                    hint(model.voiceModelHint)
+                } else {
+                    hint("Without one, macOS turns what you say into text, which needs Dictation or Siri switched "
+                        + "on. A voice model needs neither, and can run on this Mac with Ollama.")
+                }
             }
         }
         .formStyle(.grouped)
