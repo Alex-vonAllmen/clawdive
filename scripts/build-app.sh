@@ -7,8 +7,9 @@
 # while granting nothing. To keep them, sign with a stable identity:
 #   CLAWDIVE_SIGN_IDENTITY="Apple Development: you@example.com (TEAMID)" scripts/build-app.sh
 # A code-signing certificate in your keychain named "ClawDive Dev" is used
-# without being asked for; `security find-identity -v -p codesigning` lists
-# what you have.
+# without being asked for. To make one: Keychain Access > Certificate
+# Assistant > Create a Certificate, with the name ClawDive Dev, identity type
+# Self-Signed Root and certificate type Code Signing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -59,7 +60,10 @@ PLIST
 
 IDENTITY="${CLAWDIVE_SIGN_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
-    KNOWN="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    # Without -v, so that a certificate made on this Mac is found as well:
+    # macOS does not count one as "valid" until it has been marked as trusted,
+    # and codesign signs with it either way.
+    KNOWN="$(security find-identity -p codesigning 2>/dev/null || true)"
     case "$KNOWN" in *'"ClawDive Dev"'*) IDENTITY="ClawDive Dev" ;; esac
 fi
 codesign --force --sign "${IDENTITY:--}" "$APP/Contents/MacOS/clawdive-engine"
