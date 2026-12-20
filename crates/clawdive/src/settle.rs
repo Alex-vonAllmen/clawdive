@@ -37,20 +37,38 @@ pub struct Print {
     cells: Vec<u8>,
 }
 
+/// The finer grid used to tell whether a step did anything at all.
+const FINE_COLUMNS: u32 = 256;
+const FINE_ROWS: u32 = 160;
+/// How many cells of the finer grid may differ between two screenshots
+/// that still count as the same screen: a blinking text cursor is about
+/// three of them. A single typed letter, with the cursor it moves, is more.
+const SAME_SCREEN_CELLS: usize = 6;
+
 impl Print {
     /// The print of an image.
     pub fn of(image: &DynamicImage) -> Print {
-        let luma = image.to_luma8();
-        let (width, height) = (luma.width().max(1), luma.height().max(1));
-        let mut sums = vec![0u64; (COLUMNS * ROWS) as usize];
-        let mut counts = vec![0u64; (COLUMNS * ROWS) as usize];
-        for (x, y, pixel) in luma.enumerate_pixels() {
-            let cell = (y * ROWS / height) * COLUMNS + x * COLUMNS / width;
-            sums[cell as usize] += u64::from(pixel.0[0]);
-            counts[cell as usize] += 1;
-        }
-        let cells = sums.iter().zip(&counts).map(|(sum, count)| (sum / (*count).max(1)) as u8).collect();
-        Print { cells }
+        Print::on_grid(image, COLUMNS, ROWS)
+    }
+
+    /// A finer print, in which a typed letter or a ticked box shows. Used
+    /// to tell whether a step changed anything on the screen.
+    pub fn fine(image: &DynamicImage) -> Print {
+        Print::on_grid(image, FINE_COLUMNS, FINE_ROWS)
+    }
+
+    fn on_grid(image: &DynamicImage, columns: u32, rows: u32) -> Print {
+        // Each cell is the average of the pixels it covers, which is what
+        // a thumbnail of that many pixels is.
+        Print { cells: image.thumbnail_exact(columns, rows).into_luma8().into_raw() }
+    }
+
+    /// Whether two fine prints show the same screen, give or take a text
+    /// cursor that blinked.
+    pub fn same_screen(&self, other: &Print) -> bool {
+        self.cells.len() == other.cells.len()
+            && self.cells.iter().zip(&other.cells).filter(|(a, b)| a.abs_diff(**b) > NOTICEABLE).count()
+                <= SAME_SCREEN_CELLS
     }
 
     /// The share of cells, 0 to 1, whose brightness differs noticeably.
@@ -232,5 +250,34 @@ mod tests {
         assert_eq!(watch.observe(0.03), Verdict::Changing);
         assert_eq!(watch.observe(0.03), Verdict::Changing);
         assert_eq!(watch.observe(0.03), Verdict::Settled);
+    }
+
+    #[test]
+    fn a_step_that_changed_nothing_is_told_from_one_that_typed_a_letter() {
+        // A screen the size of a laptop's, in points: the tolerance is
+        // counted in cells of a grid laid over the whole screen.
+        let image = |block| image::load_from_memory(&png_with(1512, 982, block)).unwrap();
+        let print = |block| Print::fine(&image(block));
+        let empty = print(None);
+        assert!(empty.same_screen(&print(None)));
+        // A text cursor, two points wide and sixteen high, that blinked.
+        assert!(empty.same_screen(&print(Some((700, 500, 2, 16)))));
+        // A letter was typed: a glyph, and the cursor moved on from where it was.
+        let before = print(Some((700, 500, 2, 16)));
+        let after = {
+            let mut typed = image(Some((700, 504, 8, 10))).to_rgb8();
+            for y in 500..516 {
+                for x in 710..712 {
+                    typed.put_pixel(x, y, image::Rgb([255, 255, 255]));
+                }
+            }
+            Print::fine(&DynamicImage::ImageRgb8(typed))
+        };
+        assert!(!before.same_screen(&after));
+        // A box that was ticked, and a window that opened.
+        assert!(!empty.same_screen(&print(Some((100, 100, 16, 16)))));
+        assert!(!empty.same_screen(&print(Some((100, 100, 300, 200)))));
+        // Prints of different grids are never the same screen.
+        assert!(!empty.same_screen(&Print::of(&image(None))));
     }
 }

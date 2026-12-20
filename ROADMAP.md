@@ -32,7 +32,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 326 tests on Linux and macOS in CI |
+| Everything else | 333 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -196,7 +196,7 @@ What ClawDive has that it does not, as far as its source shows:
 - **Command-line tools before the screen**, with the user's list of what may run. DeskDive runs four fixed launchers (open an address, start an app, focus a window, paste).
 - **A whole task over HTTP.** DeskDive's server for agents speaks over standard input and output and offers single steps (look, act); the calling agent has to be the vision model and sees every screenshot. ClawDive takes a whole task, also from an agent in a container.
 
-Worth borrowing, in this order: the pause on the user's own input; no typing into secure fields; the stall guard (ClawDive already compares screens to detect settling, so this is nearly free); later a grounding model as one more job, and a command that registers ClawDive with coding agents.
+Borrowed since, and built: the pause on the user's own input, no typing into password fields, and the stall guard (see Safety in the README). None of the three has run on a real Mac. Differences from DeskDive's versions: ClawDive goes on by itself a few seconds after the user stops, where DeskDive waits to be resumed; on the command line it notices the mouse only; and it blocks typed text but not key presses in a password field. Still worth borrowing later: a grounding model as one more job, and a command that registers ClawDive with coding agents.
 
 One thing to decide when Windows comes up: DeskDive's capture and input for Windows and Linux exist and are licensed for reuse. Writing those again is the slowest way to get there.
 
@@ -283,6 +283,70 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 - The client's name in the log is whatever it says it is. Over standard input and output there is nothing to verify it against; the trust is in who configured the client to launch the server.
 - One task at a time, and only the latest is remembered. A queue has not been needed.
 - The protocol's own tasks extension (`io.modelcontextprotocol/tasks`) could replace the polling tools once clients support it. Not looked at closely.
+
+## Ideas
+
+Five ideas from the project's owner, not started. Each is written down as given, with a note on where it meets what exists.
+
+### 1. Browser and URL navigation policy: allow, block, ask
+
+An allowlist and a blocklist for URLs and browsers.
+
+- **Allowlist:** URLs (and browsers) on the list are approved automatically; navigation happens without asking.
+- **Blocklist:** URLs on the blocklist are refused outright, without asking.
+- **Everything else:** navigation asks for allowance (ask by default).
+
+Where it meets what exists: today nothing knows which address a page has. A single web address typed with Return is let through unasked (see Safety), which this policy would replace with a decision per address. It needs a dependable way to read the browser's current address and to see a navigation before it happens, which a click on a link is not.
+
+### 2. Application allowlist and prohibition list, with rights per use
+
+An allowlist and a prohibition list for applications, with separate rights per app, not only yes or no.
+
+- Example: Bear may be used for reading only, or for editing. The app is approved for specific uses; other uses are not.
+- An application on the allowlist for the requested use runs without asking.
+- One on the prohibition list is refused.
+- Everything else asks.
+
+Open, to refine later: how rights are modelled (per verb, per class of capability), and what a use means for an app such as Bear (opening a note is allowed; deleting one is not).
+
+Where it meets what exists: `private_apps` is a prohibition list already, enforced on clicks, typing and opening. The command-line tools have the other half in small: a list of tools, and per tool the commands that run unasked. The label check gives a first handle on "use" for a click (a button labelled Delete). Nothing yet knows which app an action is in for the purpose of allowing it.
+
+### 3. A tamper-evident approval log
+
+The approval log exists and is not tamper-proof. The goal is a log that can be trusted for auditing:
+
+- Detect afterwards whether the log was modified or entries were removed.
+- Controlled access to the log for auditing.
+- Investigation first: hash chaining, signing each entry, storage the platform protects.
+
+Where it meets what exists: the log is an append-only file owned by the user, and the roadmap already says it proves nothing against someone who can act as that user. A chain of hashes shows changes to the middle of the file but not a file cut off at its end or rewritten whole; that needs the latest hash kept somewhere the user's own programs cannot rewrite.
+
+### 4. Replayable tasks: record, derive, confirm, replay, schedule
+
+Today ClawDive carries out a task. The goal is to create replayable tasks from a live recording:
+
+1. **Record:** start a screen recording and do the work while it records.
+2. **Frame analysis:** ClawDive finds the frames that differ from each other.
+3. **Step derivation:** from those differences, derive a step-by-step description of the task.
+4. **Confirmation:** the user reviews the derived steps and confirms them.
+5. **Execution policy:** the user sets whether the task may run fully automatically, or whether particular steps still need approval on each run.
+6. **Invocation:** start the task by choosing it from a list, typing its name, or describing it in words.
+7. **Scheduler:** run tasks on a schedule, as a further feature on top.
+
+The hard part, and the place for an early trial, is deriving steps from frame differences.
+
+Where it meets what exists: comparing frames is built, for settling and for the stall guard. The trace of a run (each screenshot and what was done) is a second source for steps, and a far easier one than a recording of a person. A task that runs unattended with its approvals decided beforehand changes what the approval gate promises, and has to be designed with it, not around it.
+
+### 5. Credentials: the macOS Keychain, or a manager of ClawDive's own
+
+Tasks on the screen often need credentials. Two paths, macOS first:
+
+- **Path A, preferred:** the macOS Keychain, for instance through a shared keychain group that the user grants access to explicitly.
+- **Path B, fallback:** a credential manager of ClawDive's own.
+
+When adding a task, the user stores the credentials and assigns them to that task, so that the agent can use them without a prompt on each run and without the user typing them again.
+
+Where it meets what exists: ClawDive now refuses to type into password fields, because a password it could type would have passed through the model. This idea is the other half of that rule, not a contradiction of it: the engine would fill the field itself from the store, for a task the user assigned the credential to, and the model would only ever say "fill in the credential for this site", never see it. The password would also have to be kept out of the screenshot that follows. The Keychain is already used for API keys, through the `security` tool; a shared keychain group needs a signed app with an entitlement, which the project does not have yet.
 
 ## Open
 

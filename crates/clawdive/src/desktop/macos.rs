@@ -94,6 +94,25 @@ fn ax_text(element: &CFType, name: &'static str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
+/// Whether the keyboard's focus is in a password field, as the
+/// accessibility interface describes the focused element. `None` when
+/// nothing answers.
+fn ax_password_field_focused() -> Option<bool> {
+    // SAFETY: no arguments; the result is checked before use and owned.
+    let system = unsafe { AXUIElementCreateSystemWide() };
+    if system.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null result of a Create function, owned by the caller.
+    let system = unsafe { CFType::wrap_under_create_rule(system) };
+    // SAFETY: `system` is a live accessibility element.
+    unsafe { AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
+    let focused = ax_attribute(&system, "AXFocusedUIElement")?;
+    let role = ax_text(&focused, "AXRole")?;
+    let subrole = ax_text(&focused, "AXSubrole").unwrap_or_default();
+    Some(role == "AXSecureTextField" || subrole == "AXSecureTextField")
+}
+
 /// The windows on the screen, front to back, as the window server lists
 /// them. `None` if it gives no list.
 ///
@@ -672,6 +691,10 @@ impl Desktop for MacDesktop {
         window_list()
     }
 
+    fn password_field_focused(&mut self) -> Option<bool> {
+        ax_password_field_focused()
+    }
+
     fn pointer(&mut self) -> Option<(i64, i64)> {
         let event = CGEvent::new(Self::source().ok()?).ok()?;
         let location = event.location();
@@ -719,6 +742,12 @@ mod tests {
         for window in windows.unwrap() {
             assert!(window.area.w > 0 && window.area.h > 0, "{window:?}");
         }
+    }
+
+    #[test]
+    fn asking_for_the_focused_field_comes_back_with_or_without_permission() {
+        // Without the Accessibility permission the answer is `None`.
+        let _ = ax_password_field_focused();
     }
 
     #[test]

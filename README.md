@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (326 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (333 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -528,6 +528,12 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 **The limit of that:** approval depends on recognising a consequential action. The label check narrows the gap for clicks and does not close it: a control that an app draws itself has no label, a label can be in a language the list does not cover, and an icon or a plain "OK" says nothing about what it does. Use `confirm = "always"` for anything you care about, and watch the run.
 
 **Stopping a run.** Move the pointer into the top-left corner of the screen, or press Ctrl-C in the terminal. The corner is checked before each action.
+
+**Your own hands come first.** The agent and you share one pointer and one keyboard. If you move the mouse while a task runs, the agent keeps its hands off: it waits until you have been still for three seconds (`resume_after_secs`), takes a fresh screenshot, tells the model that you used the Mac meanwhile, and lets it decide again. What the model had planned for the old screen is not run. `user_input = "stop"` under `[agent]` ends the task instead, and `"ignore"` turns this off. On the command line this notices the mouse only; the Mac app notices the keyboard as well. Moving the mouse to answer an approval prompt does not count, nor does anything before the agent's first action.
+
+**No typing into password fields.** If the keyboard's focus is in a password field, the agent types nothing and the model is told to ask you to fill it in. A password the agent could type would have had to pass through the model, and a field that asks for one may be macOS asking for yours. Key presses are not held back, so Return after you or your password manager filled the field still works. `type_into_password_fields = true` under `[privacy]` lifts this. It rests on what the app tells macOS about its fields; a field an app draws itself is not recognised.
+
+**A stuck task ends.** If the actions of a step change nothing on the screen, the model is told from the second such step on, and after four in a row the task ends as stuck (`stall_steps`, 0 for never). Screens are compared on a fine grid in which a single typed letter shows and a blinking cursor does not.
 
 **Step limit.** A run ends after `max_steps` steps (40 by default).
 

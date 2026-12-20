@@ -70,7 +70,17 @@ Optional. Says which of the engine's optional requests the host answers. A host 
 {"type": "hello", "can": ["inspect", "windows", "read_text"]}
 ```
 
-Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows` and `read_text`. With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
+Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows`, `read_text` and `focus`. With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
+
+### `user_input`
+
+Optional. Tells the engine that the user has used the mouse or keyboard themselves while a task runs. It has no fields and gets no answer.
+
+```json
+{"type": "user_input"}
+```
+
+Send it for the user's own input only, never for events the host posted for a `perform`, and not more often than about twice a second. Input that answers a `confirm` or `ask` need not be reported; the engine disregards what arrived while one was open. Before its next action the engine then waits until no such message has come for `resume_after_secs`, asks for a fresh capture, and lets the model decide again. A host whose engine can read the pointer itself need not send it.
 
 ### `reply`
 
@@ -201,6 +211,22 @@ Reply:
 - Reply `{"ok": false}` when nothing can be read there. The engine waits two seconds and then goes on without an answer.
 
 The engine uses the answer for one thing: a click on a button, link or menu item whose label says that it sends, pays, deletes or publishes is put to the user in a `confirm`, with the control named in `action`. The answer is not sent to the model. A host must not act on an `inspect`; it only reads.
+
+### `focus` (optional)
+
+Sent before text is typed, to a host whose `hello` lists `focus`. Asks whether the keyboard's focus is in a password field.
+
+```json
+{"type": "focus", "id": 8}
+```
+
+Reply:
+
+```json
+{"type": "reply", "id": 8, "ok": true, "secure": true, "role": "AXTextField"}
+```
+
+`secure` is `true` for a field that hides what is typed into it. `role` is for the record only. Reply `{"ok": false}` when the focused element cannot be read; the text is then typed, as it was before this check existed. With `secure` the engine sends no `perform` for the text and tells the model to ask the user to fill the field in.
 
 ### `confirm`
 

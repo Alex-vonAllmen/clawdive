@@ -221,6 +221,14 @@ impl Desktop for Cancellable {
         self.inner.keep_out(apps);
     }
 
+    fn password_field_focused(&mut self) -> Option<bool> {
+        self.inner.password_field_focused()
+    }
+
+    fn user_input_seen(&mut self) -> bool {
+        self.inner.user_input_seen()
+    }
+
     fn windows(&mut self) -> Option<Vec<Window>> {
         self.inner.windows()
     }
