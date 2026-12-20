@@ -825,6 +825,31 @@ fn engine_blanks_private_windows_and_secrets_before_the_model_sees_the_screen() 
 }
 
 #[test]
+fn engine_turns_a_final_line_break_in_pasted_text_into_return() {
+    // An address and a line break, which needs no approval: pasted, the
+    // break would be dropped by the address bar and nothing would load.
+    let (address, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "type", "text": "https://example.com/feed\n"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Loaded."}]))),
+    ]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished = host.run("load the feed", cooperative(true));
+    assert_eq!(finished["outcome"], "done");
+    let actions: Vec<Value> = host.of_type("perform").iter().map(|m| m["action"].clone()).collect();
+    assert_eq!(
+        actions,
+        vec![
+            json!({"action": "type", "text": "https://example.com/feed", "method": "paste"}),
+            json!({"action": "key", "keys": "return", "modifiers": [], "key": {"named": "return", "mac_key_code": 36}}),
+        ]
+    );
+    // The user was shown one step, the one the model asked for.
+    let steps: Vec<&str> = host.of_type("step").iter().map(|m| m["action"].as_str().unwrap()).collect();
+    assert_eq!(steps, vec!["type \"https://example.com/feed\\n\"", "done"]);
+}
+
+#[test]
 fn engine_says_why_the_screen_could_not_be_checked() {
     // A host that reads text and fails: no screenshot goes out, and the
     // person is told what the host said, not only that something failed.

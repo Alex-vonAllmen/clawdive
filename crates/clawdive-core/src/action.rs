@@ -248,6 +248,20 @@ pub struct Step {
     pub lands_on: Option<String>,
 }
 
+/// Splits typed text that ends in a line break into the text before it.
+///
+/// Typed key by key, a final line break is the Return key: it submits a
+/// search, loads an address, sends a message. Pasted, it is a character
+/// that most single-line fields drop, and nothing is submitted. A desktop
+/// that pastes therefore enters the text before the break and then presses
+/// Return, so that the same action does the same thing either way, and
+/// does what the approval gate assumed when it let it through.
+///
+/// `None` if the text does not end in a line break.
+pub fn before_final_break(text: &str) -> Option<&str> {
+    text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).or_else(|| text.strip_suffix('\r'))
+}
+
 /// Why a model's JSON could not be turned into an [`Action`].
 ///
 /// The message is sent back to the model, so it says what to fix.
@@ -559,6 +573,18 @@ mod tests {
 
     fn parse(value: Value) -> Result<Step, ParseError> {
         Step::from_json(&value)
+    }
+
+    #[test]
+    fn a_final_line_break_is_told_apart_from_the_text_before_it() {
+        assert_eq!(before_final_break("odd lots transcript\n"), Some("odd lots transcript"));
+        assert_eq!(before_final_break("https://example.com\r\n"), Some("https://example.com"));
+        assert_eq!(before_final_break("\n"), Some(""));
+        // Only the last break is taken off: the ones inside stay text.
+        assert_eq!(before_final_break("one\ntwo\n\n"), Some("one\ntwo\n"));
+        assert_eq!(before_final_break("no break"), None);
+        assert_eq!(before_final_break("break\ninside"), None);
+        assert_eq!(before_final_break(""), None);
     }
 
     #[test]

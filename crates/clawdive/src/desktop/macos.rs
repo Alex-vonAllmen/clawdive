@@ -666,7 +666,20 @@ impl Desktop for MacDesktop {
             }
             Action::Scroll { at, dx, dy } => Self::scroll(point(frame.to_screen(*at)), *dx, *dy),
             Action::Type { text } => match self.typing {
-                Typing::Paste => self.paste_text(text),
+                // Pasted text that ends in a line break: the text, then
+                // Return. See `before_final_break`.
+                Typing::Paste => match clawdive_core::action::before_final_break(text) {
+                    Some(before) => {
+                        if !before.is_empty() {
+                            self.paste_text(before)?;
+                        }
+                        self.press(&KeyCombo {
+                            modifiers: Modifiers::default(),
+                            key: Key::Named(clawdive_core::keys::NamedKey::Return),
+                        })
+                    }
+                    None => self.paste_text(text),
+                },
                 Typing::Keys => Self::type_text(text),
             },
             Action::Key { keys } => {
