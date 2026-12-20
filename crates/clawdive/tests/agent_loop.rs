@@ -1415,6 +1415,44 @@ fn a_screen_that_is_still_changing_is_waited_for() {
 }
 
 #[test]
+fn a_wait_the_model_asks_for_ends_when_the_screen_has_changed_and_settled() {
+    // Return is pressed, then the model waits five seconds for a page. The
+    // page appears after a moment: the wait is over as soon as it has.
+    let model = ScriptedModel::new(vec![
+        call(json!({"actions": [{"action": "key", "keys": "return"}, {"action": "wait", "ms": 5000}]})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    // Two captures of an unchanged screen after the key press, one more as
+    // the wait begins, then the page.
+    desktop.after_action = vec![None, None, None, window(1000), window(1000)];
+    desktop.resting = window(1000);
+    let mut ui = ScriptedUi::default();
+    let config = detecting();
+    let started = std::time::Instant::now();
+    let outcome = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("load it");
+    assert!(matches!(outcome, Outcome::Done { steps: 2, .. }), "{outcome:?}");
+    assert!(started.elapsed() < std::time::Duration::from_millis(4000), "waited {:?}", started.elapsed());
+    // The opening screenshot, two looks after the key press, three during
+    // the wait. The last of those is the screenshot the model gets.
+    assert_eq!(desktop.captures(), 6);
+    let said = result_text(&model, 1);
+    assert!(said.contains("Waited") && !said.contains("Nothing on the screen changed"), "{said}");
+
+    // Nothing happens: the wait runs its full time, and the model is told.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "wait", "ms": 700})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let started = std::time::Instant::now();
+    Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("wait");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(700), "waited {:?}", started.elapsed());
+    assert!(result_text(&model, 1).contains("Nothing on the screen changed"));
+}
+
+#[test]
 fn a_small_animation_does_not_hold_the_task_up_and_a_large_one_stops_at_the_longest_wait() {
     let script = || {
         ScriptedModel::new(vec![

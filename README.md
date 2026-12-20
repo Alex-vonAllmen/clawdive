@@ -530,7 +530,7 @@ Reading the per-call line:
 
 In the time line, **pauses** are the waits after each action for the screen to stop changing, plus any waits the model asked for.
 
-After an action ClawDive looks at the screen repeatedly and goes on once two looks in a row show the same thing, so a key press that changes nothing costs little and a loading page gets the time it needs, up to `settle_max_ms` (2.5 s). A blinking cursor, the pointer and the clock do not count as change, and a small region that never stops, such as a spinner, is let go after three looks. The last look is the screenshot the model gets, so it is not taken twice. `settle = "fixed"` under `[screen]` brings back a fixed pause of `settle_ms`. Time you spend answering approval prompts is listed separately as "waiting for you".
+After an action ClawDive looks at the screen repeatedly and goes on once two looks in a row show the same thing, so a key press that changes nothing costs little and a loading page gets the time it needs, up to `settle_max_ms` (2.5 s). A blinking cursor, the pointer and the clock do not count as change, and a small region that never stops, such as a spinner, is let go after three looks. The last look is the screenshot the model gets, so it is not taken twice. A wait the model asks for itself, usually for a page to load, is treated the same way: it ends once the screen has changed and come to rest, and runs its full time only if nothing changes. In the first recorded benchmark run a quarter of the time went into such waits. `settle = "fixed"` under `[screen]` brings back a fixed pause of `settle_ms`. Time you spend answering approval prompts is listed separately as "waiting for you".
 
 Where the cost figure comes from, in order of preference:
 

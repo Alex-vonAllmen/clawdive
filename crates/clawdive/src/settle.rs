@@ -31,6 +31,12 @@ const MINOR: f32 = 0.06;
 /// How many looks in a row a small animation has to last to be let go.
 const MINOR_LOOKS: u32 = 3;
 
+/// Whether a share of changed cells is more than a still screen shows by
+/// itself: something on the screen has changed.
+pub fn is_change(changed: f32) -> bool {
+    changed > STILL
+}
+
 /// A screen reduced to the average brightness of each cell of a grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Print {

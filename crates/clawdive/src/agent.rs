@@ -526,6 +526,73 @@ impl<'a> Agent<'a> {
         self.trace(&format!("\tsettled after {} in {looks} look(s)", seconds(started.elapsed())));
     }
 
+    /// A wait the model asked for: at most `ms`, and over sooner if the
+    /// screen has changed and come to rest.
+    ///
+    /// A model waits for something it expects, usually a page to load, and
+    /// has to guess how long that takes. It guesses long: in the first
+    /// recorded benchmark run a quarter of the time went into such waits.
+    /// What it is waiting for shows on the screen, so the screen is watched
+    /// and the wait ends once a change has come and gone. If nothing
+    /// changes, the wait runs its full time. The last look is kept as the
+    /// next screenshot.
+    ///
+    /// Returns how long it waited and whether the screen changed.
+    fn wait_for_change(&mut self, ms: u64) -> (Duration, bool) {
+        let screen = &self.config.screen;
+        let started = Instant::now();
+        let longest = Duration::from_millis(ms);
+        let between = Duration::from_millis(screen.settle_poll_ms.max(50));
+        self.settled = None;
+        // Too short to watch, or nothing to watch with.
+        if screen.settle == Settle::Fixed || self.options.dry_run || longest < between * 3 {
+            std::thread::sleep(longest);
+            self.timings.settle += started.elapsed();
+            return (started.elapsed(), true);
+        }
+        let mut watch = Watch::new();
+        let mut earlier: Option<Look> = None;
+        let mut changed = false;
+        let mut looks = 0u32;
+        let last = loop {
+            let looked = Instant::now();
+            let mut look = match self.desktop.capture() {
+                Ok(raw) => Look::new(raw),
+                Err(_) => break None,
+            };
+            looks += 1;
+            if let Some(earlier) = earlier.as_mut() {
+                let difference = look.changed_since(earlier);
+                if !changed {
+                    changed = crate::settle::is_change(difference);
+                } else if watch.observe(difference) == Verdict::Settled {
+                    break Some(look);
+                }
+            }
+            if started.elapsed() >= longest {
+                break Some(look);
+            }
+            earlier = Some(look);
+            if let Some(rest) = between.checked_sub(looked.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        };
+        if last.is_none() {
+            if let Some(rest) = longest.checked_sub(started.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+        self.settled = last;
+        self.timings.settle += started.elapsed();
+        self.trace(&format!(
+            "\twaited {} of at most {} in {looks} look(s){}",
+            seconds(started.elapsed()),
+            seconds(longest),
+            if changed { "" } else { ", nothing changed" }
+        ));
+        (started.elapsed(), changed)
+    }
+
     fn trace(&self, line: &str) {
         use std::io::Write;
         let Some(dir) = &self.options.trace_dir else { return };
@@ -1117,12 +1184,18 @@ impl<'a> Agent<'a> {
                         }));
                     }
                     Action::Wait { ms } => {
-                        std::thread::sleep(Duration::from_millis(*ms));
-                        self.timings.settle += Duration::from_millis(*ms);
-                        // The model waited for something to change.
-                        self.settled = None;
+                        // The model waited for something to change: the
+                        // wait ends when it has, or after the time asked for.
+                        let (waited, changed) = self.wait_for_change(*ms);
                         screen_may_have_changed = true;
-                        results.push(ActionResult::ok(format!("Waited {ms} ms.")));
+                        results.push(ActionResult::ok(if changed {
+                            format!("Waited {} ms.", waited.as_millis())
+                        } else {
+                            format!(
+                                "Waited {} ms. Nothing on the screen changed in that time.",
+                                waited.as_millis()
+                            )
+                        }));
                     }
                     Action::Run { .. } | Action::UseScreen { .. } => {
                         self.ui.report(&Report::Result {

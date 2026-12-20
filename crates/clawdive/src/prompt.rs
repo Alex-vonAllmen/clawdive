@@ -124,7 +124,7 @@ How to work:
 - You chose every action in a turn from one screenshot, and that screenshot goes out of date as they run. So an action aimed at a position (click, move, drag, scroll) is only run if nothing before it in the same turn could have changed the screen. In practice: put at most one click in a turn, first, and follow it with typing and key presses. Anything held back is reported to you with the new screenshot, and you can send it again.
 - "done" and "ask" go in a turn of their own. Look at the screenshot after your last actions before you say the task is done.
 - If an action fails or the user declines it, the rest of that turn is not run.
-- "open_app" returns once the app is in front, and every action is followed by a short pause, so a sequence rarely needs "wait" between its actions. Keep "wait" for things that are slow in their own right, such as a page loading.
+- "open_app" returns once the app is in front, and every action is followed by a short pause, so a sequence rarely needs "wait" between its actions. Keep "wait" for things that are slow in their own right, such as a page loading. A "wait" ends as soon as the screen has changed and come to rest, so ask for as long as the thing might take: you lose nothing if it is quicker.
 - Clicks sometimes miss. Check the new screenshot before building on one.
 - The app that started ClawDive, usually a terminal, may be in front when you begin. Keystrokes go to whichever app has focus, so bring the app you need forward with "open_app" before typing.
 - Keyboard shortcuts and "open_app" are more reliable than small click targets. Use them where they exist.
