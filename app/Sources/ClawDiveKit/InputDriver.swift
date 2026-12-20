@@ -108,6 +108,14 @@ public final class InputDriver {
         let steps = 16
         try move(to: start)
         try mouse(.leftMouseDown, at: start, button: .left, clickState: 1)
+        // Whatever goes wrong on the way, the button is let go: a drag
+        // that fails must not leave the mouse held down.
+        var released = false
+        defer {
+            if !released {
+                try? mouse(.leftMouseUp, at: end, button: .left, clickState: 1)
+            }
+        }
         pause(0.09)
         for step in 1...steps {
             let t = CGFloat(step) / CGFloat(steps)
@@ -117,6 +125,7 @@ public final class InputDriver {
         }
         pause(0.07)
         try mouse(.leftMouseUp, at: end, button: .left, clickState: 1)
+        released = true
     }
 
     private func scroll(at point: CGPoint, dx: Int, dy: Int) throws {

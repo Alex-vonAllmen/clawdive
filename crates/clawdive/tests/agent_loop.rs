@@ -2102,6 +2102,33 @@ fn nothing_is_typed_into_a_password_field() {
     run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
     assert_eq!(desktop.performed().len(), 1);
 
+    // A password spelt out key by key is typed all the same: a plain
+    // character key is refused, with shift or without. A shortcut, Tab and
+    // the arrows are not text.
+    for (keys, refused) in [("h", true), ("shift+h", true), ("7", true), ("space", true)] {
+        let model = ScriptedModel::new(vec![
+            call(json!({"action": "key", "keys": keys})),
+            call(json!({"action": "done", "summary": "ok"})),
+        ]);
+        let mut desktop = MockDesktop::new();
+        desktop.password_field = Some(true);
+        let mut ui = ScriptedUi::default();
+        run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+        assert_eq!(desktop.performed().is_empty(), refused, "{keys}");
+        assert!(result_text(&model, 1).contains("password field"), "{keys}");
+    }
+    for keys in ["cmd+a", "cmd+v", "tab", "escape", "left", "delete"] {
+        let model = ScriptedModel::new(vec![
+            call(json!({"action": "key", "keys": keys})),
+            call(json!({"action": "done", "summary": "ok"})),
+        ]);
+        let mut desktop = MockDesktop::new();
+        desktop.password_field = Some(true);
+        let mut ui = ScriptedUi::default();
+        run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+        assert_eq!(desktop.performed().len(), 1, "{keys}");
+    }
+
     // The user can lift the rule.
     let mut allowed = config();
     allowed.privacy.type_into_password_fields = true;

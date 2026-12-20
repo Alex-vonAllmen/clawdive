@@ -1335,7 +1335,29 @@ impl<'a> Agent<'a> {
                         // could type would have had to pass through the
                         // model, and a field that asks for one may be the
                         // system asking for the user's own.
-                        if matches!(step.action, Action::Type { .. })
+                        // A password spelt out one key press at a time is
+                        // typed all the same: a plain character key counts
+                        // as typing. Return, Tab, Escape, the arrows and
+                        // shortcuts do not.
+                        let enters_text = match &step.action {
+                            Action::Type { .. } => true,
+                            Action::Key { keys } => {
+                                clawdive_core::keys::KeyCombo::parse(keys).is_ok_and(|combo| {
+                                    let plain =
+                                        !combo.modifiers.cmd && !combo.modifiers.ctrl && !combo.modifiers.alt;
+                                    plain
+                                        && matches!(
+                                            combo.key,
+                                            clawdive_core::keys::Key::Char(_)
+                                                | clawdive_core::keys::Key::Named(
+                                                    clawdive_core::keys::NamedKey::Space
+                                                )
+                                        )
+                                })
+                            }
+                            _ => false,
+                        };
+                        if enters_text
                             && !self.config.privacy.type_into_password_fields
                             && self.desktop.password_field_focused() == Some(true)
                         {

@@ -215,8 +215,8 @@ Still to borrow from DeskDive, in the order that looks most useful:
 
 1. **A grounding model as one more job.** A small model that turns "the Send button" into a point, so that the main model need not be good at pixel positions. It widens the choice of main model, local ones included, which is the point of one model per job. Where it meets what exists: the label check already asks macOS what is at a point; the reverse question, where a named control is, can often be answered by the accessibility tree without any model (see NOCA below).
 2. **A check that an action had its effect.** DeskDive's verify role looks again after an action. ClawDive notices only the weaker case, several steps in a row that changed nothing (the stall guard). A check per action costs a model call each time, so it belongs behind a setting and on a cheap model.
-3. **Key presses in a password field.** ClawDive refuses typed text there and lets single key presses through. A model could spell a password out key by key. Refuse those too, apart from Tab, Return and Escape.
-4. **Letting go of what is held when the user takes over.** DeskDive releases held keys and buttons the moment it pauses. Whether a ClawDive pause in the middle of a drag leaves the mouse button down has not been checked.
+3. **Key presses in a password field.** Built: a plain character key, with Shift or without, counts as typing there and is refused. Return, Tab, Escape, the arrows and shortcuts go through.
+4. **Letting go of what is held when the user takes over.** Checked in the code: ClawDive pauses between actions, never inside one, and a drag is one action that presses, moves and releases. A drag that fails half-way now releases the button as well. Keys are pressed and released within one action too, so nothing is held across a pause.
 5. **A command that registers ClawDive with coding agents.** One command that writes the MCP entry for Claude Code, Codex, Cursor and OpenCode, where today each is a line to copy from the README.
 6. **Recording a task.** DeskDive can record what it did. This is the first stage of idea 4 below (replayable tasks) and is better built there.
 
