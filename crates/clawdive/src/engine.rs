@@ -80,9 +80,16 @@ struct Host {
 /// judged as it was before this check existed.
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long the host gets to list the windows on the screen, or to read
-/// the text in its last capture. Both happen with every screenshot.
+/// How long the host gets to list the windows on the screen. It happens
+/// with every screenshot.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the host gets to read the text in its last capture. Usually a
+/// fraction of a second. The first read by a newly installed program is
+/// another matter: macOS prepares its text recognition then, which took 43
+/// to 47 seconds on an M2 MacBook Air with macOS 27. A screenshot that is
+/// late is better than a task that fails, or a screenshot sent unread.
+const READ_TEXT_TIMEOUT: Duration = Duration::from_secs(150);
 
 impl Host {
     fn new(input: Box<dyn BufRead + Send>, output: Box<dyn Write>) -> Host {
@@ -326,13 +333,13 @@ impl RemoteDesktop {
     /// Sends an optional request and returns the list its reply carries
     /// under `key`. `Ok(None)` when the host never said it answers such a
     /// request; an error, with the reason, when it said so and did not.
-    fn optional_list(&mut self, request: &str, key: &str) -> Result<Option<Vec<Value>>> {
+    fn optional_list(&mut self, request: &str, key: &str, wait: Duration) -> Result<Option<Vec<Value>>> {
         let mut host = self.host.borrow_mut();
         host.drain();
         if !host.can.iter().any(|name| name == request) {
             return Ok(None);
         }
-        let reply = host.request(json!({"type": request}), LIST_TIMEOUT)?;
+        let reply = host.request(json!({"type": request}), wait)?;
         if let Some(error) = reply_error(&reply) {
             bail!("{error}");
         }
@@ -408,7 +415,7 @@ impl Desktop for RemoteDesktop {
     fn windows(&mut self) -> Option<Vec<Window>> {
         // A window the host describes badly makes the whole list unusable:
         // leaving it out could leave a private window unblanked.
-        let windows = match self.optional_list("windows", "windows") {
+        let windows = match self.optional_list("windows", "windows", LIST_TIMEOUT) {
             Ok(windows) => windows?,
             Err(error) => {
                 // The caller only learns that the list is missing. Why it
@@ -435,7 +442,7 @@ impl Desktop for RemoteDesktop {
         // A host that said it can read and does not manage to has not
         // checked the capture: that is an error, and the caller does not
         // send the screenshot.
-        let Some(lines) = self.optional_list("read_text", "lines")? else {
+        let Some(lines) = self.optional_list("read_text", "lines", READ_TEXT_TIMEOUT)? else {
             return Ok(None);
         };
         lines
