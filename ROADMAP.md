@@ -246,12 +246,12 @@ Not worth taking: the sandbox and the virtual machines, which solve a problem Cl
 **Shape.** A privacy gate that every screenshot passes before it leaves, built in layers from the surest to the least sure:
 
 1. **Leave whole apps out.** A list of apps, such as a password manager or a messenger, whose windows are never captured. The capture framework can do this itself, so nothing from those windows exists in the image. This is certain, cheap and needs no model.
-2. **Find secrets by their shape.** Read the text in the screenshot on the Mac (Apple's Vision framework does this in a fraction of a second) and black out anything that matches a known form: API keys and tokens of well-known formats, private-key blocks, card numbers, and text next to a password label.
+2. **Find secrets by their shape.** Read the text in the screenshot on the Mac (Apple's Vision framework does this in a fraction of a second, once it has done it for the first time) and black out anything that matches a known form: API keys and tokens of well-known formats, private-key blocks, card numbers, and text next to a password label.
 3. **Ask a small local model about the rest.** Give the recognised text, not the image, to a small model running on the Mac and ask whether it is private: a personal chat, medical or financial detail. If it says yes, hold the screenshot and ask the user, or send the task to a local model instead.
 
 If any layer fails or times out, the screenshot is not sent.
 
-**Status: layers 1 and 2 are built, not yet run on a real Mac. Layer 3 is not built.**
+**Status: layers 1 and 2 are built. Layer 2 has been seen working in the Mac app: a line holding a token was blacked out before the screenshot left. Its first try failed, because the first read of text by a newly installed app takes about 45 seconds on the test Mac and the engine waited 10; the app now makes that read as it starts. Layer 1 has not run on a real Mac. Layer 3 is not built.**
 
 - Layer 1. `private_apps` under `[privacy]`, password managers by default. The engine gets the list of windows from the desktop and blacks out the private ones in the image before it is prepared for the model; the Mac app also leaves them out of the capture itself. The agent refuses to click into such a window, to type while such an app is in front, and to open one. A desktop that cannot list its windows gets no screenshot sent.
 - Layer 2. `redact_screen`. The Mac app reads the text in its last capture with the Vision framework and the engine blacks out each line that matches one of the secret shapes used for command output. A desktop that says it can read but fails gets no screenshot sent. The command line cannot read text in an image and sends it unread, which `clawdive doctor` says.
