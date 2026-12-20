@@ -256,7 +256,7 @@ The fields are those of `[model]`. Without this section the main model does both
 
 ## Saying the task instead of typing it
 
-In the Mac app, a second shortcut (Control-Option-V, `[app] voice_shortcut`) opens the task window listening. Say the task, look at what was understood, correct it if needed, and press Return. Nothing runs before that Return.
+In the Mac app, a second shortcut (Control-Option-V, `[app] voice_shortcut`) opens the task window listening. Say the task. The recording ends when you pause, or when you press Return; a line under the field shows the step it is at. Then look at what was understood, correct it if needed, and press Return. Nothing runs before that Return.
 
 What turns your speech into text is a job of its own, set under `[voice]`:
 
@@ -268,7 +268,7 @@ on_device_only = true
 ```
 
 - **`apple`** uses macOS's own speech recognition, and the words appear as you speak. With `on_device_only` the recognition happens on the Mac or not at all: for a language macOS cannot recognise on the device it would send the recording to Apple, and ClawDive refuses instead and says so. It works only while Dictation or Siri is switched on (System Settings > Keyboard > Dictation): with both off, macOS recognises no speech for any app, and it does not offer to switch them on when ClawDive asks for speech recognition. The app says so when that is the reason.
-- **`model`** needs neither Siri nor Dictation. It records until you press Return and sends the recording to the transcription model under `[models.voice]`: any service with OpenAI's `audio/transcriptions` endpoint, which includes OpenRouter and the usual local speech servers. The text then appears for you to check, and a second Return runs it.
+- **`model`** needs neither Siri nor Dictation. It records until you pause or press Return and sends the recording to the transcription model under `[models.voice]`: any service with OpenAI's `audio/transcriptions` endpoint, which includes OpenRouter and the usual local speech servers. The text then appears for you to check, and Return runs it.
 
 ```toml
 [models.voice]
