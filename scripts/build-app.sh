@@ -49,7 +49,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key><string>ClawDive</string>
     <key>CFBundleExecutable</key><string>ClawDive</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleShortVersionString</key><string>__VERSION__</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
@@ -60,6 +60,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+# The text above is written as it stands, so the version is put in here.
+sed "s/__VERSION__/$VERSION/" "$APP/Contents/Info.plist" > "$APP/Contents/Info.plist.new"
+mv "$APP/Contents/Info.plist.new" "$APP/Contents/Info.plist"
 
 IDENTITY="${CLAWDIVE_SIGN_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
