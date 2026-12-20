@@ -75,6 +75,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMainMenu()
         buildMenu()
+        // The first read of text on a screen takes most of a minute in a
+        // newly installed app. It is made now, so that a task need not wait.
+        DispatchQueue.global(qos: .utility).async { TextReader.warmUp() }
         layout = KeyMap.currentLayout()
         input = InputDriver(layout: layout)
         composer.onSubmit = { [weak self] task in self?.start(task) }
@@ -523,6 +526,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let capture = ScreenCapture.last else {
                 engine.reply(to: message, ["ok": false, "error": "there is no capture to read"])
                 return
+            }
+            if !TextReader.isWarm {
+                overlay.show(
+                    "Getting ready to check the screen for secrets. The first time after an install this can "
+                        + "take a minute.", for: 60)
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 do {

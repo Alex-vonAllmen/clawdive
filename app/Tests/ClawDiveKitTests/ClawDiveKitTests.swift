@@ -653,6 +653,15 @@ final class ShortcutTextTests: XCTestCase {
         XCTAssertLessThan(first.y + first.h, 180)
     }
 
+    func testTheFirstReadCanBeMadeAheadOfTheFirstTask() throws {
+        // The image it reads is one the reader can read.
+        let sample = try XCTUnwrap(TextReader.sample())
+        let read = try TextReader.lines(in: sample, screenWidth: sample.width, screenHeight: sample.height)
+        XCTAssertTrue(read.map(\.text).joined().contains("READY"), "\(read)")
+        TextReader.warmUp()
+        XCTAssertTrue(TextReader.isWarm)
+    }
+
     // MARK: A spoken task
 
     func testVoiceSettingsComeFromTheEnginesReadyMessage() {
