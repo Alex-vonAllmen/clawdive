@@ -34,7 +34,11 @@ public struct EngineCLI {
 
     /// Runs the engine with `arguments` and waits for it, for at most
     /// `timeout` seconds. Call it off the main thread.
-    public func run(_ arguments: [String], timeout: TimeInterval = 30) -> Output {
+    ///
+    /// `input` is handed to the engine on its standard input. That is how
+    /// a secret reaches it: an argument would show in the list of running
+    /// processes.
+    public func run(_ arguments: [String], input: String? = nil, timeout: TimeInterval = 30) -> Output {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -42,11 +46,17 @@ public struct EngineCLI {
         let (out, err) = (Pipe(), Pipe())
         process.standardOutput = out
         process.standardError = err
-        process.standardInput = FileHandle.nullDevice
+        let typed = input.map { _ in Pipe() }
+        process.standardInput = typed ?? FileHandle.nullDevice
         do {
             try process.run()
         } catch {
             return Output(status: -1, stdout: "", stderr: error.localizedDescription)
+        }
+        if let typed, let input {
+            let writing = typed.fileHandleForWriting
+            try? writing.write(contentsOf: Data(input.utf8))
+            try? writing.close()
         }
         // Both pipes are read as the process writes, so that it never
         // stalls on a full one.
@@ -280,6 +290,28 @@ public enum EnvFile {
             lines.append(line)
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// `text` without the lines that set `name`.
+    public static func removing(_ name: String, from text: String) -> String {
+        let names = [name + "=", "export " + name + "="]
+        let kept = text.split(separator: "\n", omittingEmptySubsequences: false).filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return !names.contains { trimmed.hasPrefix($0) }
+        }
+        return kept.joined(separator: "\n")
+    }
+
+    /// Takes `name` out of the file at `url`, if the file has it. A key
+    /// that has moved to the Keychain must not linger here: this app hands
+    /// the file's values to the engine as variables, and a variable wins
+    /// over the Keychain.
+    public static func remove(_ name: String, from url: URL) throws {
+        guard let before = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let after = removing(name, from: before)
+        if after != before {
+            try after.write(to: url, atomically: false, encoding: .utf8)
+        }
     }
 
     /// Writes `name=value` into the file at `url`, readable by its owner

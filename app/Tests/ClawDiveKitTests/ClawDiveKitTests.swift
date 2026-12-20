@@ -348,6 +348,14 @@ final class SettingsTests: XCTestCase {
         let slow = shell.run(["-c", "sleep 30"], timeout: 1)
         XCTAssertFalse(slow.succeeded)
         XCTAssertEqual(slow.problem, "the engine did not answer in time")
+        // What is handed over on standard input arrives, and the engine
+        // sees the end of it.
+        let cat = EngineCLI(executable: URL(fileURLWithPath: "/bin/cat"), environment: [:])
+        XCTAssertEqual(cat.run([], input: "sk-secret\n").stdout, "sk-secret\n")
+        XCTAssertEqual(cat.run([]).stdout, "")
+        // A key that moved to the Keychain is taken out of the old file.
+        XCTAssertEqual(EnvFile.removing("A_KEY", from: "X=1\nA_KEY=old\nexport A_KEY=older\nA_KEY_2=keep\n"), "X=1\nA_KEY_2=keep\n")
+        XCTAssertEqual(EnvFile.removing("A_KEY", from: "X=1\n"), "X=1\n")
         let missing = EngineCLI(executable: URL(fileURLWithPath: "/nonexistent/engine"), environment: [:]).run([])
         XCTAssertFalse(missing.succeeded)
     }

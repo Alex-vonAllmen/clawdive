@@ -185,10 +185,13 @@ final class SettingsModel: ObservableObject {
                 if name.isEmpty {
                     problem = "this model needs no API key"
                 } else {
-                    do {
-                        try EnvFile.write(name, apiKey, to: envFile)
-                    } catch {
-                        problem = "the API key could not be saved: \(error.localizedDescription)"
+                    // Into the Keychain, through the engine, and out of the
+                    // file an earlier version of this app kept it in.
+                    let stored = cli.run(["key", "set", name], input: apiKey + "\n")
+                    if stored.succeeded {
+                        try? EnvFile.remove(name, from: envFile)
+                    } else {
+                        problem = "the API key could not be saved: \(stored.problem)"
                     }
                 }
             }
@@ -243,8 +246,8 @@ final class SettingsModel: ObservableObject {
         if name.isEmpty {
             return "This service runs on your Mac and needs no key."
         }
-        return "Kept in \(envFile.path) as \(name), readable only by you. Leave empty to keep the key in use, "
-            + "or if you signed in another way."
+        return "Kept in the Keychain as \(name). Leave empty to keep the key in use, or if you signed in "
+            + "another way."
     }
 
     // MARK: Approval on the phone

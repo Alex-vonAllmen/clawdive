@@ -8,16 +8,29 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release -p clawdive
-(cd app && swift build -c release)
+# For a release, the engine is built beforehand for both kinds of Mac and
+# passed in, and the app is built for both as well:
+#   CLAWDIVE_ENGINE_BINARY=build/release/clawdive CLAWDIVE_UNIVERSAL=1 scripts/build-app.sh
+ENGINE="${CLAWDIVE_ENGINE_BINARY:-}"
+if [ -z "$ENGINE" ]; then
+    cargo build --release -p clawdive
+    ENGINE=target/release/clawdive
+fi
+if [ -n "${CLAWDIVE_UNIVERSAL:-}" ]; then
+    (cd app && swift build -c release --arch arm64 --arch x86_64)
+    APP_BINARY=app/.build/apple/Products/Release/ClawDive
+else
+    (cd app && swift build -c release)
+    APP_BINARY=app/.build/release/ClawDive
+fi
 
 APP=build/ClawDive.app
-rm -rf "$APP"
+rm -rf build/ClawDive.app
 mkdir -p "$APP/Contents/MacOS"
-cp app/.build/release/ClawDive "$APP/Contents/MacOS/ClawDive"
+cp "$APP_BINARY" "$APP/Contents/MacOS/ClawDive"
 # Not named "clawdive": the default macOS file system ignores case, so it
 # would collide with the app's own executable.
-cp target/release/clawdive "$APP/Contents/MacOS/clawdive-engine"
+cp "$ENGINE" "$APP/Contents/MacOS/clawdive-engine"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
