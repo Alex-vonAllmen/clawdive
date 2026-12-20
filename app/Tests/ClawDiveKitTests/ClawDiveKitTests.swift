@@ -255,6 +255,23 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(set["privacy.patterns"] as? [String], ["ACC-\\d+"])
     }
 
+    func testTheLimitsOfATaskAreSavedOnlyWhenChanged() throws {
+        let saved = try snapshot()
+        var draft = saved
+        draft.maxSteps = 80
+        draft.maxCost = 1.5
+        let set = try changes(draft.arguments(changingFrom: saved))
+        XCTAssertEqual(set.keys.sorted(), ["agent.max_cost", "agent.max_steps"])
+        XCTAssertEqual((set["agent.max_steps"] as? NSNumber)?.intValue, 80)
+        XCTAssertEqual((set["agent.max_cost"] as? NSNumber)?.doubleValue ?? 0, 1.5, accuracy: 0.0001)
+        // Nonsense is not written: a task has at least one step and no negative cost.
+        draft.maxSteps = 0
+        draft.maxCost = -3
+        let fixed = try changes(draft.arguments(changingFrom: saved))
+        XCTAssertEqual((fixed["agent.max_steps"] as? NSNumber)?.intValue, 1)
+        XCTAssertEqual((fixed["agent.max_cost"] as? NSNumber)?.doubleValue, 0)
+    }
+
     func testPrivacySettingsAreSavedOnlyWhenChanged() throws {
         let saved = try snapshot()
         var draft = saved

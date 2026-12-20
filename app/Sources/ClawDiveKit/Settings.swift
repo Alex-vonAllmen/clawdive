@@ -153,6 +153,9 @@ public struct SettingsSnapshot: Equatable {
     public var commanderModel = ""
 
     public var shortcut = "ctrl+alt+c"
+    /// How far one task may go: steps, and dollars (0 for no limit).
+    public var maxSteps = 40
+    public var maxCost = 0.0
     public var confirm = "risky"
     public var typing = "paste"
 
@@ -234,6 +237,8 @@ public struct SettingsSnapshot: Equatable {
         shortcut = text(section("app"), "shortcut", shortcut)
         let agent = section("agent")
         confirm = text(agent, "confirm", confirm)
+        maxSteps = (agent["max_steps"] as? NSNumber)?.intValue ?? maxSteps
+        maxCost = (agent["max_cost"] as? NSNumber)?.doubleValue ?? maxCost
         typing = text(agent, "typing", typing)
 
         let approval = section("approval")
@@ -293,6 +298,8 @@ public struct SettingsSnapshot: Equatable {
 
         if shortcut != old.shortcut { set["app.shortcut"] = shortcut }
         if confirm != old.confirm { set["agent.confirm"] = confirm }
+        if maxSteps != old.maxSteps { set["agent.max_steps"] = max(maxSteps, 1) }
+        if maxCost != old.maxCost { set["agent.max_cost"] = max(maxCost, 0) }
         if typing != old.typing { set["agent.typing"] = typing }
         // The phone's details before the choice to use it, which needs them.
         if ntfyServer != old.ntfyServer { set["approval.ntfy.server"] = ntfyServer }

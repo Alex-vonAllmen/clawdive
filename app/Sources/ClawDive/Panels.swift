@@ -89,6 +89,13 @@ final class Composer: NSObject, NSTextFieldDelegate {
         field.drawsBackground = false
         field.focusRingType = .none
         field.delegate = self
+        // A task is often longer than one line: the text wraps, and the
+        // window grows downwards with it.
+        field.usesSingleLineMode = false
+        field.lineBreakMode = .byWordWrapping
+        field.maximumNumberOfLines = Self.mostLines
+        field.cell?.wraps = true
+        field.cell?.isScrollable = false
         background.addSubview(field)
 
         // A red dot while the microphone is open.
@@ -108,19 +115,42 @@ final class Composer: NSObject, NSTextFieldDelegate {
         panel.contentView = background
     }
 
-    /// Gives the window its shape: one line for a typed task, and a
+    /// How many lines of a task the window shows before the text scrolls.
+    private static let mostLines = 8
+    private static let oneLine: CGFloat = 32
+
+    /// Gives the window its shape: the field for a typed task, and a
     /// second, smaller line below it for a spoken one.
     private func shape(spoken: Bool) {
         self.spoken = spoken
-        let height: CGFloat = spoken ? 84 : 60
+        caption.isHidden = !spoken
+        fit()
+    }
+
+    /// Makes the window as tall as its text needs, up to a few lines. Its
+    /// top edge stays where it is and it grows downwards, so the first
+    /// line does not move while the user types or speaks.
+    private func fit() {
+        let width = field.frame.width
+        var textHeight = Self.oneLine
+        if !field.stringValue.isEmpty, let font = field.font {
+            let bounds = (field.stringValue as NSString).boundingRect(
+                with: NSSize(width: width - 6, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+            let line = NSLayoutManager().defaultLineHeight(for: font)
+            textHeight = min(max(ceil(bounds.height) + 6, Self.oneLine), ceil(line) * CGFloat(Self.mostLines) + 6)
+        }
+        let below: CGFloat = spoken ? 38 : 14
+        let height = below + textHeight + 14
         var frame = panel.frame
+        guard abs(frame.height - height) > 0.5 || abs(field.frame.height - textHeight) > 0.5
+            || abs(field.frame.minY - below) > 0.5
+        else { return }
         frame.origin.y += frame.height - height
         frame.size.height = height
         panel.setFrame(frame, display: true)
-        let line: CGFloat = spoken ? 38 : 14
-        field.frame = NSRect(x: 20, y: line, width: 570, height: 32)
-        indicator.frame = NSRect(x: 596, y: line + 2, width: 28, height: 28)
-        caption.isHidden = !spoken
+        field.frame = NSRect(x: 20, y: below, width: width, height: textHeight)
+        indicator.frame = NSRect(x: 596, y: below + textHeight - 30, width: 28, height: 28)
     }
 
     /// The caption while the microphone is open, with the time so far.
@@ -168,7 +198,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
             indicator.textColor = .secondaryLabelColor
             caption.stringValue = "Recording ended · writing down what you said…"
         case .review:
-            field.placeholderString = "Nothing was understood. Type the task, or press Esc."
+            field.placeholderString = "Nothing was understood. Type the task."
             indicator.stringValue = "✓"
             indicator.textColor = .systemGreen
             caption.stringValue = "Check the text and correct it if needed · Return runs it · Esc cancels"
@@ -178,6 +208,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     /// Puts dictated text into the field, with the cursor at its end.
     func setText(_ text: String) {
         field.stringValue = text
+        fit()
         field.currentEditor()?.selectedRange = NSRange(location: (text as NSString).length, length: 0)
     }
 
@@ -233,6 +264,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
 
     /// The user's own typing. Text put in by `setText` does not come here.
     func controlTextDidChange(_ notification: Notification) {
+        fit()
         if mode == .listening {
             onEdit?()
         }

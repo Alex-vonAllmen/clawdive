@@ -398,6 +398,13 @@ struct SettingsView: View {
                 hint("The shortcut for a spoken task is voice_shortcut under [app] in the config file "
                     + "(Control-Option-V unless changed).")
             }
+            Section("How far one task may go") {
+                TextField("Steps", value: $model.draft.maxSteps, format: .number)
+                TextField("Cost in dollars", value: $model.draft.maxCost, format: .number.precision(.fractionLength(0...2)))
+                hint("ClawDive keeps trying other ways until a task is done, so these two limits are what ends "
+                    + "one that cannot be done. A cost of 0 sets no limit; the cost of each task is shown when "
+                    + "it ends.")
+            }
             Section {
                 Picker("Ask before acting", selection: $model.draft.confirm) {
                     Text("Before actions that send, delete or run commands").tag("risky")
