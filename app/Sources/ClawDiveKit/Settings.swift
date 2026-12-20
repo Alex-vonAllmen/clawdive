@@ -99,6 +99,44 @@ public struct ModelPreset: Equatable, Identifiable {
     public var id: String { name }
 }
 
+/// A place that turns a recording of speech into text, with what it takes
+/// to reach it. Any server with OpenAI's `audio/transcriptions` endpoint
+/// works; these are the ones the settings window offers by name.
+public struct VoiceService: Equatable, Identifiable {
+    public let name: String
+    public let title: String
+    /// The API root, as `[models.voice] base_url` has it.
+    public let server: String
+    /// A model that is known to transcribe there.
+    public let model: String
+    /// The name its API key is kept under, or empty if it needs none.
+    public let keyEnv: String
+
+    public var id: String { name }
+
+    public static let all = [
+        VoiceService(
+            name: "ollama", title: "Ollama, on this Mac", server: "http://localhost:11434/v1",
+            model: "lfm3-audio:2b", keyEnv: ""),
+        VoiceService(
+            name: "openrouter", title: "OpenRouter", server: "https://openrouter.ai/api/v1",
+            model: "openai/gpt-4o-mini-transcribe", keyEnv: "OPENROUTER_API_KEY"),
+        VoiceService(
+            name: "openai", title: "OpenAI", server: "https://api.openai.com/v1",
+            model: "gpt-4o-mini-transcribe", keyEnv: "OPENAI_API_KEY"),
+    ]
+
+    /// The service at `server`, if it is one of the named ones.
+    public static func at(_ server: String) -> VoiceService? {
+        func plain(_ address: String) -> String {
+            var address = address.trimmingCharacters(in: .whitespaces).lowercased()
+            while address.hasSuffix("/") { address.removeLast() }
+            return address.replacingOccurrences(of: "://127.0.0.1:", with: "://localhost:")
+        }
+        return all.first { plain($0.server) == plain(server) }
+    }
+}
+
 /// The settings the window shows, as read from `clawdive config --json`.
 public struct SettingsSnapshot: Equatable {
     public var file = ""
@@ -138,6 +176,30 @@ public struct SettingsSnapshot: Equatable {
     public var voiceOnDeviceOnly = true
     /// Whether the config names a model for voice.
     public var hasVoiceModel = false
+    /// The voice model, `[models.voice]`: where it is served, what it is
+    /// called there, and the name its key is kept under (empty for none).
+    public var voiceServer = ""
+    public var voiceModel = ""
+    public var voiceKeyEnv = ""
+
+    /// The named service the voice model is served by, or empty.
+    public var voiceService: String {
+        VoiceService.at(voiceServer)?.name ?? ""
+    }
+
+    /// Fills in what a newly chosen voice service brings with it. A model
+    /// name the user typed is kept unless it belonged to the service left.
+    public mutating func chooseVoiceService(_ name: String) {
+        guard let chosen = VoiceService.all.first(where: { $0.name == name }), chosen.name != voiceService else {
+            return
+        }
+        let left = VoiceService.at(voiceServer)
+        if voiceModel.isEmpty || voiceModel == left?.model || left == nil {
+            voiceModel = chosen.model
+        }
+        voiceServer = chosen.server
+        voiceKeyEnv = chosen.keyEnv
+    }
 
     public init() {}
 
@@ -191,7 +253,12 @@ public struct SettingsSnapshot: Equatable {
         voiceEngine = text(voice, "engine", voiceEngine)
         voiceLanguage = text(voice, "language")
         voiceOnDeviceOnly = (voice["on_device_only"] as? NSNumber)?.boolValue ?? voiceOnDeviceOnly
-        hasVoiceModel = section("models")["voice"] is JSONObject
+        if let model = section("models")["voice"] as? JSONObject {
+            hasVoiceModel = true
+            voiceServer = text(model, "base_url")
+            voiceModel = text(model, "model")
+            voiceKeyEnv = text(model, "api_key_env")
+        }
     }
 
     /// The preset with this name.
@@ -236,6 +303,17 @@ public struct SettingsSnapshot: Equatable {
         if patterns != old.patterns { set["privacy.patterns"] = patterns }
         if privateApps != old.privateApps { set["privacy.private_apps"] = privateApps }
         if redactScreen != old.redactScreen { set["privacy.redact_screen"] = redactScreen }
+        // The voice model before the choice to use it, which needs it. A
+        // half-filled one is left out, and the engine then says what is missing.
+        let voiceModelChanged = voiceServer != old.voiceServer || voiceModel != old.voiceModel
+            || voiceKeyEnv != old.voiceKeyEnv
+        let (server, name) = (voiceServer.trimmingCharacters(in: .whitespaces), voiceModel.trimmingCharacters(in: .whitespaces))
+        if voiceModelChanged, !server.isEmpty, !name.isEmpty {
+            if !old.hasVoiceModel { set["models.voice.provider"] = "openai" }
+            set["models.voice.base_url"] = server
+            set["models.voice.model"] = name
+            set["models.voice.api_key_env"] = voiceKeyEnv.trimmingCharacters(in: .whitespaces)
+        }
         if voiceEngine != old.voiceEngine { set["voice.engine"] = voiceEngine }
         if voiceLanguage != old.voiceLanguage { set["voice.language"] = voiceLanguage }
         if voiceOnDeviceOnly != old.voiceOnDeviceOnly { set["voice.on_device_only"] = voiceOnDeviceOnly }

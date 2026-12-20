@@ -281,6 +281,64 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(set["voice.language"] as? String, "")
     }
 
+    func testAVoiceModelIsChosenByServiceAndSavedWithTheChoiceToUseIt() throws {
+        let saved = try snapshot()
+        XCTAssertEqual(saved.voiceService, "")
+        var draft = saved
+        draft.voiceEngine = "model"
+        draft.chooseVoiceService("ollama")
+        XCTAssertEqual(draft.voiceServer, "http://localhost:11434/v1")
+        XCTAssertEqual(draft.voiceModel, "lfm3-audio:2b")
+        XCTAssertEqual(draft.voiceKeyEnv, "")
+        XCTAssertEqual(draft.voiceService, "ollama")
+        var set = try changes(draft.arguments(changingFrom: saved))
+        XCTAssertEqual(set["voice.engine"] as? String, "model")
+        XCTAssertEqual(set["models.voice.provider"] as? String, "openai")
+        XCTAssertEqual(set["models.voice.base_url"] as? String, "http://localhost:11434/v1")
+        XCTAssertEqual(set["models.voice.model"] as? String, "lfm3-audio:2b")
+        XCTAssertEqual(set["models.voice.api_key_env"] as? String, "")
+
+        // Another service brings its own model and key name; a model the
+        // user typed is kept.
+        draft.chooseVoiceService("openrouter")
+        XCTAssertEqual(draft.voiceModel, "openai/gpt-4o-mini-transcribe")
+        XCTAssertEqual(draft.voiceKeyEnv, "OPENROUTER_API_KEY")
+        draft.voiceModel = "openai/whisper-large-v3-turbo"
+        draft.chooseVoiceService("openai")
+        XCTAssertEqual(draft.voiceModel, "openai/whisper-large-v3-turbo")
+        XCTAssertEqual(draft.voiceServer, "https://api.openai.com/v1")
+
+        // The same server written another way is still recognised.
+        XCTAssertEqual(VoiceService.at("http://127.0.0.1:11434/v1/")?.name, "ollama")
+        XCTAssertNil(VoiceService.at("http://speech.local:8000/v1"))
+
+        // A half-filled model is not sent: the engine then says what is missing.
+        var half = saved
+        half.voiceEngine = "model"
+        half.voiceServer = "http://speech.local:8000/v1"
+        set = try changes(half.arguments(changingFrom: saved))
+        XCTAssertEqual(set.keys.sorted(), ["voice.engine"])
+
+        // An existing voice model is read, and only what changed is written.
+        var whole = try XCTUnwrap(Wire.decode(described.replacingOccurrences(of: "\n", with: " ")))
+        var config = try XCTUnwrap(whole["config"] as? JSONObject)
+        var models = config["models"] as? JSONObject ?? [:]
+        models["voice"] = [
+            "base_url": "https://openrouter.ai/api/v1", "model": "openai/gpt-4o-mini-transcribe",
+            "api_key_env": "OPENROUTER_API_KEY",
+        ] as JSONObject
+        config["models"] = models
+        whole["config"] = config
+        let existing = try XCTUnwrap(SettingsSnapshot(json: whole))
+        XCTAssertTrue(existing.hasVoiceModel)
+        XCTAssertEqual(existing.voiceService, "openrouter")
+        var edited = existing
+        edited.voiceModel = "mistralai/voxtral-mini-transcribe"
+        set = try changes(edited.arguments(changingFrom: existing))
+        XCTAssertEqual(set["models.voice.model"] as? String, "mistralai/voxtral-mini-transcribe")
+        XCTAssertNil(set["models.voice.provider"])
+    }
+
     func testAModelIsChangedByPresetAndACommanderIsAddedAndRemoved() throws {
         let saved = try snapshot()
         var draft = saved

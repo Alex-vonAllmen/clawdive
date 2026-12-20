@@ -23,6 +23,8 @@ final class SettingsModel: ObservableObject {
     @Published var privateAppsText = ""
     /// A new API key. Never read back from the file, only written to it.
     @Published var apiKey = ""
+    /// A key for the voice model, typed and not yet saved.
+    @Published var voiceApiKey = ""
     @Published var message = ""
     @Published var failed = false
     @Published var busy = false
@@ -63,7 +65,8 @@ final class SettingsModel: ObservableObject {
     }
 
     var changed: Bool {
-        draft != saved || tools != savedTools || !apiKey.isEmpty || typedPatterns != saved.patterns
+        draft != saved || tools != savedTools || !apiKey.isEmpty || !voiceApiKey.isEmpty
+            || typedPatterns != saved.patterns
             || typedPrivateApps != saved.privateApps
     }
 
@@ -98,6 +101,7 @@ final class SettingsModel: ObservableObject {
                 self.patternsText = snapshot.patterns.joined(separator: "\n")
                 self.privateAppsText = snapshot.privateApps.joined(separator: "\n")
                 self.apiKey = ""
+                self.voiceApiKey = ""
                 if let problem = snapshot.problem {
                     self.note("These settings cannot be used yet: \(problem)", failed: true)
                 } else if !keepingMessage {
@@ -160,6 +164,7 @@ final class SettingsModel: ObservableObject {
         patternsText = saved.patterns.joined(separator: "\n")
         privateAppsText = saved.privateApps.joined(separator: "\n")
         apiKey = ""
+        voiceApiKey = ""
         note("")
     }
 
@@ -175,6 +180,7 @@ final class SettingsModel: ObservableObject {
         draft.privateApps = typedPrivateApps
         let (draft, saved, tools, savedTools, apiKey, envFile) =
             (self.draft, self.saved, self.tools, self.savedTools, self.apiKey, self.envFile)
+        let voiceApiKey = self.voiceApiKey
         busy = true
         note("Saving…")
         DispatchQueue.global(qos: .userInitiated).async {
@@ -192,6 +198,17 @@ final class SettingsModel: ObservableObject {
                         try? EnvFile.remove(name, from: envFile)
                     } else {
                         problem = "the API key could not be saved: \(stored.problem)"
+                    }
+                }
+            }
+            if problem == nil, !voiceApiKey.isEmpty {
+                let name = draft.voiceKeyEnv.trimmingCharacters(in: .whitespaces)
+                if name.isEmpty {
+                    problem = "this voice service needs no API key"
+                } else {
+                    let stored = cli.run(["key", "set", name], input: voiceApiKey + "\n")
+                    if !stored.succeeded {
+                        problem = "the voice model's API key could not be saved: \(stored.problem)"
                     }
                 }
             }
@@ -238,6 +255,21 @@ final class SettingsModel: ObservableObject {
         if draft.commanderEnabled, draft.commanderPreset.isEmpty {
             draft.commanderPreset = draft.modelPreset.isEmpty ? "anthropic" : draft.modelPreset
         }
+    }
+
+    /// The hint under the voice model's fields.
+    var voiceModelHint: String {
+        let said = "You speak, press Return, and the text is shown for you to check; a second Return runs it."
+        guard let service = VoiceService.at(draft.voiceServer) else {
+            return "Any server with OpenAI's audio/transcriptions endpoint works. " + said
+        }
+        if service.keyEnv.isEmpty {
+            let model = draft.voiceModel.isEmpty ? service.model : draft.voiceModel
+            return "The recording stays on this Mac and no key is needed. Ollama has to be running, and the "
+                + "model fetched once with: ollama pull \(model). " + said
+        }
+        return "The recording is sent to \(service.title). Its key is kept in the Keychain as \(service.keyEnv); "
+            + "leave the field empty to keep the one in use. " + said
     }
 
     /// The hint under the API key field.
@@ -355,7 +387,7 @@ struct SettingsView: View {
             Section("Saying a task instead of typing it") {
                 Picker("Speech becomes text", selection: $model.draft.voiceEngine) {
                     Text("On this Mac, by macOS").tag("apple")
-                    Text("By the voice model in the config file").tag("model")
+                    Text("By a voice model").tag("model")
                 }
                 TextField("Language", text: $model.draft.voiceLanguage, prompt: Text("the Mac's own, or de-CH, en-GB…"))
                 if model.draft.voiceEngine == "apple" {
@@ -363,11 +395,23 @@ struct SettingsView: View {
                     hint("With this on, a language that macOS cannot recognise on the Mac itself is refused "
                         + "rather than sent to Apple's servers. The words appear as you speak; Return runs the task.")
                 } else {
-                    hint(model.draft.hasVoiceModel
-                        ? "The recording goes to the model under [models.voice] in the config file. The text is "
-                            + "shown for you to check, and a second Return runs it."
-                        : "This needs a [models.voice] section in the config file, naming a transcription model. "
-                            + "Without one the change is not saved.")
+                    Picker("Service", selection: Binding(
+                        get: { model.draft.voiceService },
+                        set: { model.draft.chooseVoiceService($0) }
+                    )) {
+                        if model.draft.voiceService.isEmpty {
+                            Text(model.draft.voiceServer.isEmpty ? "Choose one" : "Another server").tag("")
+                        }
+                        ForEach(VoiceService.all) { service in
+                            Text(service.title).tag(service.name)
+                        }
+                    }
+                    TextField("Server", text: $model.draft.voiceServer, prompt: Text("its address, ending in /v1"))
+                    TextField("Model", text: $model.draft.voiceModel, prompt: Text("its name, as the server spells it"))
+                    if !model.draft.voiceKeyEnv.isEmpty {
+                        SecureField("API key", text: $model.voiceApiKey, prompt: Text("leave empty to keep the one in use"))
+                    }
+                    hint(model.voiceModelHint)
                 }
                 hint("The shortcut for a spoken task is voice_shortcut under [app] in the config file "
                     + "(Control-Option-V unless changed).")
