@@ -12,10 +12,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let stateItem = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
     private let newTaskItem = NSMenuItem(title: "New Task…", action: #selector(showComposer), keyEquivalent: "")
+    private let spokenTaskItem = NSMenuItem(
+        title: "New Spoken Task…", action: #selector(showVoiceComposer), keyEquivalent: "")
     private let stopItem = NSMenuItem(title: "Stop Task", action: #selector(stopTask), keyEquivalent: "")
     private let composer = Composer()
     private let overlay = StatusOverlay()
     private var hotKey: HotKey?
+    private var voiceHotKey: HotKey?
+    /// How a spoken task becomes text, as the engine reports it.
+    private var voice = VoiceSettings()
+    /// The microphone session of the task being spoken, if one is.
+    private var dictation: Dictation?
     /// The shortcut that opens the task window. The engine reports the
     /// user's choice from the config file once it has started.
     private var shortcut = Shortcut.standard
@@ -62,6 +69,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         layout = KeyMap.currentLayout()
         input = InputDriver(layout: layout)
         composer.onSubmit = { [weak self] task in self?.start(task) }
+        composer.onStopListening = { [weak self] in self?.finishListening(run: true) }
+        composer.onEdit = { [weak self] in self?.typedWhileListening() }
+        composer.onCancel = { [weak self] in
+            self?.dictation?.cancel()
+            self?.dictation = nil
+        }
 
         // The standard shortcut opens the task window from anywhere until
         // the engine reports the one in the config file.
@@ -151,6 +164,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         newTaskItem.target = self
         menu.addItem(newTaskItem)
+        spokenTaskItem.target = self
+        menu.addItem(spokenTaskItem)
         stopItem.target = self
         stopItem.isEnabled = false
         menu.addItem(stopItem)
@@ -181,6 +196,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         newTaskItem.title = hotKey == nil
             ? "New Task…  (\(shortcut.label) could not be registered)"
             : "New Task…  \(shortcut.label)"
+    }
+
+    /// Registers the shortcut for a spoken task, or none.
+    private func registerVoice(_ shortcut: Shortcut?) {
+        voiceHotKey = nil
+        guard let shortcut else {
+            spokenTaskItem.title = "New Spoken Task…"
+            return
+        }
+        voiceHotKey = HotKey(id: 2, keyCode: shortcut.keyCode, modifiers: shortcut.modifiers) { [weak self] in
+            self?.toggleVoiceComposer()
+        }
+        spokenTaskItem.title = voiceHotKey == nil
+            ? "New Spoken Task…  (\(shortcut.label) could not be registered)"
+            : "New Spoken Task…  \(shortcut.label)"
     }
 
     // MARK: Permissions
@@ -368,6 +398,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     newTaskItem.title = "New Task…  \(shortcut.label) (the configured shortcut cannot be used)"
                 }
             }
+            // A spoken task: its shortcut, and what turns speech into text.
+            voice = VoiceSettings(wire: message["voice"] as? JSONObject)
+            registerVoice((message["voice_shortcut"] as? JSONObject).flatMap { Shortcut(wire: $0, layout: layout) })
 
         case "fatal":
             let error = message["error"] as? String ?? "unknown error"
@@ -519,9 +552,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggleComposer() {
         if composer.isVisible {
+            dictation?.cancel()
+            dictation = nil
             composer.hide()
         } else {
             composer.show()
+        }
+    }
+
+    // MARK: A spoken task
+
+    @objc private func showVoiceComposer() {
+        dictation?.cancel()
+        composer.show(listening: true)
+        let session = Dictation(settings: voice)
+        dictation = session
+        session.onText = { [weak self] text in
+            guard let self, self.dictation === session else { return }
+            self.composer.setText(text)
+        }
+        session.onEnded = { [weak self] problem in
+            guard let self, self.dictation === session else { return }
+            if let problem {
+                // Recognition gave up. What was understood stays to be edited.
+                session.cancel()
+                self.dictation = nil
+                self.composer.setMode(.typing)
+                self.overlay.show(problem.localizedDescription, for: 8)
+            } else {
+                // The longest time is over: as if the user had stopped it.
+                self.finishListening(run: false)
+            }
+        }
+        session.start { [weak self] problem in
+            guard let self, self.dictation === session, let problem else { return }
+            self.dictation = nil
+            self.composer.setMode(.typing)
+            self.overlay.show(problem.localizedDescription, for: 10)
+        }
+    }
+
+    /// The user began to type while the window was listening. With macOS's
+    /// recognition the words so far stay and listening ends. With a model
+    /// nothing has been written down yet, and writing it down now would
+    /// replace what the user is typing, so the recording is dropped.
+    private func typedWhileListening() {
+        if voice.engine == .model {
+            dictation?.cancel()
+            dictation = nil
+            composer.setMode(.typing)
+        } else {
+            finishListening(run: false)
+        }
+    }
+
+    /// The voice shortcut opens the window listening. Pressed again while it
+    /// listens, it ends the listening as Return does.
+    private func toggleVoiceComposer() {
+        if composer.isVisible, composer.mode == .listening {
+            finishListening(run: true)
+        } else {
+            showVoiceComposer()
+        }
+    }
+
+    /// Ends the listening. With macOS's recognition the words are already
+    /// in the window, which the user has been watching, and `run` starts
+    /// the task. With a model the recording is turned into text first and
+    /// shown: that text has not been seen yet, so it never runs unseen.
+    private func finishListening(run: Bool) {
+        guard let session = dictation else { return }
+        dictation = nil
+        let recording = session.stop()
+        guard voice.engine == .model else {
+            composer.setMode(.typing)
+            let task = composer.text
+            if run, !task.isEmpty {
+                composer.hide()
+                start(task)
+            }
+            return
+        }
+        guard let recording, let cli = engineCLI() else {
+            composer.setMode(.typing)
+            overlay.show(recording == nil ? "Nothing was recorded." : "The engine was not found.", for: 5)
+            return
+        }
+        composer.setMode(.transcribing)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("clawdive-\(UUID().uuidString).wav")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var result = EngineCLI.Output(status: -1, stdout: "", stderr: "the recording could not be saved")
+            if (try? recording.write(to: file, options: .atomic)) != nil {
+                result = cli.run(["transcribe", file.path], timeout: 90)
+                try? FileManager.default.removeItem(at: file)
+            }
+            DispatchQueue.main.async {
+                guard self.composer.isVisible, self.composer.mode == .transcribing else { return }
+                self.composer.setMode(.typing)
+                if result.succeeded {
+                    self.composer.setText(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+                } else {
+                    self.overlay.show("What you said could not be written down: \(result.problem)", for: 10)
+                }
+            }
         }
     }
 

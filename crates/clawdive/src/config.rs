@@ -364,28 +364,45 @@ pub struct AppConfig {
     /// The keyboard shortcut that opens the task window from any app, in
     /// the form the `key` action takes, such as `ctrl+alt+c`.
     pub shortcut: String,
+    /// The shortcut that opens the task window listening, for a task that
+    /// is spoken instead of typed. Empty for none.
+    pub voice_shortcut: String,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        AppConfig { shortcut: "ctrl+alt+c".into() }
+        AppConfig { shortcut: "ctrl+alt+c".into(), voice_shortcut: "ctrl+alt+v".into() }
     }
 }
 
 /// Checks a shortcut for the app's task window.
 pub fn check_shortcut(shortcut: &str) -> Result<()> {
+    check_app_shortcut("app.shortcut", shortcut)
+}
+
+/// Checks one of the app's system-wide shortcuts, named `setting`.
+pub fn check_app_shortcut(setting: &str, shortcut: &str) -> Result<()> {
     let combo = clawdive_core::keys::KeyCombo::parse(shortcut)
-        .map_err(|error| anyhow::anyhow!("app.shortcut {shortcut:?} is not a key combination: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("{setting} {shortcut:?} is not a key combination: {error}"))?;
     let held = combo.modifiers;
     if held.function {
-        bail!("app.shortcut cannot use fn: macOS does not offer it for system-wide shortcuts");
+        bail!("{setting} cannot use fn: macOS does not offer it for system-wide shortcuts");
     }
     // A bare key, or one with Shift alone, would be taken away from typing
     // in every app.
     if !(held.cmd || held.ctrl || held.alt) {
-        bail!("app.shortcut {shortcut:?} needs ctrl, alt or cmd, or it would swallow an ordinary key");
+        bail!("{setting} {shortcut:?} needs ctrl, alt or cmd, or it would swallow an ordinary key");
     }
     Ok(())
+}
+
+/// Whether `language` has the form of a locale: `de`, `de-CH`, `zh-Hant-TW`.
+pub fn is_locale(language: &str) -> bool {
+    let mut parts = language.split(['-', '_']);
+    let primary = parts.next().unwrap_or_default();
+    (2..=3).contains(&primary.len())
+        && primary.chars().all(|c| c.is_ascii_alphabetic())
+        && parts.all(|part| (1..=8).contains(&part.len()) && part.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
 /// How other agents reach the MCP server (`clawdive mcp`).
@@ -467,6 +484,41 @@ pub struct ModelsConfig {
     /// The commander: decides whether command-line tools can do the task,
     /// and runs them. It needs no vision, so a small fast model suits it.
     pub commander: Option<ModelConfig>,
+    /// The voice model: turns a dictated task into text, when `[voice]`
+    /// says `engine = "model"`. Only `base_url`, `model`, `api_key_env`
+    /// and `timeout_secs` are used.
+    pub voice: Option<ModelConfig>,
+}
+
+/// What turns a dictated task into text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceEngine {
+    /// macOS's own speech recognition, in the Mac app.
+    Apple,
+    /// The transcription model under `[models.voice]`.
+    Model,
+}
+
+/// Dictating a task instead of typing it. Used by the Mac app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct VoiceConfig {
+    /// What turns speech into text.
+    pub engine: VoiceEngine,
+    /// The language spoken, as a locale such as `de-CH`. Empty for the
+    /// Mac's own language.
+    pub language: String,
+    /// With `engine = "apple"`: only recognise speech on this Mac, and
+    /// refuse where macOS would send the recording to Apple's servers
+    /// because it has no on-device recognition for the language.
+    pub on_device_only: bool,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        VoiceConfig { engine: VoiceEngine::Apple, language: String::new(), on_device_only: true }
+    }
 }
 
 /// What is kept on the Mac.
@@ -542,6 +594,8 @@ pub struct Config {
     pub tools: std::collections::BTreeMap<String, ToolConfig>,
     /// What is kept on the Mac.
     pub privacy: PrivacyConfig,
+    /// Dictating a task.
+    pub voice: VoiceConfig,
 }
 
 /// A named starting point for [`ModelConfig`].
@@ -694,6 +748,26 @@ impl Config {
             bail!("agent.max_steps must be at least 1");
         }
         check_shortcut(&self.app.shortcut)?;
+        if !self.app.voice_shortcut.is_empty() {
+            check_app_shortcut("app.voice_shortcut", &self.app.voice_shortcut)?;
+            let same = clawdive_core::keys::KeyCombo::parse(&self.app.voice_shortcut).ok()
+                == clawdive_core::keys::KeyCombo::parse(&self.app.shortcut).ok();
+            if same {
+                bail!("app.voice_shortcut and app.shortcut are the same keys; each needs its own");
+            }
+        }
+        if !self.voice.language.is_empty() && !is_locale(&self.voice.language) {
+            bail!("voice.language {:?} is not a locale such as \"de-CH\" or \"en\"", self.voice.language);
+        }
+        match (&self.voice.engine, &self.models.voice) {
+            (VoiceEngine::Model, None) => {
+                bail!("voice.engine = \"model\" needs a [models.voice] section with base_url and model");
+            }
+            (_, Some(voice)) if voice.base_url.trim().is_empty() || voice.model.trim().is_empty() => {
+                bail!("[models.voice] needs base_url and model");
+            }
+            _ => {}
+        }
         for (name, tool) in &self.tools {
             let plain = !name.is_empty()
                 && name.len() <= 64
@@ -895,6 +969,30 @@ audit_log = ""
 # ctrl, alt (Option), cmd and shift; it needs ctrl, alt or cmd. Examples:
 # "ctrl+alt+c", "cmd+shift+space", "ctrl+alt+f5". Restart the app after a change.
 shortcut = "ctrl+alt+c"
+# The same window, opened listening: say the task instead of typing it, look
+# at what was understood, press Return. "" for none.
+voice_shortcut = "ctrl+alt+v"
+
+# Dictating a task in the Mac app. "apple" uses macOS's own speech
+# recognition. With on_device_only it is done on this Mac or not at all:
+# where macOS has no on-device recognition for the language, it would send
+# the recording to Apple, and ClawDive then refuses instead. "model" sends
+# the recording to the transcription model under [models.voice].
+[voice]
+engine = "apple"
+# The language spoken, such as "de-CH". Empty for the Mac's own language.
+language = ""
+on_device_only = true
+
+# The voice model, for engine = "model": any service with OpenAI's
+# audio/transcriptions endpoint, OpenRouter and local speech servers among
+# them. The recording of what you said goes there.
+#
+# [models.voice]
+# provider = "openai"
+# base_url = "https://api.openai.com/v1"
+# model = "whisper-1"
+# api_key_env = "OPENAI_API_KEY"
 
 # Other agents can hand ClawDive tasks through its MCP server, in two ways.
 # An agent that runs on this Mac launches `clawdive mcp` itself; nothing below

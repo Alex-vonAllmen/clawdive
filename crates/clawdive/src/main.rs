@@ -106,6 +106,15 @@ enum Command {
         #[command(subcommand)]
         command: ApprovalCommand,
     },
+    /// Turn a recording of speech into text with the model under
+    /// `[models.voice]`, and print the text. The Mac app uses this for a
+    /// dictated task when `[voice] engine = "model"`.
+    Transcribe {
+        /// The recording: wav, m4a, mp3, flac, ogg or webm.
+        file: PathBuf,
+        #[command(flatten)]
+        settings: Settings,
+    },
     /// Keep API keys in the macOS Keychain, where ClawDive finds them
     /// without a terminal having to set them.
     Key {
@@ -937,6 +946,15 @@ fn report_permissions() {
 #[cfg(not(target_os = "macos"))]
 fn report_permissions() {}
 
+fn command_transcribe(file: &std::path::Path, settings: &Settings) -> Result<ExitCode> {
+    let config = settings.resolve()?;
+    config.validate()?;
+    let audio = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let name = file.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    println!("{}", clawdive::voice::transcribe(&config, &audio, name)?);
+    Ok(ExitCode::SUCCESS)
+}
+
 fn command_approval(command: &ApprovalCommand) -> Result<ExitCode> {
     match command {
         ApprovalCommand::NewTopic => {
@@ -1448,6 +1466,7 @@ fn main() -> ExitCode {
         }
         Command::Approval { command } => command_approval(command),
         Command::Key { command } => command_key(command),
+        Command::Transcribe { file, settings } => command_transcribe(file, settings),
         Command::Service { command } => command_service(command),
         Command::Doctor { settings } => command_doctor(settings),
         Command::Init { preset, path, force } => command_init(*preset, path.clone(), *force),

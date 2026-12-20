@@ -36,3 +36,4 @@ pub mod service;
 pub mod settings;
 pub mod settle;
 pub mod ui;
+pub mod voice;

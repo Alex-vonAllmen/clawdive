@@ -32,7 +32,7 @@ What has been confirmed, and how:
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
 | Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
-| Everything else | 322 tests on Linux and macOS in CI |
+| Everything else | 326 tests on Linux and macOS in CI |
 
 The one full measurement so far, a ten-step task in Notes with Claude Opus 5.5:
 
@@ -83,7 +83,7 @@ Across these runs the first decision took 1.2 to 2.6 seconds with the small mode
 | Commander | text only, fast | built; `[models.commander]`, else the main model |
 | Operator | vision | built; `[model]` |
 | Privacy check | runs on the Mac | layers 1 and 2 built without a model (app list, text shapes); the local model of layer 3 is not. See "Keeping sensitive data on the Mac" |
-| Voice | speech to text for dictated tasks, and speech back if replies are spoken | not built; belongs with the app's voice input |
+| Voice | speech to text for dictated tasks, and speech back if replies are spoken | speech to text built: macOS's own recognition, kept on the device, or a transcription model under `[models.voice]`. Spoken replies are not built |
 
 ### Still open
 
@@ -297,7 +297,6 @@ An approval prompt can go to the user's phone through ntfy, alone or alongside t
 A first version exists (see the decision below) with the shortcut and the text window. Still open:
 
 - It has had one hands-on session (a browser task that ended in a posted comment, with two approval dialogs). Stopping with Escape, a shortcut set in the config file, and a prompt withdrawn after an answer from the phone are untried.
-- Voice input is not started.
 - A settings window and a menu-bar icon exist, and have not been seen on a Mac: they compile and their logic is unit-tested, but layout, wording and behaviour are untried. The window asks the engine for the settings and hands changes back to it, so it never parses the config file itself.
 - The shortcut is set by clicking it and pressing the keys, and shown the way a Mac writes it (⌃⌥C). Any key that produces a character on the keyboard in use can be recorded, punctuation included, as can the named keys (Space, Return, arrows, function keys and the like).
 - An API key entered in the window goes into a plain file readable only by the user, as before. The Keychain is the right place.
@@ -305,6 +304,8 @@ A first version exists (see the decision below) with the shortcut and the text w
 - API keys are read from a plain file, `~/.config/clawdive/env`. They belong in the Keychain.
 - The app is signed ad hoc, so macOS asks for its permissions again after every rebuild. A stable signing identity and a notarised release would fix that.
 - There is no settings window; configuration is the same file the command line uses.
+
+**Voice input** is built and has not run on a real Mac: a second shortcut opens the task window listening, the text appears for the user to check, and Return runs it. Still open there: how well macOS's on-device recognition does with app names and mixed languages; whether pressing Return is the right end of a spoken task or a pause should end it; a recording is at most two minutes; and there are no spoken replies.
 
 ### A separate agent pointer
 

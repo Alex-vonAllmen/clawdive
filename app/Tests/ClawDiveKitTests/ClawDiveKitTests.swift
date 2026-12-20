@@ -205,7 +205,8 @@ final class SettingsTests: XCTestCase {
                     "app": {"shortcut": "ctrl+alt+c"},
                     "agent": {"confirm": "risky", "typing": "paste"},
                     "approval": {"ask": "screen", "timeout_secs": 300, "ntfy": {"server": "https://ntfy.sh", "topic": ""}},
-                    "privacy": {"redact": true, "patterns": [], "private_apps": ["1Password", "Passwords"], "redact_screen": true}}}
+                    "privacy": {"redact": true, "patterns": [], "private_apps": ["1Password", "Passwords"], "redact_screen": true},
+                    "voice": {"engine": "apple", "language": "de-CH", "on_device_only": true}}}
         """#
 
     private func snapshot() throws -> SettingsSnapshot {
@@ -263,6 +264,21 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(set.keys.sorted(), ["privacy.private_apps", "privacy.redact_screen"])
         XCTAssertEqual(set["privacy.private_apps"] as? [String], ["1Password", "Passwords", "Signal"])
         XCTAssertEqual(set["privacy.redact_screen"] as? Bool, false)
+    }
+
+    func testVoiceSettingsAreReadAndSavedOnlyWhenChanged() throws {
+        let saved = try snapshot()
+        XCTAssertEqual(saved.voiceEngine, "apple")
+        XCTAssertEqual(saved.voiceLanguage, "de-CH")
+        XCTAssertTrue(saved.voiceOnDeviceOnly)
+        XCTAssertFalse(saved.hasVoiceModel)
+        var draft = saved
+        draft.voiceEngine = "model"
+        draft.voiceLanguage = ""
+        let set = try changes(draft.arguments(changingFrom: saved))
+        XCTAssertEqual(set.keys.sorted(), ["voice.engine", "voice.language"])
+        XCTAssertEqual(set["voice.engine"] as? String, "model")
+        XCTAssertEqual(set["voice.language"] as? String, "")
     }
 
     func testAModelIsChangedByPresetAndACommanderIsAddedAndRemoved() throws {
@@ -577,5 +593,52 @@ final class ShortcutTextTests: XCTestCase {
         XCTAssertLessThan(first.x, 80)
         XCTAssertGreaterThan(first.y, 20)
         XCTAssertLessThan(first.y + first.h, 180)
+    }
+
+    // MARK: A spoken task
+
+    func testVoiceSettingsComeFromTheEnginesReadyMessage() {
+        let model = VoiceSettings(wire: ["engine": "model", "language": " de-CH ", "on_device_only": false])
+        XCTAssertEqual(model.engine, .model)
+        XCTAssertEqual(model.language, "de-CH")
+        XCTAssertFalse(model.onDeviceOnly)
+        XCTAssertEqual(model.locale.identifier, "de-CH")
+        // Anything missing or unknown keeps the careful default: on this
+        // Mac, and nothing sent to Apple.
+        for wire in [nil, [:], ["engine": "telepathy"]] as [JSONObject?] {
+            let settings = VoiceSettings(wire: wire)
+            XCTAssertEqual(settings.engine, .apple)
+            XCTAssertEqual(settings.language, "")
+            XCTAssertTrue(settings.onDeviceOnly)
+        }
+    }
+
+    func testARecordingIsWrittenAsAWavFile() {
+        let wav = Wav.encode([0, 1, -1, 0.5, 2, -2], sampleRate: 48000)
+        XCTAssertEqual(wav.count, 44 + 12)
+        XCTAssertEqual(String(decoding: wav[0..<4], as: UTF8.self), "RIFF")
+        XCTAssertEqual(String(decoding: wav[8..<16], as: UTF8.self), "WAVEfmt ")
+        XCTAssertEqual(String(decoding: wav[36..<40], as: UTF8.self), "data")
+        func number(_ range: Range<Int>) -> Int {
+            wav[range].reversed().reduce(0) { $0 << 8 | Int($1) }
+        }
+        XCTAssertEqual(number(4..<8), 36 + 12)      // the rest of the file
+        XCTAssertEqual(number(20..<22), 1)          // PCM
+        XCTAssertEqual(number(22..<24), 1)          // one channel
+        XCTAssertEqual(number(24..<28), 48000)      // samples a second
+        XCTAssertEqual(number(28..<32), 96000)      // bytes a second
+        XCTAssertEqual(number(34..<36), 16)         // bits a sample
+        XCTAssertEqual(number(40..<44), 12)         // bytes of sound
+        // Silence, full scale up and down, half scale, and two samples
+        // beyond full scale, which are held at it.
+        let samples = stride(from: 44, to: 56, by: 2).map { Int16(truncatingIfNeeded: number($0..<($0 + 2))) }
+        XCTAssertEqual(samples, [0, 32767, -32767, 16384, 32767, -32767])
+        XCTAssertEqual(Wav.encode([], sampleRate: 16000).count, 44)
+    }
+
+    func testProblemsWithListeningAreSaidInWords() {
+        XCTAssertTrue(DictationError.notOnDevice("de-CH").localizedDescription.contains("send the recording to Apple"))
+        XCTAssertTrue(DictationError.microphoneDenied.localizedDescription.contains("Microphone"))
+        XCTAssertFalse(Dictation(settings: VoiceSettings()).isRunning)
     }
 }

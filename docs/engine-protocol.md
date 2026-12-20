@@ -28,6 +28,14 @@ The engine's first line is one of:
 
 `shortcut` is the keyboard shortcut the user chose for the host's task window (`[app] shortcut` in the config file), in the same parsed form as a `key` action in a `perform` request. A host that has a task window should register it; one that has none can ignore it.
 
+The message also carries `voice_shortcut`, in the same form or `null`, for a task that is spoken instead of typed, and `voice`, which says how speech becomes text:
+
+```json
+"voice": {"engine": "apple", "language": "de-CH", "on_device_only": true}
+```
+
+With `engine` `apple` the host uses the system's own speech recognition, in `language` (empty for the system's), and with `on_device_only` it must not let the recording leave the machine: where the system cannot recognise that language on the device, it refuses. With `engine` `model` the host records to a file and runs `clawdive transcribe FILE`, which prints the text. Either way the host then sends an ordinary `run`.
+
 ```json
 {"type": "fatal", "error": "no model server configured. ..."}
 ```

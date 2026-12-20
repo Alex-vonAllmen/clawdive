@@ -352,6 +352,26 @@ struct SettingsView: View {
                         + "Escape leaves it as it is."
                     : model.shortcutNote)
             }
+            Section("Saying a task instead of typing it") {
+                Picker("Speech becomes text", selection: $model.draft.voiceEngine) {
+                    Text("On this Mac, by macOS").tag("apple")
+                    Text("By the voice model in the config file").tag("model")
+                }
+                TextField("Language", text: $model.draft.voiceLanguage, prompt: Text("the Mac's own, or de-CH, en-GB…"))
+                if model.draft.voiceEngine == "apple" {
+                    Toggle("Never send what I say to Apple", isOn: $model.draft.voiceOnDeviceOnly)
+                    hint("With this on, a language that macOS cannot recognise on the Mac itself is refused "
+                        + "rather than sent to Apple's servers. The words appear as you speak; Return runs the task.")
+                } else {
+                    hint(model.draft.hasVoiceModel
+                        ? "The recording goes to the model under [models.voice] in the config file. The text is "
+                            + "shown for you to check, and a second Return runs it."
+                        : "This needs a [models.voice] section in the config file, naming a transcription model. "
+                            + "Without one the change is not saved.")
+                }
+                hint("The shortcut for a spoken task is voice_shortcut under [app] in the config file "
+                    + "(Control-Option-V unless changed).")
+            }
             Section {
                 Picker("Ask before acting", selection: $model.draft.confirm) {
                     Text("Before actions that send, delete or run commands").tag("risky")

@@ -617,6 +617,18 @@ pub fn serve(
         // The shortcut the user chose for the host's task window, in the
         // form of a `key` action. Null if it does not parse.
         "shortcut": wire_keys(&config.app.shortcut).ok(),
+        // The shortcut for a spoken task, in the same form. Null for none.
+        "voice_shortcut": wire_keys(&config.app.voice_shortcut).ok(),
+        // How a spoken task becomes text: by the host with the system's
+        // own speech recognition, or by `clawdive transcribe`.
+        "voice": {
+            "engine": match config.voice.engine {
+                crate::config::VoiceEngine::Apple => "apple",
+                crate::config::VoiceEngine::Model => "model",
+            },
+            "language": config.voice.language,
+            "on_device_only": config.voice.on_device_only,
+        },
     }));
 
     loop {

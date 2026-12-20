@@ -10,6 +10,12 @@ public struct EngineCLI {
         public let stdout: String
         public let stderr: String
 
+        public init(status: Int32, stdout: String, stderr: String) {
+            self.status = status
+            self.stdout = stdout
+            self.stderr = stderr
+        }
+
         public var succeeded: Bool { status == 0 }
 
         /// The last line of what went wrong, without the `error:` in front.
@@ -124,6 +130,15 @@ public struct SettingsSnapshot: Equatable {
     /// Black out text on the screen that looks like a secret.
     public var redactScreen = true
 
+    /// What turns a spoken task into text: "apple" or "model".
+    public var voiceEngine = "apple"
+    /// The language spoken, as a locale; empty for the Mac's own.
+    public var voiceLanguage = ""
+    /// With "apple": never let the recording leave this Mac.
+    public var voiceOnDeviceOnly = true
+    /// Whether the config names a model for voice.
+    public var hasVoiceModel = false
+
     public init() {}
 
     /// Reads the engine's description. `nil` if it is not one.
@@ -171,6 +186,12 @@ public struct SettingsSnapshot: Equatable {
         patterns = privacy["patterns"] as? [String] ?? []
         privateApps = privacy["private_apps"] as? [String] ?? []
         redactScreen = (privacy["redact_screen"] as? NSNumber)?.boolValue ?? redactScreen
+
+        let voice = section("voice")
+        voiceEngine = text(voice, "engine", voiceEngine)
+        voiceLanguage = text(voice, "language")
+        voiceOnDeviceOnly = (voice["on_device_only"] as? NSNumber)?.boolValue ?? voiceOnDeviceOnly
+        hasVoiceModel = section("models")["voice"] is JSONObject
     }
 
     /// The preset with this name.
@@ -215,6 +236,9 @@ public struct SettingsSnapshot: Equatable {
         if patterns != old.patterns { set["privacy.patterns"] = patterns }
         if privateApps != old.privateApps { set["privacy.private_apps"] = privateApps }
         if redactScreen != old.redactScreen { set["privacy.redact_screen"] = redactScreen }
+        if voiceEngine != old.voiceEngine { set["voice.engine"] = voiceEngine }
+        if voiceLanguage != old.voiceLanguage { set["voice.language"] = voiceLanguage }
+        if voiceOnDeviceOnly != old.voiceOnDeviceOnly { set["voice.on_device_only"] = voiceOnDeviceOnly }
 
         if !set.isEmpty {
             guard let json = Wire.encode(set) else { return nil }
