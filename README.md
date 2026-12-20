@@ -16,7 +16,7 @@ From source, with [Rust](https://rustup.rs) 1.89 or later:
 cargo install --path crates/clawdive
 ```
 
-Without Rust, from the first release on: each release carries the program ready-built for Apple silicon and Intel Macs. This puts it into `~/.local/bin`, which has to be on your `PATH`:
+Without Rust: each [release](https://github.com/Alex-vonAllmen/clawdive/releases) carries the program ready-built for Apple silicon and Intel Macs. This puts it into `~/.local/bin`, which has to be on your `PATH`:
 
 ```bash
 mkdir -p ~/.local/bin && curl -fsSL https://github.com/Alex-vonAllmen/clawdive/releases/latest/download/clawdive-macos-universal.tar.gz | tar -xz -C ~/.local/bin
