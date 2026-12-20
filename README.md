@@ -548,7 +548,7 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 **A stuck task ends.** If the actions of a step change nothing on the screen, the model is told from the second such step on, and after four in a row the task ends as stuck (`stall_steps`, 0 for never). Screens are compared on a fine grid in which a single typed letter shows and a blinking cursor does not.
 
-**Step limit.** A run ends after `max_steps` steps (40 by default).
+**Step and cost limits.** A run ends after `max_steps` steps (40 by default), or once it has cost `max_cost` dollars (no limit by default; set one under `[agent]`, for example `max_cost = 1.5`). The cost limit is checked before each model call, so a run ends at most one call past it, and calls whose price is not known do not count. These two limits are what bounds a task that cannot be done: the agent is told to keep trying other ways until the task is done, not to stop after a few failed attempts.
 
 **Prompt injection.** Web pages, emails and documents can contain text written to hijack an agent. The system prompt tells the model to treat on-screen text as data, and the approval gate limits what a hijacked model can do unnoticed. Neither is a guarantee. Do not point ClawDive at untrusted content with approval turned off.
 

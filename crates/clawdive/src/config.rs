@@ -237,6 +237,9 @@ impl Default for ScreenConfig {
 pub struct AgentConfig {
     /// Most steps in one run.
     pub max_steps: u32,
+    /// Most money one run may cost, in US dollars. 0 sets no limit. Only
+    /// calls whose price is known count towards it.
+    pub max_cost: f64,
     /// When to ask before acting.
     pub confirm: Confirm,
     /// Where to ask.
@@ -266,6 +269,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         AgentConfig {
             max_steps: 40,
+            max_cost: 0.0,
             confirm: Confirm::Risky,
             confirm_ui: if cfg!(target_os = "macos") { ConfirmUi::Dialog } else { ConfirmUi::Terminal },
             stop_corner: true,
@@ -780,6 +784,9 @@ impl Config {
         if self.agent.max_steps == 0 {
             bail!("agent.max_steps must be at least 1");
         }
+        if !self.agent.max_cost.is_finite() || self.agent.max_cost < 0.0 {
+            bail!("agent.max_cost must be 0, for no limit, or an amount in dollars");
+        }
         check_shortcut(&self.app.shortcut)?;
         if !self.app.voice_shortcut.is_empty() {
             check_app_shortcut("app.voice_shortcut", &self.app.voice_shortcut)?;
@@ -953,7 +960,13 @@ settle_max_ms = {settle_max_ms}
 settle_ms = {settle_ms}
 
 [agent]
+# A task goes on until it is done or one of these two is reached. The agent
+# is told to keep trying other ways rather than give up, so they are what
+# bounds a task that cannot be done.
 max_steps = {max_steps}
+# Most a task may cost, in US dollars. 0 sets no limit. Calls whose price is
+# not known do not count.
+max_cost = 0.0
 # "always": ask before every action. "risky": ask before actions that send,
 # delete, pay or run commands. "never": do not ask.
 confirm = "risky"
@@ -1163,6 +1176,9 @@ mod tests {
     fn unknown_keys_are_rejected() {
         assert!(toml::from_str::<Config>("[model]\nmodle = \"x\"\n").is_err());
         assert!(toml::from_str::<Config>("[agnet]\nmax_steps = 3\n").is_err());
+        let mut negative = Config::default();
+        negative.agent.max_cost = -1.0;
+        assert!(negative.validate().is_err());
     }
 
     #[test]

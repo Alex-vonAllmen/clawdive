@@ -104,7 +104,7 @@ take in order. Each action's `note` field is shown to the user: one short senten
 step is for.";
 
 /// The system prompt for a run.
-pub fn system_prompt(mode: ToolMode, space: CoordSpace, image: Size) -> String {
+pub fn system_prompt(mode: ToolMode, space: CoordSpace, image: Size, max_steps: u32) -> String {
     let format = match mode {
         ToolMode::Native => NATIVE_FORMAT,
         ToolMode::Json => JSON_FORMAT,
@@ -129,7 +129,8 @@ How to work:
 - Keyboard shortcuts and "open_app" are more reliable than small click targets. Use them where they exist.
 - When several lines or sentences go into the same place, enter them with one "type" action rather than one action per line.
 - macOS may show an autocorrect or completion bubble next to text you typed. Clicking the bubble accepts the suggestion. Press "escape" to dismiss it, and leave it alone if it would not change what the task asked for.
-- Finish with "done" and a summary of what you did and anything you could not do. If you are stuck after a few attempts, say so in "done" rather than repeating the same action.
+- Keep going until the task is done. You have up to {max_steps} turns for it, and the user would rather you use them than stop early. When one way does not work, take another: a different link or another site, a search in other words, the page's own search or its menus, scrolling further, the keyboard where a click fails, a download where a view fails, the address typed directly. An action that has just failed is not worth repeating unchanged; a different approach is.
+- Finish with "done" and a summary of what you did. Say that something could not be done only once you have tried the different ways there are, or when one of the rules below stops you. Do not stop to ask the user whether you should go on.
 
 Actions the user must approve:
 
@@ -264,11 +265,20 @@ mod tests {
     use clawdive_core::action::Step;
 
     #[test]
+    fn the_agent_is_told_to_keep_going_and_how_many_turns_it_has() {
+        let prompt = system_prompt(ToolMode::Native, CoordSpace::ImagePixels, Size { w: 1456, h: 819 }, 25);
+        assert!(prompt.contains("up to 25 turns"));
+        assert!(prompt.contains("Keep going until the task is done"));
+        // What used to let it stop after a few tries is gone.
+        assert!(!prompt.contains("stuck after a few attempts"));
+    }
+
+    #[test]
     fn prompt_states_the_image_size_in_pixel_mode() {
-        let prompt = system_prompt(ToolMode::Native, CoordSpace::ImagePixels, Size { w: 1456, h: 819 });
+        let prompt = system_prompt(ToolMode::Native, CoordSpace::ImagePixels, Size { w: 1456, h: 819 }, 40);
         assert!(prompt.contains("1456 wide and 819 high"));
         assert!(prompt.contains("`computer` tool"));
-        let prompt = system_prompt(ToolMode::Json, CoordSpace::Normalized1000, Size { w: 1456, h: 819 });
+        let prompt = system_prompt(ToolMode::Json, CoordSpace::Normalized1000, Size { w: 1456, h: 819 }, 40);
         assert!(prompt.contains("0 to 1000 grid"));
         assert!(!prompt.contains("1456"));
         assert!(prompt.contains("exactly one JSON object"));
@@ -277,8 +287,8 @@ mod tests {
 
     #[test]
     fn prompt_is_deterministic() {
-        let a = system_prompt(ToolMode::Native, CoordSpace::ImagePixels, Size { w: 10, h: 20 });
-        let b = system_prompt(ToolMode::Native, CoordSpace::ImagePixels, Size { w: 10, h: 20 });
+        let a = system_prompt(ToolMode::Native, CoordSpace::ImagePixels, Size { w: 10, h: 20 }, 40);
+        let b = system_prompt(ToolMode::Native, CoordSpace::ImagePixels, Size { w: 10, h: 20 }, 40);
         assert_eq!(a, b);
     }
 

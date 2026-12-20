@@ -339,6 +339,20 @@ impl<'a> Agent<'a> {
         Ok(shot)
     }
 
+    /// Why the task may not go on because of what it has cost, if it has
+    /// reached the limit the user set. Checked before each model call, so a
+    /// task ends at most one call past the limit.
+    fn over_cost(&self) -> Option<String> {
+        let limit = self.config.agent.max_cost;
+        (limit > 0.0 && self.totals.dollars >= limit).then(|| {
+            format!(
+                "reached the cost limit of ${limit:.2} for one task (${:.2} spent); raise max_cost under [agent] to \
+                 allow more",
+                self.totals.dollars
+            )
+        })
+    }
+
     /// "The current screen:" or the like, followed by what the model has
     /// to know about blanked parts of the screenshot it comes with.
     fn caption(&self, lead: &str) -> String {
@@ -635,6 +649,9 @@ impl<'a> Agent<'a> {
                     steps: budget.used(),
                 });
             }
+            if let Some(reason) = self.over_cost() {
+                return Stage::Finished(Outcome::Stopped { reason, steps: budget.used() });
+            }
             let number = match budget.tick() {
                 Ok(number) => number,
                 Err(_) => return Stage::Finished(Outcome::StepLimit { steps: budget.used() }),
@@ -898,7 +915,12 @@ impl<'a> Agent<'a> {
             Err(error) => return Outcome::Failed { error: format!("{error:#}"), steps: 0 },
         };
         let mut frame = Frame { space, image: first.image.size, screen: first.screen };
-        let system = prompt::system_prompt(self.config.model.tool_mode, space, first.image.size);
+        let system = prompt::system_prompt(
+            self.config.model.tool_mode,
+            space,
+            first.image.size,
+            self.config.agent.max_steps,
+        );
         let tools = if native { vec![prompt::tool_spec()] } else { Vec::new() };
         let opening = match tried.as_deref().map(str::trim).filter(|tried| !tried.is_empty()) {
             Some(tried) => format!("Task: {task}\n\n{tried}\n\n{}", self.caption("The current screen:")),
@@ -918,6 +940,9 @@ impl<'a> Agent<'a> {
         loop {
             if self.desktop.stop_requested() {
                 return Outcome::Stopped { reason: "stopped by the user".into(), steps: budget.used() };
+            }
+            if let Some(reason) = self.over_cost() {
+                return Outcome::Stopped { reason, steps: budget.used() };
             }
             let number = match budget.tick() {
                 Ok(number) => number,
