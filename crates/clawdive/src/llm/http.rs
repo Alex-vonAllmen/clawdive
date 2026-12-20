@@ -167,6 +167,40 @@ impl JsonClient {
 }
 
 impl JsonClient {
+    /// Posts `body` as it is, under `content_type`, and returns the parsed
+    /// JSON reply. Not retried: the body can be large, and what it is used
+    /// for, a recording of the user's voice, has a person waiting.
+    pub fn post_bytes(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<Value, LlmError> {
+        let mut request = self.agent_for(url).post(url).set("content-type", content_type);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        match request.send_bytes(body) {
+            Ok(response) => response
+                .into_json::<Value>()
+                .map_err(|e| LlmError::Protocol(format!("reply was not JSON: {e}"))),
+            Err(ureq::Error::Status(status, response)) => {
+                let mut text = response.into_string().unwrap_or_default();
+                if text.len() > MAX_ERROR_BODY {
+                    let mut cut = MAX_ERROR_BODY;
+                    while !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    text.truncate(cut);
+                    text.push('…');
+                }
+                Err(LlmError::Http { status, body: text })
+            }
+            Err(ureq::Error::Transport(transport)) => Err(LlmError::Transport(transport.to_string())),
+        }
+    }
+
     /// Fetches a URL as text, with a short timeout and no retries.
     pub fn get_text(&self, url: &str, headers: &[(String, String)]) -> Result<String, LlmError> {
         let mut request = self.agent_for(url).get(url).timeout(Duration::from_secs(15));

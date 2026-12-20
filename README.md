@@ -4,7 +4,7 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (322 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (326 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
@@ -229,6 +229,34 @@ api_key_env = "ANTHROPIC_API_KEY"
 ```
 
 The fields are those of `[model]`. Without this section the main model does both jobs. The timing line of each run shows how long the first decision took.
+
+## Saying the task instead of typing it
+
+In the Mac app, a second shortcut (Control-Option-V, `[app] voice_shortcut`) opens the task window listening. Say the task, look at what was understood, correct it if needed, and press Return. Nothing runs before that Return.
+
+What turns your speech into text is a job of its own, set under `[voice]`:
+
+```toml
+[voice]
+engine = "apple"        # or "model"
+language = ""           # such as "de-CH"; empty for the Mac's language
+on_device_only = true
+```
+
+- **`apple`** uses macOS's own speech recognition, and the words appear as you speak. With `on_device_only` the recognition happens on the Mac or not at all: for a language macOS cannot recognise on the device it would send the recording to Apple, and ClawDive refuses instead and says so.
+- **`model`** records until you press Return and sends the recording to the transcription model under `[models.voice]`: any service with OpenAI's `audio/transcriptions` endpoint, which includes OpenRouter and the usual local speech servers. The text then appears for you to check, and a second Return runs it.
+
+```toml
+[models.voice]
+provider = "openai"
+base_url = "https://openrouter.ai/api/v1"
+model = "openai/gpt-4o-mini-transcribe"
+api_key_env = "OPENROUTER_API_KEY"
+```
+
+`clawdive transcribe recording.wav` does the same from the command line and prints the text.
+
+Tried against the live OpenRouter service with a synthesised sentence: `openai/gpt-4o-mini-transcribe`, `mistralai/voxtral-mini-transcribe` and `openai/whisper-large-v3-turbo` each returned it correctly in 0.5 to 1.1 seconds. The recording and macOS's recognition in the app have not run on a real Mac yet. ClawDive does not speak its answers.
 
 ## Approval on your phone
 
@@ -554,7 +582,7 @@ cargo kani -p clawdive-core
 
 See [ROADMAP.md](ROADMAP.md) for the intended end state, what comes next and what is open.
 
-- No voice input. Tasks are typed.
+- No spoken answers, and no listening for a wake word: a spoken task starts with a shortcut and ends with Return.
 - No graphical interface. It is a command-line tool with system dialogs for approval.
 - The model works from screenshots only. The accessibility interface is used for one thing, the label under a click, and what it returns is not sent to the model.
 - Main display only.

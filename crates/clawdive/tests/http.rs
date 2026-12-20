@@ -22,6 +22,8 @@ struct Seen {
     path: String,
     headers: Vec<(String, String)>,
     body: Value,
+    /// The body as it arrived, for requests that are not JSON.
+    raw: Vec<u8>,
 }
 
 impl Seen {
@@ -60,8 +62,9 @@ fn serve_with_ps(replies: Vec<(u16, Value)>, running: Option<Value>) -> (String,
                 continue;
             }
             let Some((status, body)) = replies.next() else { return };
-            let mut text = String::new();
-            let _ = request.as_reader().read_to_string(&mut text);
+            let mut raw = Vec::new();
+            let _ = request.as_reader().read_to_end(&mut raw);
+            let text = String::from_utf8_lossy(&raw).into_owned();
             let seen = Seen {
                 path: request.url().to_string(),
                 headers: request
@@ -70,6 +73,7 @@ fn serve_with_ps(replies: Vec<(u16, Value)>, running: Option<Value>) -> (String,
                     .map(|header| (header.field.to_string(), header.value.to_string()))
                     .collect(),
                 body: serde_json::from_str(&text).unwrap_or(Value::Null),
+                raw,
             };
             let _ = sender.send(seen);
             let response = tiny_http::Response::from_string(body.to_string())
@@ -636,6 +640,9 @@ fn engine_never_asks_the_host_to_perform_a_declined_action() {
         ready["shortcut"],
         json!({"action": "key", "keys": "ctrl+alt+c", "modifiers": ["alt", "ctrl"], "key": {"char": "c"}})
     );
+    // So does the shortcut for a spoken task, with how speech becomes text.
+    assert_eq!(ready["voice_shortcut"]["keys"], "ctrl+alt+v");
+    assert_eq!(ready["voice"], json!({"engine": "apple", "language": "", "on_device_only": true}));
     let finished = host.run("send the mail", cooperative(false));
     assert_eq!(finished["outcome"], "done");
 
@@ -1454,6 +1461,66 @@ fn service_status_and_uninstall_work_when_nothing_is_installed() {
     let text = String::from_utf8_lossy(&install.stderr);
     assert!(text.contains("a build inside a source tree"), "{text}");
     assert!(!home.path().join("Library/LaunchAgents/dev.clawdive.mcp.plist").exists());
+}
+
+#[test]
+fn a_recording_is_sent_to_the_voice_model_and_its_text_printed() {
+    let (address, seen) =
+        serve(vec![(200, json!({"text": " Open Notes and start a note titled Groceries. \n"}))]);
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[model]\nprovider = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+             [voice]\nengine = \"model\"\nlanguage = \"de-CH\"\n\n\
+             [models.voice]\nprovider = \"openai\"\nbase_url = \"{address}/v1\"\nmodel = \"whisper-test\"\n\
+             api_key_env = \"CLAWDIVE_TEST_VOICE_KEY\"\n"
+        ),
+    )
+    .unwrap();
+    let recording = directory.path().join("My dictation.wav");
+    let audio: Vec<u8> = b"RIFF".iter().copied().chain((0..=255u8).cycle().take(4000)).collect();
+    std::fs::write(&recording, &audio).unwrap();
+
+    let output = clawdive()
+        .env("CLAWDIVE_TEST_VOICE_KEY", "sk-voice")
+        .arg("transcribe")
+        .arg(&recording)
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Open Notes and start a note titled Groceries.\n");
+
+    let request = seen.try_iter().next().unwrap();
+    assert_eq!(request.path, "/v1/audio/transcriptions");
+    assert_eq!(request.header("authorization"), Some("Bearer sk-voice"));
+    let content_type = request.header("content-type").unwrap();
+    let boundary = content_type.strip_prefix("multipart/form-data; boundary=").expect(content_type);
+    // The form as the server received it: the model, the language's two
+    // letters, and the recording byte for byte under a neutral file name.
+    let body = &request.raw;
+    let text = String::from_utf8_lossy(body);
+    assert!(text.contains("name=\"model\"\r\n\r\nwhisper-test\r\n"), "{text}");
+    assert!(text.contains("name=\"language\"\r\n\r\nde\r\n"));
+    assert!(text.contains("name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"));
+    assert!(!text.contains("My dictation"));
+    assert!(text.ends_with(&format!("--{boundary}--\r\n")));
+    assert!(body.windows(audio.len()).any(|window| window == audio.as_slice()));
+
+    // With macOS's own recognition chosen, nothing is sent anywhere.
+    let apple = directory.path().join("apple.toml");
+    std::fs::write(
+        &apple,
+        "[model]\nprovider = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    )
+    .unwrap();
+    let output = clawdive().arg("transcribe").arg(&recording).arg("--config").arg(&apple).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("engine = \"apple\""));
+    assert!(seen.try_iter().next().is_none());
 }
 
 #[test]
