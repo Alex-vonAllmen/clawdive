@@ -30,6 +30,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var layout: [Character: KeyStroke] = [:]
     private var escapeMonitor: Any?
     private var lastEscape = Date.distantPast
+    /// Watches for the user's own mouse and keyboard input while a task
+    /// runs, so that the engine can keep the agent's hands off meanwhile.
+    private var userInputMonitor: Any?
+    private var lastUserInputReport = Date.distantPast
+    /// When the agent last acted, and when a dialog of this app last
+    /// closed: input right after either is not the user taking over.
+    private var lastPerform = Date.distantPast
+    private var lastModal = Date.distantPast
+    private var modalOpen = false
 
     private var engine: EngineProcess?
     private var input: InputDriver?
@@ -83,6 +92,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Escape twice in quick succession stops a running task.
         escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             self?.noteKeyDown(event)
+        }
+
+        let ownInput: NSEvent.EventTypeMask = [
+            .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .scrollWheel, .keyDown,
+        ]
+        userInputMonitor = NSEvent.addGlobalMonitorForEvents(matching: ownInput) { [weak self] event in
+            self?.noteUserInput(event)
         }
 
         checkPermissions()
@@ -384,7 +400,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // What this app can answer beyond the basic requests: what
             // control is at a screen position, which windows are on the
             // screen, and what text its last capture holds.
-            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text"]])
+            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text", "focus"]])
             setMood(.idle)
             setState("Ready · \(message["model"] as? String ?? "model unknown")")
             offerToolsOnce()
@@ -431,12 +447,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 engine.reply(to: message, ["ok": false, "error": "the app does not understand this action"])
                 return
             }
+            lastPerform = Date()
             inputQueue.async {
                 do {
                     try input.perform(action)
                     engine.reply(to: message, ["ok": true])
                 } catch {
                     engine.reply(to: message, ["ok": false, "error": error.localizedDescription])
+                }
+                DispatchQueue.main.async { self.lastPerform = Date() }
+            }
+
+        case "focus":
+            // Read only: whether the keyboard's focus is in a password
+            // field, where the engine types nothing.
+            inputQueue.async {
+                if let field = ControlInspector.focusedField() {
+                    engine.reply(to: message, ["ok": true, "secure": field.secure, "role": field.role])
+                } else {
+                    engine.reply(to: message, ["ok": false, "error": "the focused element could not be read"])
                 }
             }
 
@@ -692,6 +721,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine?.send(["type": "stop"])
     }
 
+    /// Tells the engine that the user is using the mouse or keyboard
+    /// themselves, so that it waits with its next action.
+    ///
+    /// Not every event is the user's: the agent's own carry a mark, and
+    /// the pointer may still be settling right after the agent moved it.
+    /// Input that answers one of this app's dialogs is not a takeover.
+    private func noteUserInput(_ event: NSEvent) {
+        guard taskRunning, !modalOpen, let engine else { return }
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == InputDriver.eventTag { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastPerform) > 0.3, now.timeIntervalSince(lastModal) > 1.5,
+              now.timeIntervalSince(lastUserInputReport) > 0.5
+        else { return }
+        lastUserInputReport = now
+        engine.send(["type": "user_input"])
+    }
+
     private func noteKeyDown(_ event: NSEvent) {
         guard taskRunning, event.keyCode == UInt16(kVK_Escape) else { return }
         // Ignore Escape presses the agent itself made.
@@ -711,7 +757,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let previous = NSWorkspace.shared.frontmostApplication
         overlay.hide()
         NSApp.activate(ignoringOtherApps: true)
+        modalOpen = true
         let response = alert.runModal()
+        modalOpen = false
+        lastModal = Date()
         if let previous, previous.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previous.activate(options: [])
             // Let the switch happen before the engine sends the next action.

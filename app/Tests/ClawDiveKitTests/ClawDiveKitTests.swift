@@ -641,4 +641,16 @@ final class ShortcutTextTests: XCTestCase {
         XCTAssertTrue(DictationError.microphoneDenied.localizedDescription.contains("Microphone"))
         XCTAssertFalse(Dictation(settings: VoiceSettings()).isRunning)
     }
+
+    // MARK: Password fields
+
+    func testAPasswordFieldIsKnownByItsRoleOrSubrole() {
+        // A native password field, and one on a web page.
+        XCTAssertTrue(ControlInspector.isPasswordField(role: "AXSecureTextField", subrole: ""))
+        XCTAssertTrue(ControlInspector.isPasswordField(role: "AXTextField", subrole: "AXSecureTextField"))
+        XCTAssertFalse(ControlInspector.isPasswordField(role: "AXTextField", subrole: ""))
+        XCTAssertFalse(ControlInspector.isPasswordField(role: "AXTextArea", subrole: "AXSearchField"))
+        // The real call comes back, with or without the permission.
+        _ = ControlInspector.focusedField()
+    }
 }

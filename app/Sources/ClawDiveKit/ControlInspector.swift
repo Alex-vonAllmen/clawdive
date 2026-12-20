@@ -75,6 +75,26 @@ public enum ControlInspector {
         return pick(from: chain)
     }
 
+    /// Whether an element with this role and subrole is a password field.
+    static func isPasswordField(role: String, subrole: String) -> Bool {
+        role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    }
+
+    /// Whether the keyboard's focus is in a password field, with the
+    /// focused element's role. `nil` when nothing answers.
+    public static func focusedField() -> (secure: Bool, role: String)? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, timeout)
+        guard let value = attribute(system, kAXFocusedUIElementAttribute),
+              CFGetTypeID(value) == AXUIElementGetTypeID()
+        else { return nil }
+        // The type was checked on the line above.
+        let element = value as! AXUIElement
+        guard let role = text(element, kAXRoleAttribute) else { return nil }
+        let subrole = text(element, kAXSubroleAttribute) ?? ""
+        return (isPasswordField(role: role, subrole: subrole), role)
+    }
+
     private static func hit(in root: AXUIElement, x: Int, y: Int) -> AXUIElement? {
         var found: AXUIElement?
         guard AXUIElementCopyElementAtPosition(root, Float(x), Float(y), &found) == .success else { return nil }
