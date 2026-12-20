@@ -2,7 +2,7 @@
 //! scripted user. No network, no real screen.
 
 use clawdive::agent::{Agent, Outcome, RunOptions};
-use clawdive::config::{Config, Confirm, Coordinates, Preset, Settle, ToolMode};
+use clawdive::config::{Config, Confirm, Coordinates, Preset, Settle, ToolMode, UserInput};
 use clawdive::desktop::mock::{Event, MockDesktop};
 use clawdive::llm::pricing::{CallUsage, Cost, Tokens};
 use clawdive::llm::{AssistantTurn, LlmError, Model, Part, Request, ToolCall, Turn};
@@ -119,6 +119,9 @@ fn config() -> Config {
     // screenshots the loop itself takes. Settle detection has tests of its own.
     config.screen.settle = Settle::Fixed;
     config.screen.settle_ms = 0;
+    // The pointer's position is scripted in some tests for the stop
+    // gesture; yielding to the user has tests of its own.
+    config.agent.user_input = UserInput::Ignore;
     config
 }
 
@@ -1799,4 +1802,258 @@ fn secrets_on_the_screen_are_blanked_where_the_desktop_can_read_text() {
     let (caption, image) = &screenshots(&model, 0)[0];
     assert!(!is_black(image, 400, 465));
     assert!(caption.ends_with("The current screen:"), "{caption}");
+}
+
+// --- A stuck task, password fields, and the user's own hands ------------------
+
+fn clicks(count: usize) -> ScriptedModel {
+    let mut replies: Vec<_> =
+        (0..count).map(|index| call(json!({"action": "click", "x": 100 + index * 10, "y": 100}))).collect();
+    replies.push(call(json!({"action": "done", "summary": "ok"})));
+    ScriptedModel::new(replies)
+}
+
+#[test]
+fn a_task_whose_actions_change_nothing_is_told_so_and_then_ended() {
+    // A screen on which nothing the agent does has any effect.
+    let model = clicks(10);
+    let mut desktop = MockDesktop::new();
+    desktop.responsive = false;
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    match outcome {
+        Outcome::Failed { error, steps: 4 } => assert!(error.contains("stuck: the last 4 steps"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(desktop.performed().len(), 4);
+    // After the first such step nothing is said; from the second on the
+    // model is told, so that it can try something else.
+    assert!(!result_text(&model, 1).contains("nothing visible changed"));
+    assert!(result_text(&model, 2).contains("nothing visible changed on the screen after your last 2 calls"));
+    assert!(result_text(&model, 3).contains("after your last 3 calls"));
+
+    // On a screen that answers, the same task runs to its end.
+    let model = clicks(10);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "ok".into(), steps: 11 });
+    assert!(!result_text(&model, 5).contains("nothing visible changed"));
+
+    // The check can be turned off.
+    let mut unguarded = config();
+    unguarded.agent.stall_steps = 0;
+    let model = clicks(6);
+    let mut desktop = MockDesktop::new();
+    desktop.responsive = false;
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&unguarded, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "ok".into(), steps: 7 });
+
+    // Waiting is not acting: a model that waits for something is not stuck.
+    let waits: Vec<_> = (0..6).map(|_| call(json!({"action": "wait", "ms": 1}))).collect();
+    let model = ScriptedModel::new(
+        waits.into_iter().chain([call(json!({"action": "done", "summary": "ok"}))]).collect(),
+    );
+    let mut desktop = MockDesktop::new();
+    desktop.responsive = false;
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "ok".into(), steps: 7 });
+}
+
+#[test]
+fn nothing_is_typed_into_a_password_field() {
+    let script = || {
+        ScriptedModel::new(vec![
+            call(json!({"action": "type", "text": "hunter2"})),
+            call(json!({"action": "done", "summary": "ok"})),
+        ])
+    };
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    desktop.password_field = Some(true);
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(desktop.performed().is_empty());
+    assert!(ui.confirmations.is_empty());
+    let told = result_text(&model, 1);
+    assert!(told.contains("the keyboard's focus is in a password field"), "{told}");
+    assert!(told.contains("Ask the user to fill it in"), "{told}");
+
+    // An ordinary field, and a desktop that cannot tell, are typed into.
+    for focus in [Some(false), None] {
+        let model = script();
+        let mut desktop = MockDesktop::new();
+        desktop.password_field = focus;
+        let mut ui = ScriptedUi::default();
+        run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+        assert_eq!(desktop.performed().len(), 1, "{focus:?}");
+    }
+
+    // A key press is not text: Return in a password field submits a form
+    // the user or their password manager filled in.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "key", "keys": "return"})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    desktop.password_field = Some(true);
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 1);
+
+    // The user can lift the rule.
+    let mut allowed = config();
+    allowed.privacy.type_into_password_fields = true;
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    desktop.password_field = Some(true);
+    let mut ui = ScriptedUi::default();
+    run(&allowed, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 1);
+}
+
+/// A config in which the agent yields to the user and goes on as soon as
+/// they are quiet, so that a test does not wait.
+fn yielding() -> Config {
+    let mut config = config();
+    config.agent.user_input = UserInput::Pause;
+    config.agent.resume_after_secs = 0;
+    config.agent.stop_corner = true;
+    config
+}
+
+fn two_clicks() -> ScriptedModel {
+    ScriptedModel::new(vec![
+        call(json!({"action": "click", "x": 690, "y": 445})),
+        call(json!({"action": "click", "x": 136, "y": 113})),
+        call(json!({"action": "click", "x": 136, "y": 113})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ])
+}
+
+#[test]
+fn the_agent_keeps_its_hands_off_while_the_user_uses_the_mouse() {
+    // The model's (690, 445) is the screen's (760, 491): that is where the
+    // agent leaves the pointer after its first click.
+    let model = two_clicks();
+    let mut desktop = MockDesktop::new();
+    desktop.pointer_script = [
+        (500, 500), // before the first click: wherever the user left it
+        (900, 300), // before the second: not where the agent left it
+        (900, 300), // while waiting: the user has stopped
+        (900, 300), // before the second click is tried again
+    ]
+    .into();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&yielding(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "ok".into(), steps: 4 });
+
+    // The first click ran. The second was held back, and ran when the
+    // model sent it again after seeing the new screenshot.
+    let points: Vec<ScreenPoint> = desktop
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Perform { points, .. } => points.first().copied(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(points.len(), 2);
+    assert_eq!(points[0], ScreenPoint { x: 760, y: 491 });
+    let told = result_text(&model, 2);
+    assert!(told.contains("the user used the mouse or keyboard themselves meanwhile"), "{told}");
+    assert!(image_count(&model.requests.borrow()[2]) >= 2, "a fresh screenshot comes with it");
+    let said = infos(&ui);
+    assert!(
+        said.iter().any(|line| line.starts_with("paused: you are using the mouse or keyboard")),
+        "{said:?}"
+    );
+    assert!(said.iter().any(|line| line == "going on"), "{said:?}");
+
+    // A pointer that is where the agent left it is nobody's takeover.
+    let model = two_clicks();
+    let mut desktop = MockDesktop::new();
+    desktop.pointer_script = [(500, 500), (761, 489), (150, 125)].into();
+    let mut ui = ScriptedUi::default();
+    run(&yielding(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 3);
+    assert!(infos(&ui).is_empty());
+}
+
+#[test]
+fn what_the_user_did_before_the_first_action_or_to_answer_a_prompt_is_not_a_takeover() {
+    // A desktop that reports the user's input itself, as the Mac app does.
+    // The user was still moving the mouse when the task started.
+    let model = two_clicks();
+    let mut desktop = MockDesktop::new();
+    desktop.user_input_script = [true].into();
+    let mut ui = ScriptedUi::default();
+    run(&yielding(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 3);
+    assert!(infos(&ui).is_empty());
+
+    // Later it counts.
+    let model = two_clicks();
+    let mut desktop = MockDesktop::new();
+    desktop.user_input_script = [false, true].into();
+    let mut ui = ScriptedUi::default();
+    run(&yielding(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 2);
+    assert_eq!(infos(&ui).len(), 2);
+
+    // Clicking Allow on a prompt moves the pointer. The approved action
+    // runs, and so does the next one.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "x": 690, "y": 445})),
+        call(json!({"action": "key", "keys": "cmd+return"})),
+        call(json!({"action": "click", "x": 136, "y": 113})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    desktop.pointer_script = [(500, 500), (760, 490), (1200, 700)].into();
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&yielding(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 3);
+    assert!(infos(&ui).is_empty());
+}
+
+#[test]
+fn the_user_can_have_their_input_end_the_task_and_can_stop_it_while_it_waits() {
+    // Set to stop: the task ends the moment the user takes the mouse.
+    let mut stopping = yielding();
+    stopping.agent.user_input = UserInput::Stop;
+    let model = two_clicks();
+    let mut desktop = MockDesktop::new();
+    desktop.pointer_script = [(500, 500), (900, 300)].into();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&stopping, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(
+        outcome,
+        Outcome::Stopped { reason: "you used the mouse or keyboard yourself".into(), steps: 1 }
+    );
+    assert_eq!(desktop.performed().len(), 1);
+
+    // While the agent waits for the user, the stop gesture still works.
+    let model = two_clicks();
+    let mut desktop = MockDesktop::new();
+    desktop.pointer_script = [(500, 500), (900, 300), (1, 1)].into();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&yielding(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(
+        outcome,
+        Outcome::Stopped { reason: "the pointer was moved to the top-left corner".into(), steps: 1 }
+    );
+    assert_eq!(desktop.performed().len(), 1);
+
+    // In a dry run nothing is performed, so there is nobody to yield to.
+    let model = two_clicks();
+    let mut desktop = MockDesktop::new();
+    desktop.pointer_script = [(500, 500), (900, 300), (100, 100)].into();
+    let mut ui = ScriptedUi::default();
+    let options = RunOptions { dry_run: true, ..RunOptions::default() };
+    let outcome = run(&yielding(), &model, &mut desktop, &mut ui, options);
+    assert!(matches!(outcome, Outcome::Done { .. }));
+    assert!(infos(&ui).is_empty());
 }

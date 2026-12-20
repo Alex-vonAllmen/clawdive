@@ -70,6 +70,9 @@ struct Host {
     closed: bool,
     /// The optional requests the host said it answers, in its `hello`.
     can: Vec<String>,
+    /// The host has reported that the user used the mouse or keyboard
+    /// themselves, and nobody has asked since.
+    user_input: bool,
 }
 
 /// How long the host gets to say what is under the pointer. It is asked
@@ -100,7 +103,15 @@ impl Host {
             }
             let _ = sender.send(Incoming::Closed);
         });
-        Host { output, inbox, next_id: 1, stop_requested: false, closed: false, can: Vec::new() }
+        Host {
+            output,
+            inbox,
+            next_id: 1,
+            stop_requested: false,
+            closed: false,
+            can: Vec::new(),
+            user_input: false,
+        }
     }
 
     /// Writes one message. A host that has gone away is noticed on the next
@@ -116,6 +127,7 @@ impl Host {
         match message.get("type").and_then(Value::as_str) {
             Some("stop") => self.stop_requested = true,
             Some("hello") => self.greet(message),
+            Some("user_input") => self.user_input = true,
             Some("run") => self.send(json!({
                 "type": "info",
                 "text": "a task is already running; send \"stop\" first",
@@ -368,6 +380,25 @@ impl Desktop for RemoteDesktop {
 
     fn keep_out(&mut self, apps: &[String]) {
         self.keep_out = apps.to_vec();
+    }
+
+    fn password_field_focused(&mut self) -> Option<bool> {
+        let mut host = self.host.borrow_mut();
+        host.drain();
+        if !host.can.iter().any(|name| name == "focus") {
+            return None;
+        }
+        let reply = host.request(json!({"type": "focus"}), INSPECT_TIMEOUT).ok()?;
+        if reply_error(&reply).is_some() {
+            return None;
+        }
+        reply.get("secure").and_then(Value::as_bool)
+    }
+
+    fn user_input_seen(&mut self) -> bool {
+        let mut host = self.host.borrow_mut();
+        host.drain();
+        std::mem::take(&mut host.user_input)
     }
 
     fn windows(&mut self) -> Option<Vec<Window>> {
@@ -635,6 +666,8 @@ pub fn serve(
         let Some(message) = host.borrow_mut().next() else { return Ok(()) };
         match message.get("type").and_then(Value::as_str) {
             Some("hello") => host.borrow_mut().greet(&message),
+            // Between tasks the user's own input is nobody's business.
+            Some("user_input") => {}
             Some("run") => {
                 let task = message.get("task").and_then(Value::as_str).unwrap_or_default().trim().to_string();
                 if task.is_empty() {

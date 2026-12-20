@@ -146,6 +146,20 @@ pub trait Desktop {
         None
     }
 
+    /// Whether the keyboard's focus is in a password field. `None` if the
+    /// desktop cannot tell.
+    fn password_field_focused(&mut self) -> Option<bool> {
+        None
+    }
+
+    /// Whether the user has used the mouse or keyboard themselves since
+    /// this was last asked, as far as this desktop notices by itself. A
+    /// desktop that reports the pointer's position need not: the agent
+    /// sees a moved pointer on its own.
+    fn user_input_seen(&mut self) -> bool {
+        false
+    }
+
     /// Names the apps whose windows must not be in a capture. A desktop
     /// that can leave them out of the image itself does; the engine blanks
     /// them either way, from [`Desktop::windows`].

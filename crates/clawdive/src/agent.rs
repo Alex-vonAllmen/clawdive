@@ -4,13 +4,13 @@
 //! action, act, repeat).
 
 use crate::commands::CommandRunner;
-use crate::config::{Config, Settle, ToolMode};
+use crate::config::{Config, Settle, ToolMode, UserInput};
 use crate::desktop::{prepare_look, Desktop, Frame, Shot};
 use crate::llm::pricing::{CallUsage, Totals};
 use crate::llm::{images_to_skip, AssistantTurn, Model, Part, Request, ToolResult, Turn};
 use crate::prompt;
 use crate::screenguard::{Guarded, ScreenGuard};
-use crate::settle::{Look, Verdict, Watch};
+use crate::settle::{Look, Print, Verdict, Watch};
 use crate::ui::{Report, Ui};
 use anyhow::{anyhow, Result};
 use clawdive_core::action::{Action, Step};
@@ -158,6 +158,28 @@ pub struct Agent<'a> {
     /// What the user was last told was kept back, so that the same line is
     /// not repeated with every screenshot.
     told: Option<String>,
+    /// A fine print of the screenshot the model is looking at, and of the
+    /// one before it: together they say whether a step changed anything.
+    seen: Option<Print>,
+    seen_before: Option<Print>,
+    /// How many steps in a row acted on the screen and changed nothing.
+    idle_steps: u32,
+}
+
+/// How far the pointer has to be from where it was last known to be for
+/// the user to have moved it, in points. Below this it is a trembling hand
+/// on a trackpad, or rounding.
+const POINTER_DEADBAND: i64 = 4;
+/// How often the pointer is looked at while the agent waits for the user
+/// to finish.
+const YIELD_POLL: Duration = Duration::from_millis(200);
+
+/// How a wait for the user ended.
+enum Yielded {
+    /// The user has stopped; the task goes on.
+    Resume,
+    /// The user asked for the task to stop meanwhile.
+    Stop(&'static str),
 }
 
 /// How the command-line stage ended.
@@ -235,6 +257,9 @@ impl<'a> Agent<'a> {
             guard,
             guarded: Guarded::default(),
             told: None,
+            seen: None,
+            seen_before: None,
+            idle_steps: 0,
         }
     }
 
@@ -261,11 +286,16 @@ impl<'a> Agent<'a> {
     }
 
     fn shoot_untimed(&mut self, label: &str) -> Result<Shot> {
-        let look = match self.settled.take() {
+        let mut look = match self.settled.take() {
             // The screen as it was when it settled, with nothing done since.
             Some(look) => look,
             None => Look::new(self.desktop.capture()?),
         };
+        // Kept to tell, after the next step, whether it changed anything.
+        self.seen_before = self.seen.take();
+        if self.config.agent.stall_steps > 0 {
+            self.seen = look.image().ok().map(Print::fine);
+        }
         // What must not leave this machine is found before the image is
         // prepared for the model, and painted over in it.
         let mut guarded = Guarded::default();
@@ -367,6 +397,58 @@ impl<'a> Agent<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Whether the pointer is somewhere other than where it was last known
+    /// to be, which only the user can have done. Takes the new position as
+    /// the known one.
+    fn pointer_moved(last: &mut Option<(i64, i64)>, now: Option<(i64, i64)>) -> bool {
+        let Some(now) = now else { return false };
+        let moved = last.is_some_and(|before| {
+            (now.0 - before.0).abs() > POINTER_DEADBAND || (now.1 - before.1).abs() > POINTER_DEADBAND
+        });
+        *last = Some(now);
+        moved
+    }
+
+    /// Keeps the agent's hands off while the user is using the Mac, and
+    /// returns once they have stopped for `resume_after_secs`.
+    ///
+    /// The agent and the user share one pointer and one keyboard. If both
+    /// use them at once, each wrecks what the other is doing, and a person
+    /// who grabs the mouse because something is going wrong must win.
+    fn yield_to_user(&mut self, last_pointer: &mut Option<(i64, i64)>) -> Yielded {
+        let resume = Duration::from_secs(self.config.agent.resume_after_secs);
+        self.ui.report(&Report::Info(format!(
+            "paused: you are using the mouse or keyboard. Going on {} s after you stop.",
+            resume.as_secs()
+        )));
+        let started = Instant::now();
+        let mut quiet_since = Instant::now();
+        let outcome = loop {
+            if self.desktop.stop_requested() {
+                break Yielded::Stop("stopped by the user");
+            }
+            let pointer = self.desktop.pointer();
+            if self.config.agent.stop_corner
+                && pointer.is_some_and(|(x, y)| in_stop_corner(x, y, STOP_MARGIN))
+            {
+                break Yielded::Stop("the pointer was moved to the top-left corner");
+            }
+            let moved = Self::pointer_moved(last_pointer, pointer);
+            if moved || self.desktop.user_input_seen() {
+                quiet_since = Instant::now();
+            }
+            if quiet_since.elapsed() >= resume {
+                break Yielded::Resume;
+            }
+            std::thread::sleep(YIELD_POLL.min(resume));
+        };
+        self.timings.user += started.elapsed();
+        if matches!(outcome, Yielded::Resume) {
+            self.ui.report(&Report::Info("going on".into()));
+        }
+        outcome
     }
 
     /// Waits after an action for the screen to stop changing.
@@ -826,6 +908,12 @@ impl<'a> Agent<'a> {
         let mut strikes = 0u32;
         let mut plain_text_replies = 0u32;
         let mut agent_pointer: Option<ScreenPoint> = None;
+        // Where the pointer was last known to be, and whether the user's
+        // own input counts yet: what they did before the agent's first
+        // action, starting the task among it, is not a takeover.
+        let mut last_pointer: Option<(i64, i64)> = None;
+        let mut has_acted = false;
+        let yielding = self.config.agent.user_input != UserInput::Ignore && !self.options.dry_run;
 
         loop {
             if self.desktop.stop_requested() {
@@ -916,6 +1004,8 @@ impl<'a> Agent<'a> {
             let mut results: Vec<ActionResult> = Vec::with_capacity(steps.len());
             let mut stopped: Option<&'static str> = None;
             let mut screen_may_have_changed = false;
+            // Whether this call performed anything on the screen.
+            let mut acted = false;
 
             for (index, step) in steps.iter().take(planned.run).enumerate() {
                 self.ui.report(&Report::Step {
@@ -945,8 +1035,11 @@ impl<'a> Agent<'a> {
                         if let Some(id) = front {
                             self.desktop.activate(&id);
                         }
-                        // A dialog has come and gone since the last look.
+                        // A dialog has come and gone since the last look,
+                        // and answering it was not a takeover.
                         self.settled = None;
+                        last_pointer = None;
+                        self.desktop.user_input_seen();
                         screen_may_have_changed = true;
                         results.push(ActionResult::ok(match answer {
                             Some(answer) => format!("The user answered: {answer}"),
@@ -982,8 +1075,13 @@ impl<'a> Agent<'a> {
                         }
                         // The stop gesture: the user parked the pointer in the
                         // top-left corner. Ignored if the agent put it there.
+                        let pointer = if self.config.agent.stop_corner || yielding {
+                            self.desktop.pointer()
+                        } else {
+                            None
+                        };
                         if self.config.agent.stop_corner {
-                            if let Some((x, y)) = self.desktop.pointer() {
+                            if let Some((x, y)) = pointer {
                                 let agent_did_it = agent_pointer.is_some_and(|p| {
                                     in_stop_corner(i64::from(p.x), i64::from(p.y), STOP_MARGIN)
                                 });
@@ -994,6 +1092,61 @@ impl<'a> Agent<'a> {
                                     };
                                 }
                             }
+                        }
+
+                        // The user's own hands on the mouse or keyboard come
+                        // first. The pointer is somewhere the agent did not
+                        // leave it, or the desktop saw them use it.
+                        if yielding {
+                            let moved = Self::pointer_moved(&mut last_pointer, pointer);
+                            let seen = self.desktop.user_input_seen();
+                            if has_acted && (moved || seen) {
+                                if self.config.agent.user_input == UserInput::Stop {
+                                    return Outcome::Stopped {
+                                        reason: "you used the mouse or keyboard yourself".into(),
+                                        steps: steps_before,
+                                    };
+                                }
+                                if let Yielded::Stop(reason) = self.yield_to_user(&mut last_pointer) {
+                                    return Outcome::Stopped { reason: reason.into(), steps: steps_before };
+                                }
+                                // Whatever the model planned was planned for
+                                // a screen the user has since changed.
+                                self.settled = None;
+                                screen_may_have_changed = true;
+                                self.ui.report(&Report::Result {
+                                    ok: false,
+                                    text: "not run: you used the Mac meanwhile".into(),
+                                });
+                                self.trace(&format!("{number}\tyielded to the user"));
+                                results.push(ActionResult::failed(
+                                    "Not run: the user used the mouse or keyboard themselves meanwhile, so \
+                                     the screen may no longer be what you saw. Look at the new screenshot \
+                                     and decide again; do not repeat your last actions blindly.",
+                                ));
+                                stopped =
+                                    Some("the user used the Mac meanwhile; look at the new screenshot first");
+                                break;
+                            }
+                        }
+
+                        // Not into a password field. A password the agent
+                        // could type would have had to pass through the
+                        // model, and a field that asks for one may be the
+                        // system asking for the user's own.
+                        if matches!(step.action, Action::Type { .. })
+                            && !self.config.privacy.type_into_password_fields
+                            && self.desktop.password_field_focused() == Some(true)
+                        {
+                            self.ui.report(&Report::Result { ok: false, text: "a password field".into() });
+                            self.trace(&format!("{number}\tpassword field: nothing typed"));
+                            results.push(ActionResult::failed(
+                                "Nothing was typed: the keyboard's focus is in a password field, and \
+                                 ClawDive does not type into those. Ask the user to fill it in (use \
+                                 \"ask\"), then continue.",
+                            ));
+                            stopped = Some("an earlier action in this call failed");
+                            break;
                         }
 
                         // Nothing is done in an app the user keeps private,
@@ -1044,6 +1197,12 @@ impl<'a> Agent<'a> {
                             answer
                         });
                         self.timings.user += user_time;
+                        if asked {
+                            // Answering the prompt took the user's mouse or
+                            // keyboard. That is not a takeover.
+                            last_pointer = None;
+                            self.desktop.user_input_seen();
+                        }
 
                         match authorization {
                             Authorization::Declined(_) => {
@@ -1101,6 +1260,20 @@ impl<'a> Agent<'a> {
                                         Action::Drag { to, .. } => Some(frame.to_screen(*to)),
                                         _ => agent_pointer,
                                     };
+                                    // Where the agent left the pointer is
+                                    // where it is expected to be found.
+                                    if matches!(
+                                        approved.action(),
+                                        Action::Click { .. }
+                                            | Action::Move { .. }
+                                            | Action::Scroll { .. }
+                                            | Action::Drag { .. }
+                                    ) {
+                                        last_pointer =
+                                            agent_pointer.map(|p| (i64::from(p.x), i64::from(p.y)));
+                                    }
+                                    has_acted = true;
+                                    acted = true;
                                 }
                                 self.ui.report(&Report::Result { ok: !failed, text: text.clone() });
                                 self.settle();
@@ -1130,28 +1303,60 @@ impl<'a> Agent<'a> {
             let text = batch_feedback(&steps, &results, not_run);
             let is_error = results.iter().any(|result| result.failed);
             let feedback = if screen_may_have_changed {
-                match self.after_step(number, &mut frame, text, is_error) {
+                match self.after_step(number, &mut frame, text, is_error, acted) {
                     Ok(feedback) => feedback,
                     Err(error) => return Outcome::Failed { error: format!("{error:#}"), steps: number },
                 }
             } else {
                 Feedback { text, is_error, follow_up: Vec::new() }
             };
+            // A task whose actions have stopped having any effect is stuck.
+            // Going on would spend the rest of its steps on the same thing.
+            let limit = self.config.agent.stall_steps;
+            if limit > 0 && self.idle_steps >= limit {
+                return Outcome::Failed {
+                    error: format!(
+                        "stuck: the last {} steps acted on the screen and nothing on it changed",
+                        self.idle_steps
+                    ),
+                    steps: number,
+                };
+            }
             turns.push(feedback_turn(&reply, feedback));
         }
     }
 
     /// Takes the screenshot that follows a step and packages the feedback.
+    /// `acted` says whether the step performed anything on the screen; if
+    /// it did and the screen looks as it did before, the model is told.
     fn after_step(
         &mut self,
         number: u32,
         frame: &mut Frame,
-        text: String,
+        mut text: String,
         is_error: bool,
+        acted: bool,
     ) -> Result<Feedback> {
         let shot = self.shoot(&format!("step-{number:03}"))?;
         frame.image = shot.image.size;
         frame.screen = shot.screen;
+        match (&self.seen_before, &self.seen) {
+            (Some(before), Some(now)) if before.same_screen(now) => {
+                if acted {
+                    self.idle_steps += 1;
+                }
+            }
+            _ => self.idle_steps = 0,
+        }
+        if self.idle_steps >= 2 {
+            text.push_str(&format!(
+                "\n\nNote: nothing visible changed on the screen after your last {} calls. If something \
+                 should have changed, your actions are not having an effect: try another way, ask the \
+                 user, or finish.",
+                self.idle_steps
+            ));
+            self.trace(&format!("{number}\tno change on the screen for {} steps", self.idle_steps));
+        }
         Ok(Feedback {
             text,
             is_error,

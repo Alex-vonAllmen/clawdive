@@ -83,6 +83,20 @@ pub enum ConfirmUi {
     Terminal,
 }
 
+/// What the agent does when the user uses the mouse or keyboard themselves
+/// while a task runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserInput {
+    /// Wait until the user has stopped, then look at the screen again and
+    /// go on.
+    Pause,
+    /// End the task.
+    Stop,
+    /// Carry on regardless, as before this setting existed.
+    Ignore,
+}
+
 /// How text is entered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -237,6 +251,15 @@ pub struct AgentConfig {
     /// The user's own words that make a button or link one to ask about, on
     /// top of the built-in list.
     pub label_words: Vec<String>,
+    /// What to do when the user uses the mouse or keyboard themselves
+    /// while a task runs.
+    pub user_input: UserInput,
+    /// With `user_input = "pause"`: how many seconds after the user's last
+    /// input the task goes on.
+    pub resume_after_secs: u64,
+    /// End a task after this many steps in a row whose actions changed
+    /// nothing on the screen. 0 turns the check off.
+    pub stall_steps: u32,
 }
 
 impl Default for AgentConfig {
@@ -249,6 +272,9 @@ impl Default for AgentConfig {
             typing: Typing::Paste,
             label_check: true,
             label_words: Vec::new(),
+            user_input: UserInput::Pause,
+            resume_after_secs: 3,
+            stall_steps: 4,
         }
     }
 }
@@ -537,6 +563,9 @@ pub struct PrivacyConfig {
     /// Blank text on the screen that looks like a secret, where the
     /// desktop can read the text in a screenshot.
     pub redact_screen: bool,
+    /// Let the agent type into password fields. Off by default: a password
+    /// the agent could type would have had to pass through the model.
+    pub type_into_password_fields: bool,
 }
 
 /// The apps kept private unless the user says otherwise: password managers,
@@ -562,6 +591,7 @@ impl Default for PrivacyConfig {
             patterns: Vec::new(),
             private_apps: DEFAULT_PRIVATE_APPS.iter().map(|app| (*app).to_string()).collect(),
             redact_screen: true,
+            type_into_password_fields: false,
         }
     }
 }
@@ -731,6 +761,9 @@ impl Config {
             if app.trim().is_empty() || app.chars().count() > 100 || app.chars().any(char::is_control) {
                 bail!("privacy.private_apps: {app:?} is not an app's name");
             }
+        }
+        if self.agent.resume_after_secs > 600 {
+            bail!("agent.resume_after_secs must be at most 600");
         }
         if self.agent.label_words.len() > 200 {
             bail!("agent.label_words takes at most 200 entries");
@@ -928,6 +961,14 @@ confirm = "risky"
 confirm_ui = {confirm_ui:?}
 # Move the pointer into the top-left corner of the screen to stop a run.
 stop_corner = true
+# When you use the mouse or keyboard yourself while a task runs: "pause"
+# waits until you have stopped for resume_after_secs, then looks at the
+# screen again and goes on; "stop" ends the task; "ignore" carries on.
+user_input = "pause"
+resume_after_secs = 3
+# End a task after this many steps in a row that changed nothing on the
+# screen: it is stuck. 0 turns this off.
+stall_steps = 4
 # "paste" enters text through the clipboard: exact, fast and untouched by
 # autocorrect, but it replaces the clipboard for a moment (plain text is put
 # back; a copied image or file is lost). "keys" types key by key instead.
@@ -1062,6 +1103,10 @@ private_apps = {private_apps}
 # above. Only the Mac app can read text in a screenshot; the command line
 # cannot, and sends the text as it is.
 redact_screen = true
+# ClawDive does not type into password fields: a password it could type
+# would have passed through the model. Fill those in yourself, or let your
+# password manager. true lifts this.
+type_into_password_fields = false
 "#,
             base_url = m.base_url,
             api_key_env = m.api_key_env,

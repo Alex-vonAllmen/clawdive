@@ -825,6 +825,66 @@ fn engine_blanks_private_windows_and_secrets_before_the_model_sees_the_screen() 
 }
 
 #[test]
+fn engine_asks_the_host_about_password_fields_and_yields_to_the_user() {
+    // The host can say where the keyboard's focus is. It is in a password
+    // field, so nothing is typed and the model is told why.
+    let (address, seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "type", "text": "hunter2"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Left to the user."}]))),
+    ]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["windows", "focus"]}));
+    let finished = host.run("log in", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("focus") => json!({"ok": true, "secure": true, "role": "AXTextField"}),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done");
+    assert_eq!(host.of_type("focus").len(), 1);
+    assert!(host.of_type("perform").is_empty());
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert!(requests[1].body.to_string().contains("ClawDive does not type into those"));
+
+    // The host reports that the user took the mouse after the first
+    // action. The second is held back and the model looks again.
+    let (address, seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+n"}]))),
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+a"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Stopped there."}]))),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[model]\nprovider = \"openai\"\nbase_url = \"{address}\"\nmodel = \"fake\"\n\n\
+             [agent]\nresume_after_secs = 0\n"
+        ),
+    )
+    .unwrap();
+    let mut host = EngineHost::start(&["--config", config.to_str().unwrap()]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished = host.run("make a note", |request, host| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("perform") => {
+            host.send(json!({"type": "user_input"}));
+            json!({"ok": true})
+        }
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done");
+    assert_eq!(host.of_type("perform").len(), 1);
+    let infos: Vec<&str> = host.of_type("info").iter().filter_map(|m| m["text"].as_str()).collect();
+    assert!(
+        infos.iter().any(|text| text.starts_with("paused: you are using the mouse or keyboard")),
+        "{infos:?}"
+    );
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert!(requests[2].body.to_string().contains("the user used the mouse or keyboard themselves"));
+}
+
+#[test]
 fn engine_stops_between_actions_when_the_host_says_stop() {
     let (address, _seen) = serve(vec![(
         200,

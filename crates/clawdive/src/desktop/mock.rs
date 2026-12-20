@@ -59,6 +59,18 @@ pub struct MockDesktop {
     pub text_fails: bool,
     /// The apps the agent asked to have left out of captures.
     pub kept_out: Vec<String>,
+    /// Whether the keyboard's focus is in a password field. `None` makes
+    /// this a desktop that cannot tell.
+    pub password_field: Option<bool>,
+    /// What to answer when asked whether the user used the mouse or
+    /// keyboard, one entry per question; `false` once used up.
+    pub user_input_script: VecDeque<bool>,
+    /// The screen changes a little with every action, as a real one does.
+    /// Set to `false` for a screen on which actions have no effect. Only
+    /// applies while `after_action` and `resting` are left alone.
+    pub responsive: bool,
+    /// How many actions have been performed.
+    performed: u32,
     /// What the screen shows in the captures that follow an action, one
     /// entry per capture; `None` is the plain screen. Captures beyond the
     /// list show `resting`. Lets a test keep the screen changing for a
@@ -91,6 +103,10 @@ impl MockDesktop {
             text: None,
             text_fails: false,
             kept_out: Vec::new(),
+            password_field: None,
+            user_input_script: VecDeque::new(),
+            responsive: true,
+            performed: 0,
             after_action: Vec::new(),
             resting: None,
             // The first screenshot of a run is of a screen at rest.
@@ -157,7 +173,12 @@ impl Desktop for MockDesktop {
 
     fn capture(&mut self) -> Result<RawCapture> {
         self.events.push(Event::Capture);
-        let block = self.after_action.get(self.since_action).copied().unwrap_or(self.resting);
+        let mut block = self.after_action.get(self.since_action).copied().unwrap_or(self.resting);
+        // Unless a test scripts the screen, every action leaves a mark on
+        // it: a small block that sits somewhere else after each one.
+        if self.responsive && self.after_action.is_empty() && self.resting.is_none() && self.performed > 0 {
+            block = Some((40 + (self.performed % 7) * 60, self.pixels.h.saturating_sub(120), 40, 40));
+        }
         self.since_action = self.since_action.saturating_add(1);
         let known = self.cached.iter().find(|(size, shown, _)| *size == self.pixels && *shown == block);
         let bytes = match known {
@@ -173,6 +194,14 @@ impl Desktop for MockDesktop {
 
     fn keep_out(&mut self, apps: &[String]) {
         self.kept_out = apps.to_vec();
+    }
+
+    fn password_field_focused(&mut self) -> Option<bool> {
+        self.password_field
+    }
+
+    fn user_input_seen(&mut self) -> bool {
+        self.user_input_script.pop_front().unwrap_or(false)
     }
 
     fn windows(&mut self) -> Option<Vec<Window>> {
@@ -198,6 +227,7 @@ impl Desktop for MockDesktop {
 
     fn perform(&mut self, approved: &Approved, frame: &Frame) -> Result<()> {
         self.since_action = 0;
+        self.performed += 1;
         let action = approved.action().clone();
         let points = match &action {
             Action::Click { at, .. } | Action::Move { at } | Action::Scroll { at, .. } => {
