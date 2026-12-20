@@ -215,7 +215,7 @@ The limits:
 - **On the command line a private app's window is blacked out in full**, also where another window lies over it, because nothing there can vouch that the window in front is not see-through. Hide the app (⌘H) for a clear view. The Mac app blacks out only the part that shows.
 - **The first read takes most of a minute.** The first time a newly installed or moved copy of the app reads text, macOS prepares its text recognition, which took about 45 seconds on an M2 MacBook Air. The app does this once in the background when it starts; a task begun in that minute waits for it. After that a read takes about a quarter of a second.
 - **Reading text from an image misreads now and then**, and a secret has to have a telltale shape to be found. A password in a sentence, a private conversation in an app that is not on your list, a photo: these pass. The surest protection is the list of private apps.
-- Blacking out secrets has been seen working in the Mac app. Leaving private apps out has not run on a real Mac yet.
+- Both have been seen working in the Mac app, once each: a password manager's windows left out, and a line with a token blacked out. On the command line neither has run on a real Mac.
 
 ### A model for each job
 
