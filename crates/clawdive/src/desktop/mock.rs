@@ -78,6 +78,10 @@ pub struct MockDesktop {
     pub after_action: Vec<Option<Block>>,
     /// What the screen shows once `after_action` is used up.
     pub resting: Option<Block>,
+    /// What the next captures show, whatever came before: one entry per
+    /// capture, used before `after_action` and `resting`. Lets a test
+    /// change the screen between the model's screenshot and its action.
+    pub next_captures: VecDeque<Option<Block>>,
     /// Captures taken since the last action.
     since_action: usize,
     /// Set to make the desktop report that the user asked for a stop.
@@ -109,6 +113,7 @@ impl MockDesktop {
             performed: 0,
             after_action: Vec::new(),
             resting: None,
+            next_captures: VecDeque::new(),
             // The first screenshot of a run is of a screen at rest.
             since_action: usize::MAX,
             stop: std::sync::Arc::default(),
@@ -180,6 +185,9 @@ impl Desktop for MockDesktop {
             block = Some((40 + (self.performed % 7) * 60, self.pixels.h.saturating_sub(120), 40, 40));
         }
         self.since_action = self.since_action.saturating_add(1);
+        if let Some(scripted) = self.next_captures.pop_front() {
+            block = scripted;
+        }
         let known = self.cached.iter().find(|(size, shown, _)| *size == self.pixels && *shown == block);
         let bytes = match known {
             Some((_, _, bytes)) => bytes.clone(),

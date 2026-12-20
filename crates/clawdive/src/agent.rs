@@ -297,7 +297,7 @@ impl<'a> Agent<'a> {
         };
         // Kept to tell, after the next step, whether it changed anything.
         self.seen_before = self.seen.take();
-        if self.config.agent.stall_steps > 0 {
+        if self.config.agent.stall_steps > 0 || self.config.agent.stale_check {
             self.seen = look.image().ok().map(Print::fine);
         }
         // What must not leave this machine is found before the image is
@@ -524,6 +524,27 @@ impl<'a> Agent<'a> {
         self.settled = last;
         self.timings.settle += started.elapsed();
         self.trace(&format!("\tsettled after {} in {looks} look(s)", seconds(started.elapsed())));
+    }
+
+    /// Whether the screen around any of `points` differs now from the
+    /// screenshot the model last saw. The look taken to find out is kept
+    /// as the next screenshot if it does.
+    fn changed_since_seen(&mut self, points: &[ScreenPoint], frame: &Frame) -> bool {
+        let Some(seen) = &self.seen else { return false };
+        let started = Instant::now();
+        let Ok(raw) = self.desktop.capture() else { return false };
+        let mut look = Look::new(raw);
+        let Ok(image) = look.image() else { return false };
+        let now = Print::fine(image);
+        let (width, height) = (frame.screen.w.max(1) as f32, frame.screen.h.max(1) as f32);
+        let changed = points
+            .iter()
+            .any(|point| seen.differs_near(&now, point.x as f32 / width, point.y as f32 / height));
+        self.timings.settle += started.elapsed();
+        if changed {
+            self.settled = Some(look);
+        }
+        changed
     }
 
     /// A wait the model asked for: at most `ms`, and over sooner if the
@@ -1025,6 +1046,9 @@ impl<'a> Agent<'a> {
         let mut last_pointer: Option<(i64, i64)> = None;
         let mut has_acted = false;
         let mut early_ends = 0u32;
+        // Whether the turn before was sent back because the screen had
+        // changed. A spot that never holds still is not waited for twice.
+        let mut sent_back_stale = false;
         let yielding = self.config.agent.user_input != UserInput::Ignore && !self.options.dry_run;
 
         loop {
@@ -1271,6 +1295,40 @@ impl<'a> Agent<'a> {
                                     Some("the user used the Mac meanwhile; look at the new screenshot first");
                                 break;
                             }
+                        }
+
+                        // The model took seconds to decide. If the spot it
+                        // aims at is no longer what it saw, the click would
+                        // land on something else: it gets the new screen.
+                        let aimed: Vec<ScreenPoint> = match &step.action {
+                            Action::Click { at, .. } => vec![frame.to_screen(*at)],
+                            Action::Drag { from, to } => vec![frame.to_screen(*from), frame.to_screen(*to)],
+                            _ => Vec::new(),
+                        };
+                        if !aimed.is_empty()
+                            && self.config.agent.stale_check
+                            && !self.options.dry_run
+                            && !screen_may_have_changed
+                            && !sent_back_stale
+                            && self.changed_since_seen(&aimed, &frame)
+                        {
+                            sent_back_stale = true;
+                            screen_may_have_changed = true;
+                            self.ui.report(&Report::Result {
+                                ok: false,
+                                text: "not run: the screen changed there meanwhile".into(),
+                            });
+                            self.trace(&format!("{number}\tstale: {}", step.action.describe()));
+                            results.push(ActionResult::failed(
+                                "Not run: the screen changed where this was aimed while you were deciding, so \
+                                 it would have landed on something else. Look at the new screenshot and send \
+                                 the action again if it still applies.",
+                            ));
+                            stopped = Some("the screen changed meanwhile; look at the new screenshot first");
+                            break;
+                        }
+                        if !aimed.is_empty() {
+                            sent_back_stale = false;
                         }
 
                         // Not into a password field. A password the agent

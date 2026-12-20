@@ -604,10 +604,11 @@ fn engine_runs_a_batch_through_the_host() {
             json!({"action": "type", "text": "Zürich", "method": "paste"}),
         ]
     );
-    // One screenshot before the task, then two looks after each action: the
-    // second shows that the screen is still, and the last of all is the
-    // screenshot the model gets, so none is taken for it.
-    assert_eq!(host.of_type("capture").len(), 7);
+    // One screenshot before the task; one look before the click, to see
+    // that its target is as the model saw it; then two looks after each
+    // action: the second shows that the screen is still, and the last of
+    // all is the screenshot the model gets, so none is taken for it.
+    assert_eq!(host.of_type("capture").len(), 8);
     let steps: Vec<&str> = host.of_type("step").iter().map(|m| m["action"].as_str().unwrap()).collect();
     assert_eq!(steps, vec!["click at (320, 200)", "press cmd+a", "type \"Zürich\"", "done"]);
     assert_eq!(host.of_type("step")[0]["note"], "Focus the field");

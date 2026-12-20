@@ -77,6 +77,35 @@ impl Print {
                 <= SAME_SCREEN_CELLS
     }
 
+    /// Whether two fine prints differ around a point, given as fractions
+    /// of the screen's width and height. The part looked at is about a
+    /// tenth of the screen each way: what a click there lands on, and its
+    /// surroundings. What happens elsewhere on the screen, a clock or a
+    /// video, does not count.
+    pub fn differs_near(&self, other: &Print, x: f32, y: f32) -> bool {
+        const HALF_COLUMNS: i64 = 13;
+        const HALF_ROWS: i64 = 8;
+        /// A text cursor or a hover highlight changes a handful of cells.
+        const CHANGED: usize = 10;
+        let (columns, rows) = (i64::from(FINE_COLUMNS), i64::from(FINE_ROWS));
+        if self.cells.len() != (columns * rows) as usize || self.cells.len() != other.cells.len() {
+            return false;
+        }
+        let centre =
+            |fraction: f32, cells: i64| ((fraction.clamp(0.0, 1.0) * cells as f32) as i64).min(cells - 1);
+        let (column, row) = (centre(x, columns), centre(y, rows));
+        let mut differing = 0;
+        for r in (row - HALF_ROWS).max(0)..=(row + HALF_ROWS).min(rows - 1) {
+            for c in (column - HALF_COLUMNS).max(0)..=(column + HALF_COLUMNS).min(columns - 1) {
+                let cell = (r * columns + c) as usize;
+                if self.cells[cell].abs_diff(other.cells[cell]) > NOTICEABLE {
+                    differing += 1;
+                }
+            }
+        }
+        differing > CHANGED
+    }
+
     /// The share of cells, 0 to 1, whose brightness differs noticeably.
     pub fn changed(&self, other: &Print) -> f32 {
         let differing =

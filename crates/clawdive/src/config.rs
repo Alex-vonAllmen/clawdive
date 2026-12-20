@@ -263,6 +263,9 @@ pub struct AgentConfig {
     /// End a task after this many steps in a row whose actions changed
     /// nothing on the screen. 0 turns the check off.
     pub stall_steps: u32,
+    /// Look again before a click or a drag, and do not make it if the spot
+    /// it is aimed at has changed since the screenshot it was decided on.
+    pub stale_check: bool,
 }
 
 impl Default for AgentConfig {
@@ -279,6 +282,7 @@ impl Default for AgentConfig {
             user_input: UserInput::Pause,
             resume_after_secs: 3,
             stall_steps: 4,
+            stale_check: true,
         }
     }
 }
@@ -1007,6 +1011,11 @@ resume_after_secs = 3
 # End a task after this many steps in a row that changed nothing on the
 # screen: it is stuck. 0 turns this off.
 stall_steps = 4
+# A model takes seconds to decide, and the screen can change meanwhile: a
+# dialog appears, a page finishes loading and moves. Before a click or a
+# drag ClawDive looks again, and if the spot it is aimed at has changed it
+# sends the model the new screen in place of acting. false turns this off.
+stale_check = true
 # "paste" enters text through the clipboard: exact, fast and untouched by
 # autocorrect, but it replaces the clipboard for a moment (plain text is put
 # back; a copied image or file is lost). "keys" types key by key instead.

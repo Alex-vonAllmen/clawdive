@@ -602,6 +602,8 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 **Step and cost limits.** A run ends after `max_steps` steps (40 by default), or once it has cost `max_cost` dollars (no limit by default; set one under `[agent]`, for example `max_cost = 1.5`). The cost limit is checked before each model call, so a run ends at most one call past it, and calls whose price is not known do not count. These two limits are what bounds a task that cannot be done: the agent is told to keep trying other ways until the task is done, not to stop after a few failed attempts. When it reports a task as not achieved while turns are left, that report is not accepted at first: it is sent back, twice at most, to try the ways it has not tried. A task the command-line tools could not do goes on to the screen instead of ending. A summary that begins with "Not achieved" is the agent's own word that it did not get there.
 
+**A click on a screen that moved.** A model takes seconds to decide, and a dialog can appear in that time where its click is going. Before a click or a drag ClawDive looks again; if the spot aimed at has changed since the screenshot the model saw, the click is not made and the model gets the new screen. `stale_check = false` under `[agent]` turns this off.
+
 **Your open tabs and windows.** The agent is told to open a new tab for a web page a task needs, and to leave tabs and windows it did not open as they are, unless the task is about one of them. This is an instruction to the model, not something ClawDive enforces.
 
 **Benchmark tasks.** Tasks that once went wrong are kept word for word, with every run recorded, in [docs/benchmarks.md](docs/benchmarks.md).

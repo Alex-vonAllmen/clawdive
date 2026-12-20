@@ -122,6 +122,9 @@ fn config() -> Config {
     // The pointer's position is scripted in some tests for the stop
     // gesture; yielding to the user has tests of its own.
     config.agent.user_input = UserInput::Ignore;
+    // The look before a click, to see whether its target has changed, has
+    // tests of its own; without it a test counts only the loop's captures.
+    config.agent.stale_check = false;
     config
 }
 
@@ -1412,6 +1415,60 @@ fn a_screen_that_is_still_changing_is_waited_for() {
     // One opening screenshot; four looks at a moving window; a fifth that
     // matches the fourth.
     assert_eq!(desktop.captures(), 6);
+}
+
+#[test]
+fn a_click_is_not_made_where_the_screen_changed_while_the_model_decided() {
+    let script = || {
+        ScriptedModel::new(vec![
+            call(json!({"action": "click", "x": 700, "y": 400, "note": "Press Save"})),
+            call(
+                json!({"action": "click", "x": 700, "y": 400, "note": "Press Save, now that I have looked"}),
+            ),
+            call(json!({"action": "done", "summary": "ok"})),
+        ])
+    };
+    let mut checking = config();
+    checking.agent.stale_check = true;
+
+    // The model sees a plain screen. By the time it has decided, a dialog
+    // covers the spot: the click is held, and the model gets the dialog.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    desktop.resting = window(1000);
+    desktop.next_captures = [None].into();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&checking, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(matches!(outcome, Outcome::Done { steps: 3, .. }), "{outcome:?}");
+    let said = result_text(&model, 1);
+    assert!(said.contains("the screen changed where this was aimed"), "{said}");
+    // The second time the spot is as the model saw it, and the click is made.
+    assert_eq!(desktop.performed().len(), 1);
+    assert!(result_text(&model, 2).contains("Done"));
+
+    // A change somewhere else on the screen, a clock or a banner, does not
+    // hold a click.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "x": 700, "y": 400})),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    desktop.resting = Some((2600, 1700, 300, 200));
+    desktop.next_captures = [None].into();
+    let mut ui = ScriptedUi::default();
+    run(&checking, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 1);
+    assert!(result_text(&model, 1).contains("Done"));
+
+    // A spot that never holds still is not waited for twice in a row.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    desktop.resting = window(1000);
+    desktop.responsive = false;
+    desktop.next_captures = [None, window(1000), None].into();
+    let mut ui = ScriptedUi::default();
+    run(&checking, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 1);
 }
 
 #[test]
