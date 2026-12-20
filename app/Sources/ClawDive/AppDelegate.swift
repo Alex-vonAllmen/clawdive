@@ -592,22 +592,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "step":
             let number = (message["number"] as? NSNumber)?.intValue ?? 0
             let action = message["action"] as? String ?? ""
-            overlay.show("\(number) · \(action)")
+            // What the agent does, and below it the model's own sentence
+            // on what the step is for.
+            overlay.show("\(number) · \(action)", detail: message["note"] as? String ?? "", kind: .working)
 
         case "result":
             if message["ok"] as? Bool == false {
-                overlay.show("Failed: \(message["text"] as? String ?? "")")
+                overlay.show("That did not work", detail: message["text"] as? String ?? "", kind: .problem)
             }
 
         case "info":
-            overlay.show(message["text"] as? String ?? "", for: 8)
+            let text = message["text"] as? String ?? ""
+            overlay.show(text, kind: text.hasPrefix("paused") ? .paused : .notice, for: 8)
 
         case "finished":
             finishTask()
             let text = message["text"] as? String ?? ""
             let outcome = message["outcome"] as? String ?? ""
             let prefix = outcome == "done" ? "Done" : outcome == "stopped" ? "Stopped" : "Did not finish"
-            overlay.show(text.isEmpty ? prefix : "\(prefix): \(text)", for: 12)
+            // A longer answer stays up longer: it is all the user sees of it.
+            let reading = min(max(12, Double(text.count) / 12), 40)
+            overlay.show(
+                prefix, detail: text, kind: outcome == "done" ? .done : outcome == "stopped" ? .notice : .problem,
+                for: reading)
             if let usage = message["usage"] as? JSONObject, let lines = usage["summary"] as? [String], let last = lines.last {
                 setState(last)
             }
@@ -662,7 +669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 session.cancel()
                 self.dictation = nil
                 self.composer.setMode(.typing)
-                self.overlay.show(problem.localizedDescription, for: 8)
+                self.overlay.show(problem.localizedDescription, kind: .problem, for: 8)
             } else {
                 // The longest time is over: as if the user had stopped it.
                 self.finishListening(run: false)
@@ -672,7 +679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, self.dictation === session, let problem else { return }
             self.dictation = nil
             self.composer.setMode(.typing)
-            self.overlay.show(problem.localizedDescription, for: 10)
+            self.overlay.show(problem.localizedDescription, kind: .problem, for: 10)
         }
     }
 
@@ -736,7 +743,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if result.succeeded {
                     self.composer.setText(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
                 } else {
-                    self.overlay.show("What you said could not be written down: \(result.problem)", for: 10)
+                    self.overlay.show(
+                        "What you said could not be written down", detail: result.problem, kind: .problem, for: 10)
                 }
             }
         }
@@ -754,7 +762,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         taskRunning = true
         setMood(.working)
         stopItem.isEnabled = true
-        overlay.show("Starting…")
+        overlay.show("Starting…", kind: .working)
         engine.send(["type": "run", "task": task])
     }
 
@@ -772,7 +780,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func stopTask() {
         guard taskRunning else { return }
-        overlay.show("Stopping…")
+        overlay.show("Stopping…", kind: .working)
         engine?.send(["type": "stop"])
     }
 

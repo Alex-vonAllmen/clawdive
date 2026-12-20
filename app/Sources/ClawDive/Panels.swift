@@ -239,16 +239,64 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
 }
 
-/// A small status line at the top of the screen that shows what the agent
-/// is doing. It ignores the mouse and is left out of screenshots.
+/// The status panel at the top of the screen that shows what the agent is
+/// doing. It ignores the mouse and is left out of screenshots.
+///
+/// A message has a first line that says what is happening and, where there
+/// is more to say, further text below it. The panel grows to fit: nothing
+/// is cut off at the end of a line, and long text wraps over a few lines.
+/// An icon in front shows the kind of message at a glance.
 final class StatusOverlay {
+    enum Kind {
+        /// The agent is doing something.
+        case working
+        /// Something the user should know: what was kept back, what is waited for.
+        case notice
+        /// The agent waits for the user.
+        case paused
+        /// The task ended as asked.
+        case done
+        /// Something did not work.
+        case problem
+
+        var symbol: String {
+            switch self {
+            case .working: return "cursorarrow.motionlines"
+            case .notice: return "info.circle.fill"
+            case .paused: return "pause.circle.fill"
+            case .done: return "checkmark.circle.fill"
+            case .problem: return "exclamationmark.triangle.fill"
+            }
+        }
+
+        var tint: NSColor {
+            switch self {
+            case .working: return .controlAccentColor
+            case .notice: return .secondaryLabelColor
+            case .paused: return .systemYellow
+            case .done: return .systemGreen
+            case .problem: return .systemOrange
+            }
+        }
+    }
+
     private let panel: NSPanel
-    private let label = NSTextField(labelWithString: "")
+    private let icon = NSImageView()
+    private let title = NSTextField(wrappingLabelWithString: "")
+    private let detail = NSTextField(wrappingLabelWithString: "")
     private var hideTimer: Timer?
+
+    /// The space around the text, and the room the icon takes.
+    private static let padding: CGFloat = 12
+    private static let iconSize: CGFloat = 20
+    private static let titleFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private static let detailFont = NSFont.systemFont(ofSize: 12)
+    private static let titleLines = 3
+    private static let detailLines = 5
 
     init() {
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 34),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 40),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -259,28 +307,77 @@ final class StatusOverlay {
         panel.sharingType = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
 
-        let background = roundedBackground(cornerRadius: 10)
-        background.frame = NSRect(x: 0, y: 0, width: 560, height: 34)
+        let background = roundedBackground(cornerRadius: 12)
+        background.frame = NSRect(x: 0, y: 0, width: 560, height: 40)
         background.autoresizingMask = [.width, .height]
 
-        label.frame = NSRect(x: 14, y: 8, width: 532, height: 18)
-        label.autoresizingMask = [.width]
-        label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.lineBreakMode = .byTruncatingTail
-        label.alignment = .center
-        background.addSubview(label)
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        background.addSubview(icon)
+
+        title.font = Self.titleFont
+        title.maximumNumberOfLines = Self.titleLines
+        title.lineBreakMode = .byWordWrapping
+        title.cell?.truncatesLastVisibleLine = true
+        background.addSubview(title)
+
+        detail.font = Self.detailFont
+        detail.textColor = .secondaryLabelColor
+        detail.maximumNumberOfLines = Self.detailLines
+        detail.lineBreakMode = .byWordWrapping
+        detail.cell?.truncatesLastVisibleLine = true
+        background.addSubview(detail)
         panel.contentView = background
     }
 
-    /// Shows `text`. With `seconds`, the overlay hides itself afterwards.
-    func show(_ text: String, for seconds: TimeInterval? = nil) {
+    /// How much room `text` needs in `font` when it may be `width` wide and
+    /// at most `lines` lines long.
+    private static func size(of text: String, font: NSFont, width: CGFloat, lines: Int) -> NSSize {
+        guard !text.isEmpty else { return .zero }
+        let bounds = (text as NSString).boundingRect(
+            with: NSSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+        let line = NSLayoutManager().defaultLineHeight(for: font)
+        return NSSize(width: ceil(bounds.width) + 4, height: min(ceil(bounds.height), ceil(line) * CGFloat(lines)))
+    }
+
+    /// Shows a message. `title` says what is happening; `detail` is the rest,
+    /// if there is more. With `seconds`, the panel hides itself afterwards.
+    func show(_ title: String, detail: String = "", kind: Kind = .notice, for seconds: TimeInterval? = nil) {
         hideTimer?.invalidate()
         hideTimer = nil
-        label.stringValue = text
-        if let screen = NSScreen.main {
-            let frame = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.maxY - panel.frame.height - 8))
-        }
+
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let beside = Self.padding + Self.iconSize + 10
+        // As wide as the text wants, between a width that does not jump
+        // about for short messages and most of the screen.
+        let widest = min(820, screen.width - 80) - beside - Self.padding
+        let wanted = max(
+            Self.size(of: title, font: Self.titleFont, width: .greatestFiniteMagnitude, lines: 1).width,
+            Self.size(of: detail, font: Self.detailFont, width: .greatestFiniteMagnitude, lines: 1).width)
+        let textWidth = min(max(wanted, 380), widest)
+        let titleSize = Self.size(of: title, font: Self.titleFont, width: textWidth, lines: Self.titleLines)
+        let detailSize = Self.size(of: detail, font: Self.detailFont, width: textWidth, lines: Self.detailLines)
+        let gap: CGFloat = detail.isEmpty || title.isEmpty ? 0 : 3
+        let textHeight = max(titleSize.height + gap + detailSize.height, Self.iconSize)
+        let size = NSSize(width: beside + textWidth + Self.padding, height: textHeight + 2 * Self.padding)
+
+        self.title.stringValue = title
+        self.detail.stringValue = detail
+        self.detail.isHidden = detail.isEmpty
+        icon.image = NSImage(systemSymbolName: kind.symbol, accessibilityDescription: nil)
+        icon.contentTintColor = kind.tint
+
+        panel.setFrame(
+            NSRect(x: screen.midX - size.width / 2, y: screen.maxY - size.height - 8, width: size.width, height: size.height),
+            display: true)
+        // From the top down: the first line, then the rest. The icon sits
+        // beside the first line.
+        let top = size.height - Self.padding
+        self.title.frame = NSRect(x: beside, y: top - titleSize.height, width: textWidth, height: titleSize.height)
+        self.detail.frame = NSRect(
+            x: beside, y: top - titleSize.height - gap - detailSize.height, width: textWidth, height: detailSize.height)
+        icon.frame = NSRect(x: Self.padding, y: top - Self.iconSize + 1, width: Self.iconSize, height: Self.iconSize)
+
         panel.orderFrontRegardless()
         if let seconds {
             hideTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
