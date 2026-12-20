@@ -570,6 +570,41 @@ fn with_usage(turn: Result<AssistantTurn, LlmError>, usage: CallUsage) -> Result
 }
 
 #[test]
+fn a_task_ends_when_it_has_cost_what_the_user_allows() {
+    let priced = |dollars: f64| CallUsage {
+        tokens: Tokens { input: 1_000, cache_read: 0, cache_write: 0, output: 50 },
+        cost: Cost::ListPrice(dollars),
+    };
+    let script = || {
+        ScriptedModel::new(vec![
+            with_usage(call(json!({"action": "click", "x": 10, "y": 10})), priced(0.04)),
+            with_usage(call(json!({"action": "wait", "ms": 20})), priced(0.04)),
+            with_usage(call(json!({"action": "wait", "ms": 20})), priced(0.04)),
+            call(json!({"action": "done", "summary": "ok"})),
+        ])
+    };
+
+    // Ten cents: the third call takes it past the limit, and no fourth is made.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut limited = config();
+    limited.agent.max_cost = 0.10;
+    let outcome = run(&limited, &model, &mut desktop, &mut ui, RunOptions::default());
+    let Outcome::Stopped { reason, steps } = outcome else { panic!("expected a stop, got {outcome:?}") };
+    assert_eq!(steps, 3);
+    assert!(reason.contains("cost limit of $0.10") && reason.contains("$0.12 spent"), "{reason}");
+    assert_eq!(model.calls(), 3);
+
+    // No limit, the default: the same task runs to its end.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(matches!(outcome, Outcome::Done { steps: 4, .. }), "{outcome:?}");
+}
+
+#[test]
 fn usage_cost_and_time_are_totalled_per_run() {
     let first = CallUsage {
         tokens: Tokens { input: 1_500, cache_read: 0, cache_write: 1_400, output: 40 },
