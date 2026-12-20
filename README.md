@@ -254,9 +254,21 @@ model = "openai/gpt-4o-mini-transcribe"
 api_key_env = "OPENROUTER_API_KEY"
 ```
 
+A voice model can also run on the Mac itself. Ollama serves the same endpoint, and then nothing you say leaves the machine and no key is needed:
+
+```toml
+[models.voice]
+provider = "openai"
+base_url = "http://localhost:11434/v1"
+model = "lfm3-audio:2b"
+api_key_env = ""
+```
+
+Fetch the model once with `ollama pull lfm3-audio:2b` (1.7 GB). `gemma4:e2b` (4.6 GB), the model Ollama's own documentation uses for this, works as well.
+
 `clawdive transcribe recording.wav` does the same from the command line and prints the text.
 
-Tried against the live OpenRouter service with a synthesised sentence: `openai/gpt-4o-mini-transcribe`, `mistralai/voxtral-mini-transcribe` and `openai/whisper-large-v3-turbo` each returned it correctly in 0.5 to 1.1 seconds. The recording and macOS's recognition in the app have not run on a real Mac yet. ClawDive does not speak its answers.
+Tried against the live OpenRouter service with a synthesised sentence: `openai/gpt-4o-mini-transcribe`, `mistralai/voxtral-mini-transcribe` and `openai/whisper-large-v3-turbo` each returned it correctly in 0.5 to 1.1 seconds. The two local models were tried through Ollama 0.40.25 on four processor cores without a graphics chip, with three synthesised sentences, one of them German: `lfm3-audio:2b` took about 1 second for a 4-second sentence and 3 to 4 seconds for sentences of 8 and 11 seconds, `gemma4:e2b` between 1 and 10 seconds. Both wrote the sentences down correctly apart from product names ("Connie proofs" for Kani, "Claw Haiku" for Claude Haiku), and `lfm3-audio:2b` added the punctuation more reliably. That is one synthetic voice, not a measure of how well either understands you. The recording and macOS's recognition in the app have not run on a real Mac yet. ClawDive does not speak its answers.
 
 ## Approval on your phone
 
