@@ -26,6 +26,11 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
       - run: cargo build --release
+        if: runner.os != 'macOS'
+      # On macOS the release build is the one a release would publish, so
+      # that the script behind the downloads is run on every change.
+      - run: scripts/build-release.sh
+        if: runner.os == 'macOS'
 
   proofs:
     name: Kani proofs

@@ -4,15 +4,25 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (309 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests it on macOS and Linux (322 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## Quick start
 
-You need a Mac, [Rust](https://rustup.rs) 1.88 or later, and a model that accepts images.
+You need a Mac and a model that accepts images.
+
+From source, with [Rust](https://rustup.rs) 1.89 or later:
 
 ```bash
 cargo install --path crates/clawdive
 ```
+
+Without Rust, from the first release on: each release carries the program ready-built for Apple silicon and Intel Macs. This puts it into `~/.local/bin`, which has to be on your `PATH`:
+
+```bash
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/Alex-vonAllmen/clawdive/releases/latest/download/clawdive-macos-universal.tar.gz | tar -xz -C ~/.local/bin
+```
+
+The downloads are not signed with an Apple Developer ID. Fetched with `curl` as above the program runs as it is; a copy downloaded with a browser is held back by macOS until you allow it under System Settings > Privacy & Security. `SHA256SUMS` in the release lists the checksums.
 
 Pick where the model runs:
 
@@ -51,9 +61,19 @@ macOS grants these to the app that launches ClawDive, usually your terminal, und
 
 ### Credentials
 
-- Anthropic: sign in with `ant auth login`, or set `ANTHROPIC_API_KEY`.
-- OpenAI-compatible services: set the variable named by `api_key_env` in the config (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
+- Anthropic: sign in with `ant auth login`, or give ClawDive a key under the name `ANTHROPIC_API_KEY`.
+- OpenAI-compatible services: give it a key under the name in `api_key_env` in the config (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
 - Local servers need none.
+
+A key is looked for in three places, in this order: the environment variable of that name; the macOS Keychain; and the file `~/.config/clawdive/env`, where the Mac app used to keep it.
+
+```bash
+clawdive key set OPENROUTER_API_KEY
+```
+
+asks for the value without showing it and stores it in the Keychain. `clawdive key list` says where each key the configuration names was found, and `clawdive key remove NAME` removes one. With the key in the Keychain, nothing has to set a variable: the app, a terminal and the service at login all find it.
+
+What the Keychain gives you here: the key is encrypted with your login password and is not in a file that a backup or a dotfiles repository picks up. It is stored through macOS's own `security` tool, so other programs running as you can ask that tool for it without a prompt. It protects the key at rest, not from other software on your account. Over SSH the Keychain is usually locked; set the variable there, and `CLAWDIVE_KEYCHAIN=off` skips the lookup.
 
 Behind a corporate proxy, ClawDive follows `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. Model servers on this machine are always reached directly.
 
@@ -392,7 +412,31 @@ Turn it on with care:
 What you should know before turning the MCP server on:
 
 - **It is a way to start tasks on your Mac from wherever the other agent takes orders.** If that agent reads chat messages, mail or web pages, text in them can steer what it asks for. The approval gate is the protection, and in the default `risky` mode it covers sending, deleting, shell commands and the like; clicks and typing run without a prompt. `confirm = "always"` asks before every action.
-- **macOS permissions belong to whatever launches the server.** Screen Recording and Accessibility are granted per app. When an agent launches `clawdive mcp`, they have to be granted to that agent's app or the terminal it runs in. `clawdive mcp --http` started from your own terminal uses the terminal's. A task started without them fails with an explanation. Starting the HTTP server at login without a terminal is untried.
+### Starting the server at login
+
+On a Mac that nobody sits at, the server should not depend on someone opening a terminal after a restart.
+
+```bash
+clawdive service install
+```
+
+sets up a macOS launch agent that runs `clawdive mcp --http` now and at every login, starts it again if it fails, and writes what it says to `~/Library/Logs/ClawDive/mcp-server.log`. `clawdive service status` shows whether it runs and the end of that log; `restart` and `uninstall` do what they say.
+
+Three things differ from a server you start yourself:
+
+- **Permissions.** macOS grants Screen Recording and Accessibility to the program that asks, and that is now `clawdive` itself, not your terminal. The server asks for both when it starts. Turn `clawdive` on in both lists under System Settings > Privacy & Security, then run `clawdive service restart`. The log's first line says what the server has.
+- **Keys.** There is no shell to set variables. Store the key with `clawdive key set`, or sign in with `ant`. `service install` warns if a key is set in the terminal only.
+- **Programs.** The `PATH` of the terminal you install from is written into the service, so that `ant` and your command-line tools are found as they are there. Install again after changing it.
+
+The service file holds no secret: the token for callers is read from `~/.config/clawdive/mcp-token` and keys from the Keychain.
+
+Limits: this has not run on a real Mac yet. It needs a session at the Mac's screen to install, not SSH, and the Mac has to log in by itself after a restart (automatic login) for the server to come up unattended. After an update of `clawdive`, macOS may take the new file for another program and want both permissions granted again; that stops with a build signed by a stable identity, which the downloads are not yet.
+
+### One task at a time
+
+A task from the app, one from a terminal and one from an agent would fight over the same pointer. Each takes a lock on the screen for as long as it runs, and a second one is turned away with a message saying who holds it.
+
+- **macOS permissions belong to whatever launches the server.** Screen Recording and Accessibility are granted per app. When an agent launches `clawdive mcp`, they have to be granted to that agent's app or the terminal it runs in. `clawdive mcp --http` started from your own terminal uses the terminal's. A task started without them fails with an explanation. For a server started at login, see above.
 - **On a Mac without a screen, set up [approval on your phone](#approval-on-your-phone).** A dialog nobody sees is answered by nobody, and the action is declined when it times out.
 - **Status.** Both ways of connecting are tested against the official MCP client SDK on both generations of the protocol (the `initialize` handshake up to 2025-11-25, and the stateless 2026-07-28 revision), and OpenClaw 2026.9.2 connects either way and lists the tools. The HTTP way has had one real run: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a short task on the Mac mini that hosts it, and the task completed. Untried: a task long enough that the agent has to poll, an approval prompt in that setup, and the launched-by-the-agent way on a real Mac.
 
@@ -548,6 +592,10 @@ cargo test --all
 ```
 
 The tests run on Linux and macOS against a scripted model, a recording mock desktop and a local fake model server. `CLAWDIVE_MOCK_DESKTOP=1` makes the binary itself use the mock desktop, so the whole command line can be exercised without a Mac.
+
+### Releases
+
+`scripts/build-release.sh` builds what a release offers: the command-line program for both kinds of Mac in one file, the app where the tree has it, and their checksums. CI runs it on macOS for every change. Pushing a tag that matches the version in `Cargo.toml`, such as `v0.1.0`, makes the Release workflow build the files and publish them as a GitHub release. Started by hand, the workflow builds the same files and keeps them with the run, publishing nothing.
 
 ## Licence
 

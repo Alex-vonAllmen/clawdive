@@ -603,6 +603,7 @@ pub fn serve(
     config: &Config,
     model: &dyn Model,
     options: RunOptions,
+    lock: Option<std::path::PathBuf>,
     input: Box<dyn BufRead + Send>,
     output: Box<dyn Write>,
 ) -> Result<()> {
@@ -633,6 +634,22 @@ pub fn serve(
                 let mut desktop =
                     RemoteDesktop { host: host.clone(), typing: config.agent.typing, keep_out: Vec::new() };
                 let mut screen = RemoteUi { host: host.clone() };
+                // One task at a time on the screen, whoever starts it: a
+                // task from a terminal or from another agent holds the same
+                // lock. It is given back when this task is over.
+                let held = lock
+                    .as_deref()
+                    .map(|path| crate::desktop::lock::DesktopLock::acquire(path, "a task from the Mac app"))
+                    .transpose();
+                let _held = match held {
+                    Ok(held) => held,
+                    Err(error) => {
+                        host.borrow_mut().send(json!({
+                            "type": "finished", "outcome": "failed", "steps": 0, "text": format!("{error:#}"),
+                        }));
+                        continue;
+                    }
+                };
                 // Every approval prompt goes through the approval interface,
                 // which delivers it to the host, the user's phone or both,
                 // and records it. Everything else still goes to the host.

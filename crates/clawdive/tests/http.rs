@@ -296,6 +296,8 @@ fn clawdive() -> Command {
     // Tests that are not about the approval log keep it off, so nothing is
     // written to the developer's own log.
     command.env("CLAWDIVE_AUDIT_LOG", "off");
+    // Nor is the developer's own Keychain asked for keys.
+    command.env("CLAWDIVE_KEYCHAIN", "off");
     command
 }
 
@@ -1334,6 +1336,124 @@ fn engine_takes_approval_from_the_phone_and_cancels_the_hosts_prompt() {
     assert_eq!(cancels.len(), 1);
     assert_eq!(cancels[0]["id"], confirms[0]["id"]);
     assert_eq!(host.of_type("perform").len(), 1);
+}
+
+#[test]
+fn key_list_says_where_each_key_the_configuration_names_is_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[model]\nprovider = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+         api_key_env = \"CLAWDIVE_TEST_MAIN_KEY\"\n\n[models.commander]\nprovider = \"openai\"\n\
+         base_url = \"http://127.0.0.1:9/v1\"\nmodel = \"small\"\napi_key_env = \"CLAWDIVE_TEST_SMALL_KEY\"\n",
+    )
+    .unwrap();
+    // One key in the environment, the other in the env file next to the
+    // configuration, where the Mac app used to put it.
+    let home = directory.path().join("home");
+    std::fs::create_dir_all(home.join("clawdive")).unwrap();
+    std::fs::write(home.join("clawdive/env"), "CLAWDIVE_TEST_SMALL_KEY=sk-from-the-file\n").unwrap();
+    let run = |arguments: &[&str]| {
+        clawdive()
+            .env("XDG_CONFIG_HOME", &home)
+            .env("CLAWDIVE_TEST_MAIN_KEY", "sk-from-the-environment")
+            .args(arguments)
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    let listed = run(&["key", "list"]);
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(text.contains("CLAWDIVE_TEST_MAIN_KEY: set in the environment"), "{text}");
+    assert!(text.contains("CLAWDIVE_TEST_SMALL_KEY: in the env file next to the configuration"), "{text}");
+    // No value is ever printed.
+    assert!(!text.contains("sk-from"), "{text}");
+
+    let json: Value = serde_json::from_slice(&run(&["key", "list", "--json"]).stdout).unwrap();
+    assert_eq!(
+        json["keys"],
+        json!([
+            {"name": "CLAWDIVE_TEST_MAIN_KEY", "source": "environment"},
+            {"name": "CLAWDIVE_TEST_SMALL_KEY", "source": "file"},
+        ])
+    );
+
+    // A key that is nowhere.
+    let missing = clawdive()
+        .env("XDG_CONFIG_HOME", &home)
+        .args(["key", "list", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&missing.stdout).contains("CLAWDIVE_TEST_MAIN_KEY: not found"));
+}
+
+#[test]
+fn a_key_in_the_env_file_is_used_for_the_model_without_being_in_the_environment() {
+    let (address, seen) = serve(vec![(200, openai_reply(json!({"action": "done", "summary": "ok"})))]);
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("clawdive")).unwrap();
+    std::fs::write(home.path().join("clawdive/env"), "export CLAWDIVE_TEST_FILE_KEY=\"sk-kept-in-a-file\"\n")
+        .unwrap();
+    let output = clawdive()
+        .env("XDG_CONFIG_HOME", home.path())
+        .args(["run", "anything", "--base-url", &address, "--model", "fake"])
+        .args(["--api-key-env", "CLAWDIVE_TEST_FILE_KEY"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let request = seen.try_iter().next().unwrap();
+    assert_eq!(request.header("authorization"), Some("Bearer sk-kept-in-a-file"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_keychain_and_the_service_say_plainly_that_they_are_for_macos() {
+    let set = clawdive()
+        .args(["key", "set", "OPENAI_API_KEY"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!set.status.success());
+    let text = String::from_utf8_lossy(&set.stderr);
+    assert!(text.contains("the Keychain is a macOS feature"), "{text}");
+    assert!(text.contains("NAME=value"), "{text}");
+    for command in ["install", "status", "uninstall", "restart"] {
+        let output = clawdive().args(["service", command]).output().unwrap();
+        assert!(!output.status.success(), "{command}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("works on macOS only"), "{command}");
+    }
+}
+
+/// On a Mac the service commands reach the real `launchctl`. Nothing is
+/// installed here; the commands that only look must work and say so.
+#[cfg(target_os = "macos")]
+#[test]
+fn service_status_and_uninstall_work_when_nothing_is_installed() {
+    let home = tempfile::tempdir().unwrap();
+    let run =
+        |command: &str| clawdive().env("HOME", home.path()).args(["service", command]).output().unwrap();
+    let status = run("status");
+    assert_eq!(status.status.code(), Some(1), "{}", String::from_utf8_lossy(&status.stderr));
+    assert!(String::from_utf8_lossy(&status.stdout).contains("The service is not installed."));
+    let restart = run("restart");
+    assert!(String::from_utf8_lossy(&restart.stderr).contains("the service is not installed"));
+    // A build inside a source tree is not installed as a service.
+    std::fs::create_dir_all(home.path().join(".config/clawdive")).unwrap();
+    std::fs::write(home.path().join(".config/clawdive/mcp-token"), "t0ken").unwrap();
+    let install = clawdive()
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["service", "install", "--base-url", "http://127.0.0.1:9/v1", "--model", "m"])
+        .output()
+        .unwrap();
+    assert!(!install.status.success());
+    let text = String::from_utf8_lossy(&install.stderr);
+    assert!(text.contains("a build inside a source tree"), "{text}");
+    assert!(!home.path().join("Library/LaunchAgents/dev.clawdive.mcp.plist").exists());
 }
 
 #[test]

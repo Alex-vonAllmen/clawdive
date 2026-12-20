@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
     /// Returns an `AXUIElementRef` the caller owns.
     fn AXUIElementCreateSystemWide() -> CFTypeRef;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
@@ -248,6 +250,20 @@ pub fn accessibility_granted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
+/// Asks macOS to show its Accessibility prompt, which leads the user to
+/// the setting and puts this program on the list there. Returns whether
+/// the permission is already granted.
+pub fn request_accessibility() -> bool {
+    // SAFETY: the key is a constant of the framework, and the dictionary
+    // lives until the call returns.
+    unsafe {
+        let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
+        let options =
+            CFDictionary::from_CFType_pairs(&[(key, core_foundation::boolean::CFBoolean::true_value())]);
+        AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) != 0
+    }
+}
+
 /// Whether this process may capture the screen.
 pub fn screen_recording_granted() -> bool {
     ScreenCaptureAccess.preflight()
@@ -317,6 +333,8 @@ fn layout_map() -> HashMap<char, (u16, bool)> {
 pub struct MacDesktop {
     layout: HashMap<char, (u16, bool)>,
     typing: Typing,
+    /// The screen, held for the task this desktop was opened for.
+    _lock: Option<super::lock::DesktopLock>,
 }
 
 /// The locale for `pbcopy` and `pbpaste`. Without a UTF-8 locale they treat
@@ -362,7 +380,13 @@ impl MacDesktop {
     /// Reads the keyboard layout. Does not check permissions; see
     /// [`accessibility_granted`] and [`screen_recording_granted`].
     pub fn new(typing: Typing) -> Result<MacDesktop> {
-        Ok(MacDesktop { layout: layout_map(), typing })
+        Ok(MacDesktop { layout: layout_map(), typing, _lock: None })
+    }
+
+    /// Keeps `lock` for as long as this desktop lives.
+    pub fn holding(mut self, lock: Option<super::lock::DesktopLock>) -> MacDesktop {
+        self._lock = lock;
+        self
     }
 
     /// Enters text by putting it on the clipboard and pressing ⌘V, then
