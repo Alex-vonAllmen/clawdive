@@ -570,6 +570,75 @@ fn with_usage(turn: Result<AssistantTurn, LlmError>, usage: CallUsage) -> Result
 }
 
 #[test]
+fn giving_up_with_turns_to_spare_is_sent_back_twice_and_then_accepted() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "done", "summary": "The download link did nothing.", "achieved": false})),
+        call(json!({"action": "click", "x": 700, "y": 400})),
+        call(json!({"action": "done", "summary": "Still no file.", "achieved": false})),
+        call(
+            json!({"action": "done", "summary": "Tried the link, the menu and another site.", "achieved": false}),
+        ),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(
+        outcome,
+        Outcome::Done {
+            summary: "Not achieved: Tried the link, the menu and another site.".into(),
+            steps: 4
+        }
+    );
+    // The first two were answered with a push to try another way, and the
+    // model was told how many turns it has left.
+    let first = result_text(&model, 1);
+    assert!(first.contains("Not accepted yet") && first.contains("39 turns are left"), "{first}");
+    assert!(result_text(&model, 3).contains("Not accepted yet"));
+    assert!(infos(&ui).iter().any(|text| text.contains("trying another way")));
+    assert_eq!(desktop.performed().len(), 1);
+
+    // With the turns nearly used up there is nothing to send it back for.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "x": 700, "y": 400})),
+        call(json!({"action": "done", "summary": "No way found.", "achieved": false})),
+    ]);
+    let mut short = config();
+    short.agent.max_steps = 4;
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&short, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "Not achieved: No way found.".into(), steps: 2 });
+
+    // A task that was achieved ends at once, as before.
+    let model =
+        ScriptedModel::new(vec![call(json!({"action": "done", "summary": "Saved.", "achieved": true}))]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "Saved.".into(), steps: 1 });
+}
+
+#[test]
+fn what_the_command_line_could_not_do_goes_on_to_the_screen() {
+    let commander = ScriptedModel::new(vec![call(json!({"actions": [
+        {"action": "done", "summary": "echo cannot fetch a web page.", "achieved": false}
+    ]}))]);
+    let operator =
+        ScriptedModel::new(vec![call(json!({"action": "done", "summary": "Fetched it in the browser."}))]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut tools = toolbox();
+    let outcome =
+        run_with_tools(&commander, &operator, &mut desktop, &mut ui, &mut tools, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "Fetched it in the browser.".into(), steps: 2 });
+    assert_eq!(commander.calls(), 1);
+    // The screen stage is told what was tried and why it fell short.
+    let Turn::User(parts) = operator.turn(0, 0) else { panic!("expected the opening turn") };
+    let Part::Text(opening) = &parts[0] else { panic!("expected text first") };
+    assert!(opening.contains("They did not achieve the task: echo cannot fetch a web page."), "{opening}");
+}
+
+#[test]
 fn a_task_ends_when_it_has_cost_what_the_user_allows() {
     let priced = |dollars: f64| CallUsage {
         tokens: Tokens { input: 1_000, cache_read: 0, cache_write: 0, output: 50 },

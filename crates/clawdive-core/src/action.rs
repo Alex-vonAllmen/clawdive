@@ -99,6 +99,9 @@ pub enum Action {
     Done {
         /// What was accomplished, or why the task stopped.
         summary: String,
+        /// Whether the model says the task was achieved. `false` only when
+        /// it says so itself; a reply that leaves it out counts as achieved.
+        achieved: bool,
     },
     /// Run a command-line program the user has listed. It is started
     /// directly with these arguments, never through a shell.
@@ -183,7 +186,7 @@ impl Action {
             Action::OpenApp { app } => format!("open app {app:?}"),
             Action::Wait { ms } => format!("wait {ms} ms"),
             Action::Ask { question } => format!("ask the user: {}", truncate(question, 200)),
-            Action::Done { summary } => format!("done: {}", truncate(summary, 200)),
+            Action::Done { summary, .. } => format!("done: {}", truncate(summary, 200)),
             Action::Run { program, args } => format!("run {}", truncate(&command_line(program, args), 160)),
             Action::UseScreen { reason } => format!("continue on the screen: {}", truncate(reason, 200)),
         }
@@ -387,6 +390,7 @@ impl Step {
                     Some(Value::String(s)) => s.clone(),
                     _ => String::new(),
                 },
+                achieved: value.get("achieved") != Some(&Value::Bool(false)),
             },
             "run" => {
                 let (program, args) = command(value)?;
@@ -700,9 +704,21 @@ mod tests {
     fn done_and_ask() {
         assert_eq!(
             parse(json!({"action": "done", "summary": "ok"})).unwrap().action,
-            Action::Done { summary: "ok".into() }
+            Action::Done { summary: "ok".into(), achieved: true }
         );
-        assert_eq!(parse(json!({"action": "done"})).unwrap().action, Action::Done { summary: String::new() });
+        assert_eq!(
+            parse(json!({"action": "done"})).unwrap().action,
+            Action::Done { summary: String::new(), achieved: true }
+        );
+        // Only the model's own "achieved": false marks a task as not achieved.
+        assert_eq!(
+            parse(json!({"action": "done", "summary": "no luck", "achieved": false})).unwrap().action,
+            Action::Done { summary: "no luck".into(), achieved: false }
+        );
+        assert_eq!(
+            parse(json!({"action": "done", "summary": "ok", "achieved": "no"})).unwrap().action,
+            Action::Done { summary: "ok".into(), achieved: true }
+        );
         assert!(parse(json!({"action": "ask"})).is_err());
     }
 

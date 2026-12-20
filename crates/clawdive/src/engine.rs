@@ -829,7 +829,7 @@ mod tests {
         for action in [
             Action::Wait { ms: 1 },
             Action::Ask { question: "q".into() },
-            Action::Done { summary: "s".into() },
+            Action::Done { summary: "s".into(), achieved: true },
         ] {
             assert!(wire_action(&action, &frame(), Typing::Paste).is_err());
         }
