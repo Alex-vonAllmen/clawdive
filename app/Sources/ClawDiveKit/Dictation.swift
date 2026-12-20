@@ -70,7 +70,21 @@ public enum DictationError: LocalizedError, Equatable {
     case unsupportedLanguage(String)
     case notOnDevice(String)
     case noMicrophone
+    case dictationOff
     case failed(String)
+
+    /// What macOS reported when its recognition ended by itself.
+    ///
+    /// One failure is told apart, because its own text does not say what to
+    /// do: with Siri and Dictation both switched off, macOS recognises no
+    /// speech for any app, and it does not offer to switch them on when an
+    /// app asks for speech recognition.
+    public static func ended(with error: Error) -> DictationError {
+        let reported = error as NSError
+        let off = (reported.domain == "kLSRErrorDomain" && reported.code == 201)
+            || reported.localizedDescription.localizedCaseInsensitiveContains("Siri and Dictation")
+        return off ? .dictationOff : .failed(reported.localizedDescription)
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -85,6 +99,9 @@ public enum DictationError: LocalizedError, Equatable {
                 + "Allow that with on_device_only = false under [voice], or use a voice model."
         case .noMicrophone:
             return "No microphone was found."
+        case .dictationOff:
+            return "macOS recognises speech only while Dictation or Siri is switched on. Switch Dictation on in "
+                + "System Settings > Keyboard, or let a voice model turn speech into text (Settings > General), which needs neither."
         case .failed(let reason):
             return "Listening stopped: \(reason)"
         }
@@ -165,7 +182,7 @@ public final class Dictation {
             task = recognizer.recognitionTask(with: live) { [weak self] result, error in
                 let text = result?.bestTranscription.formattedString
                 let finished = error != nil || (result?.isFinal ?? false)
-                let reason = error?.localizedDescription
+                let problem = error.map(DictationError.ended(with:))
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if let text { self.onText?(text) }
@@ -173,7 +190,7 @@ public final class Dictation {
                     // After `stop` this is the expected end and says nothing.
                     let unexpected = self.isRunning
                     self.teardown()
-                    if unexpected { self.onEnded?(reason.map { .failed($0) }) }
+                    if unexpected { self.onEnded?(problem) }
                 }
             }
         }

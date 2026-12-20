@@ -639,6 +639,17 @@ final class ShortcutTextTests: XCTestCase {
     func testProblemsWithListeningAreSaidInWords() {
         XCTAssertTrue(DictationError.notOnDevice("de-CH").localizedDescription.contains("send the recording to Apple"))
         XCTAssertTrue(DictationError.microphoneDenied.localizedDescription.contains("Microphone"))
+        // With Siri and Dictation off, macOS's own words do not say what to
+        // do. The person is pointed to the switch and to a voice model.
+        let off = NSError(domain: "kLSRErrorDomain", code: 201,
+                          userInfo: [NSLocalizedDescriptionKey: "Siri and Dictation are disabled"])
+        XCTAssertEqual(DictationError.ended(with: off), .dictationOff)
+        let worded = NSError(domain: "other", code: 1,
+                             userInfo: [NSLocalizedDescriptionKey: "Siri and Dictation are disabled"])
+        XCTAssertEqual(DictationError.ended(with: worded), .dictationOff)
+        XCTAssertTrue(DictationError.dictationOff.localizedDescription.contains("voice model"))
+        let other = NSError(domain: "kLSRErrorDomain", code: 301, userInfo: [NSLocalizedDescriptionKey: "Cancelled"])
+        XCTAssertEqual(DictationError.ended(with: other), .failed("Cancelled"))
         XCTAssertFalse(Dictation(settings: VoiceSettings()).isRunning)
     }
 
