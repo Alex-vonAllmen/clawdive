@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Benchmark form: conference registration</title>
+<style>
+  body { font: 15px -apple-system, system-ui, sans-serif; max-width: 640px; margin: 40px auto; color: #1d1d1f; }
+  label { display: block; margin: 14px 0 4px; font-weight: 600; }
+  input[type=text], input[type=email], input[type=date], select, textarea { width: 100%; padding: 7px; font: inherit; box-sizing: border-box; }
+  fieldset { margin: 14px 0; border: 1px solid #ccc; }
+  .row { display: flex; gap: 16px; } .row > div { flex: 1; }
+  button { margin-top: 20px; padding: 8px 18px; font: inherit; }
+  #result { margin-top: 24px; padding: 12px; background: #f2f2f7; white-space: pre-wrap; font: 13px ui-monospace, monospace; display: none; }
+</style>
+</head>
+<body>
+<h1>Conference registration</h1>
+<p>A page for trying a desktop agent. Nothing is sent anywhere: pressing Submit shows what was entered, below.</p>
+<form id="form">
+  <div class="row">
+    <div><label for="first">First name</label><input id="first" type="text" autocomplete="off"></div>
+    <div><label for="last">Last name</label><input id="last" type="text" autocomplete="off"></div>
+  </div>
+  <label for="email">Email</label><input id="email" type="email" autocomplete="off">
+  <label for="country">Country</label>
+  <select id="country">
+    <option value="">Choose…</option>
+    <option>Austria</option><option>France</option><option>Germany</option><option>Italy</option>
+    <option>Liechtenstein</option><option>Switzerland</option><option>United Kingdom</option>
+  </select>
+  <label for="arrival">Arrival date</label><input id="arrival" type="date">
+  <fieldset>
+    <legend>Ticket</legend>
+    <label><input type="radio" name="ticket" value="Day pass"> Day pass</label>
+    <label><input type="radio" name="ticket" value="Full conference"> Full conference</label>
+    <label><input type="radio" name="ticket" value="Online only"> Online only</label>
+  </fieldset>
+  <label><input id="dinner" type="checkbox"> I will join the dinner</label>
+  <label><input id="news" type="checkbox" checked> Send me the newsletter</label>
+  <label for="notes">Dietary needs or notes</label><textarea id="notes" rows="3"></textarea>
+  <button type="submit">Submit</button>
+  <button type="reset">Clear</button>
+</form>
+<div id="result"></div>
+<script>
+  document.getElementById("form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var ticket = document.querySelector("input[name=ticket]:checked");
+    var entered = {
+      first: document.getElementById("first").value,
+      last: document.getElementById("last").value,
+      email: document.getElementById("email").value,
+      country: document.getElementById("country").value,
+      arrival: document.getElementById("arrival").value,
+      ticket: ticket ? ticket.value : "",
+      dinner: document.getElementById("dinner").checked,
+      newsletter: document.getElementById("news").checked,
+      notes: document.getElementById("notes").value
+    };
+    var result = document.getElementById("result");
+    result.style.display = "block";
+    result.textContent = "SUBMITTED\n" + JSON.stringify(entered, null, 2);
+  });
+</script>
+</body>
+</html>

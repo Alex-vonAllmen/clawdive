@@ -378,9 +378,18 @@ fn use_mock_desktop() -> bool {
     std::env::var("CLAWDIVE_MOCK_DESKTOP").is_ok_and(|value| value == "1")
 }
 
+/// The stand-in desktop. CLAWDIVE_MOCK_SCREEN names a picture to show as
+/// its screen, for trying a model on a realistic one without a Mac.
+fn mock_desktop() -> Result<Box<dyn Desktop>> {
+    Ok(match std::env::var_os("CLAWDIVE_MOCK_SCREEN") {
+        Some(file) => Box::new(MockDesktop::showing(std::path::Path::new(&file), 1)?),
+        None => Box::new(MockDesktop::new()),
+    })
+}
+
 fn open_desktop(typing: Typing) -> Result<Box<dyn Desktop>> {
     if use_mock_desktop() {
-        return Ok(Box::new(MockDesktop::new()));
+        return mock_desktop();
     }
     desktop::native(typing)
 }
@@ -389,7 +398,7 @@ fn open_desktop(typing: Typing) -> Result<Box<dyn Desktop>> {
 /// that a task started meanwhile from somewhere else is turned away.
 fn open_task_desktop(typing: Typing, holder: &str) -> Result<Box<dyn Desktop>> {
     if use_mock_desktop() {
-        return Ok(Box::new(MockDesktop::new()));
+        return mock_desktop();
     }
     desktop::native_for_task(typing, holder)
 }

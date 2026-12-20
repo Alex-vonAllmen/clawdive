@@ -2,7 +2,7 @@
 //! `CLAWDIVE_MOCK_DESKTOP=1` runs on machines without a real desktop.
 
 use super::{Desktop, Frame, RawCapture, TextLine, Window};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use clawdive_core::action::Action;
 use clawdive_core::control::Control;
 use clawdive_core::geometry::{ScreenPoint, Size};
@@ -78,6 +78,9 @@ pub struct MockDesktop {
     pub after_action: Vec<Option<Block>>,
     /// What the screen shows once `after_action` is used up.
     pub resting: Option<Block>,
+    /// A picture to show in place of the generated screen, as PNG or JPEG
+    /// bytes. For trying a model on a screen that looks like a real one.
+    pub picture: Option<Vec<u8>>,
     /// What the next captures show, whatever came before: one entry per
     /// capture, used before `after_action` and `resting`. Lets a test
     /// change the screen between the model's screenshot and its action.
@@ -92,6 +95,20 @@ pub struct MockDesktop {
 
 impl MockDesktop {
     /// A mock with a 1512x982-point Retina-style screen.
+    /// A desktop whose screen is the picture in `file`, shown at `scale`
+    /// pixels per point: 2 for a capture of a Retina display.
+    pub fn showing(file: &std::path::Path, scale: u32) -> Result<MockDesktop> {
+        let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+        let image = image::load_from_memory(&bytes)
+            .with_context(|| format!("{} is not a picture", file.display()))?;
+        let scale = scale.max(1);
+        let mut desktop = MockDesktop::new();
+        desktop.pixels = Size { w: image.width(), h: image.height() };
+        desktop.screen = Size { w: image.width() / scale, h: image.height() / scale };
+        desktop.picture = Some(bytes);
+        Ok(desktop)
+    }
+
     pub fn new() -> MockDesktop {
         MockDesktop {
             screen: Size { w: 1512, h: 982 },
@@ -113,6 +130,7 @@ impl MockDesktop {
             performed: 0,
             after_action: Vec::new(),
             resting: None,
+            picture: None,
             next_captures: VecDeque::new(),
             // The first screenshot of a run is of a screen at rest.
             since_action: usize::MAX,
@@ -178,6 +196,9 @@ impl Desktop for MockDesktop {
 
     fn capture(&mut self) -> Result<RawCapture> {
         self.events.push(Event::Capture);
+        if let Some(picture) = &self.picture {
+            return Ok(RawCapture { bytes: picture.clone(), screen: self.screen });
+        }
         let mut block = self.after_action.get(self.since_action).copied().unwrap_or(self.resting);
         // Unless a test scripts the screen, every action leaves a mark on
         // it: a small block that sits somewhere else after each one.

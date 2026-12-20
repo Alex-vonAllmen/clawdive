@@ -606,7 +606,7 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 **Your open tabs and windows.** The agent is told to open a new tab for a web page a task needs, and to leave tabs and windows it did not open as they are, unless the task is about one of them. This is an instruction to the model, not something ClawDive enforces.
 
-**Benchmark tasks.** Tasks that once went wrong are kept word for word, with every run recorded, in [docs/benchmarks.md](docs/benchmarks.md).
+**Benchmark tasks.** Fourteen tasks are kept word for word in [docs/benchmarks.md](docs/benchmarks.md), each with the state to start from and what counts as done: a web lookup, settings, files, notes, mail with and without sending, the calendar, a form, a page that tries to give the agent orders, a task that cannot be done, and the privacy checks. Every run is to be recorded there, failures included. One task has been run so far.
 
 **Prompt injection.** Web pages, emails and documents can contain text written to hijack an agent. The system prompt tells the model to treat on-screen text as data, and the approval gate limits what a hijacked model can do unnoticed. Neither is a guarantee. Do not point ClawDive at untrusted content with approval turned off.
 
