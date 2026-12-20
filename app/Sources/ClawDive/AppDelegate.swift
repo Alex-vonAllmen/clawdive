@@ -155,8 +155,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Whether a restart would take something from the user: a task that
     /// is running, a window they are in, a question they are answering.
-    private var busy: Bool {
-        taskRunning || composer.isVisible || modalOpen || settingsWindow.isVisible || dictation != nil
+    private var busy: Bool { waitingFor != nil }
+
+    /// What a restart is waiting for, in words for the menu, or `nil` if
+    /// nothing stands in its way.
+    private var waitingFor: String? {
+        if taskRunning { return "a task is running" }
+        if modalOpen { return "a question is open" }
+        if dictation != nil { return "it is listening" }
+        if composer.isVisible { return "the task window is open" }
+        if settingsWindow.isVisible { return "the Settings window is open" }
+        return nil
     }
 
     private func lookForNewBuild() {
@@ -171,7 +180,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     kind: .notice, for: 8)
             }
         }
-        if !busy {
+        // The menu says what the restart is waiting for, so that it is
+        // plain why nothing has happened yet.
+        if let reason = waitingFor {
+            updateItem.title = "Restart to Update (waits while \(reason))"
+        } else {
             relaunch()
         }
     }
