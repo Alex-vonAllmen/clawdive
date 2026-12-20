@@ -138,7 +138,7 @@ Then set `model` in `~/.config/clawdive/config.toml` to a model that takes image
 
 ### Open-weights models
 
-Fifteen open-weights models were tried through ClawDive on OpenRouter for clicking accuracy, the command stage and a planted instruction; eight clicked as accurately as Claude on the test screen at a fortieth of Opus's price. The results, a proposal of three to try first and what the trials do not show are in [docs/open-weights-models.md](docs/open-weights-models.md). One finding to know whatever model you use: most models answer correctly in only one of the two coordinate systems (`coordinates = "image_pixels"` or `"normalized_1000"` under `[model]`), and with the wrong one a model looks as if it cannot click. `scripts/model-trials` finds out which.
+Fifteen open-weights models were tried through ClawDive on OpenRouter for clicking accuracy, the command stage and a planted instruction; eight clicked as accurately as Claude on the test screen at a fortieth of Opus's price. The results, a proposal of three to try first and what the trials do not show are in [docs/open-weights-models.md](docs/open-weights-models.md). One finding to know whatever model you use: most models answer correctly in only one of the two coordinate systems (`coordinates = "image_pixels"` or `"normalized_1000"` under `[model]`), and with the wrong one a model looks as if it cannot click. `clawdive calibrate` finds out which: it asks the model to click four things on a picture of a screen in each system, says where the clicks landed, and with `--set` saves the system that works. Nothing is clicked, and it costs eight short model calls. Run it whenever you change the model.
 
 ### Ollama
 

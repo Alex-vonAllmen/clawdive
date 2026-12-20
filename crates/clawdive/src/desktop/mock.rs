@@ -99,8 +99,14 @@ impl MockDesktop {
     /// pixels per point: 2 for a capture of a Retina display.
     pub fn showing(file: &std::path::Path, scale: u32) -> Result<MockDesktop> {
         let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
-        let image = image::load_from_memory(&bytes)
-            .with_context(|| format!("{} is not a picture", file.display()))?;
+        MockDesktop::showing_picture(bytes, scale)
+            .with_context(|| format!("{} is not a picture", file.display()))
+    }
+
+    /// A desktop whose screen is the picture in `bytes`, PNG or JPEG, shown
+    /// at `scale` pixels per point.
+    pub fn showing_picture(bytes: Vec<u8>, scale: u32) -> Result<MockDesktop> {
+        let image = image::load_from_memory(&bytes).context("not a picture")?;
         let scale = scale.max(1);
         let mut desktop = MockDesktop::new();
         desktop.pixels = Size { w: image.width(), h: image.height() };

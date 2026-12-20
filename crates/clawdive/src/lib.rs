@@ -21,6 +21,7 @@
 
 pub mod agent;
 pub mod approval;
+pub mod calibrate;
 pub mod catalogue;
 pub mod commands;
 pub mod config;

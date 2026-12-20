@@ -58,7 +58,7 @@ Hits out of 11 in each coordinate system, the median time the model took for a s
 
 What stands out:
 
-- **The coordinate system decides.** Most models are right in one and useless in the other: Mistral 5 Flash goes from 0 of 11 to 11 of 11. A model that looks unable to click may only have been asked in the wrong system. ClawDive has no way yet to find this out by itself; the first trial script does.
+- **The coordinate system decides.** Most models are right in one and useless in the other: Mistral 5 Flash goes from 0 of 11 to 11 of 11. A model that looks unable to click may only have been asked in the wrong system. `clawdive calibrate` finds it out; see the end of this page.
 - **Eight open models matched Claude on this screen**, at a fortieth of Opus's price per step and somewhat faster.
 - **Qwen4 35B was the fastest and the least dependable**: in several attempts it sent a click with no position at all. The two Qwen models that failed outright may use a convention ClawDive does not speak; that was not looked into.
 - With "muse-glimmer-1.5" on the 0 to 1000 grid the median step took 12 seconds, against 1.6 in pixels. Cause unknown.
@@ -103,7 +103,7 @@ api_key_env = "OPENROUTER_API_KEY"
 coordinates = "image_pixels"
 ```
 
-For Mistral 5 Flash, the same with its name and `coordinates = "normalized_1000"`. In the Mac app the model's name is under Settings › Models; the coordinate system is only in the config file so far.
+For Mistral 5 Flash, the same with its name and `coordinates = "normalized_1000"`. Or set the model and let ClawDive find the system: `clawdive calibrate --set`. In the Mac app the model's name is under Settings › Models; the coordinate system is not in the app yet.
 
 **2. Keep Claude Haiku 5.5 for the commands at first**, so that only one thing changes at a time. If the aim is to leave Anthropic altogether, Inkling 2 Mini is the one to put there:
 
@@ -126,9 +126,10 @@ api_key_env = "OPENROUTER_API_KEY"
 - **Who serves them.** OpenRouter passes a request to one of several providers, which may run a model at different precision and speed. The times are from one evening, from a data centre, not from a Mac at home.
 - **What happens to the screenshots.** With these models the screenshots go to OpenRouter and on to whichever provider serves the model, each with its own terms. ClawDive's private apps and secret redaction apply as always, on the Mac, before anything is sent.
 - **Whether any of them runs on a Mac.** Their weights are public, but which of them fit in the memory of a laptop, and whether Ollama offers them, was not checked. That would be the point at which nothing leaves the machine.
-- **Faster settings.** Several of these models think before answering by default. ClawDive can ask for less of that (`reasoning_effort`); it was left as it is.
+- **Faster settings.** Several of these models think before answering by default. ClawDive can ask for less of that (`effort` under `[model]`); it was left as it is.
 
-## Worth building from this
+## Built from this
 
-- **Find the coordinate system automatically.** `clawdive doctor` could show a model a generated screen and see in which system its clicks land, and set `coordinates` accordingly. Today a wrong setting looks like a model that cannot click.
-- **The coordinate system in the app's settings**, next to the model's name.
+- **`clawdive calibrate`** shows a model the test screen, asks for four clicks in each coordinate system and says which one to use; `--set` saves it. Tried live on Mistral 5 Flash, where it found the grid, and on DeepSeek, where it found pixels.
+
+Still open: the coordinate system in the app's settings, next to the model's name, and running the check by itself when the model is changed.

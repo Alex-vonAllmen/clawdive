@@ -93,6 +93,17 @@ enum Command {
         #[command(flatten)]
         settings: Settings,
     },
+    /// Find out which coordinate system the model answers in: it is asked
+    /// to click a few things on a picture of a screen, in each system.
+    /// Nothing is clicked. With the wrong setting a model looks as if it
+    /// could not click at all.
+    Calibrate {
+        #[command(flatten)]
+        settings: Settings,
+        /// Save the system that works to the config file.
+        #[arg(long)]
+        set: bool,
+    },
     /// Write a config file for a preset.
     Init {
         /// Which service to configure.
@@ -1286,6 +1297,71 @@ fn command_config(settings: &Settings) -> Result<ExitCode> {
 }
 
 /// Runs each check, prints a line per check, and fails if any failed.
+/// Tries the model in both coordinate systems and says which to use.
+fn command_calibrate(settings: &Settings, set: bool) -> Result<ExitCode> {
+    use clawdive::calibrate::{self, Verdict};
+    use std::io::Write;
+    let config = settings.resolve()?;
+    let model = llm::build(&config.model)?;
+    let name = |coordinates: config::Coordinates| match coordinates {
+        config::Coordinates::ImagePixels => "image_pixels",
+        config::Coordinates::Normalized1000 => "normalized_1000",
+    };
+    eprintln!("model: {}", model.describe());
+    eprint!("asking it to click four things on a picture of a screen, in each coordinate system ");
+    let scores = calibrate::run(&config, model.as_ref(), &mut |mark| {
+        eprint!("{mark}");
+        let _ = std::io::stderr().flush();
+    })?;
+    eprintln!();
+    for score in &scores {
+        println!("{:16} {} of {} clicks landed", name(score.coordinates), score.hits, score.of);
+        for miss in &score.misses {
+            println!("    {miss}");
+        }
+    }
+    let now = config.model.coordinates;
+    let chosen = match calibrate::verdict(&scores) {
+        Verdict::Use(coordinates) => coordinates,
+        Verdict::Either => {
+            println!("This model answers well in both. \"{}\" is set and can stay.", name(now));
+            return Ok(ExitCode::SUCCESS);
+        }
+        Verdict::Neither => {
+            println!(
+                "This model did not land its clicks in either system. It may not be able to point at things on \
+                 a screen, or it may not see images at all."
+            );
+            return Ok(ExitCode::from(1));
+        }
+    };
+    if chosen == now {
+        println!("This model answers in \"{}\", which is what is set.", name(now));
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("This model answers in \"{}\", but \"{}\" is set.", name(chosen), name(now));
+    if !set {
+        println!(
+            "To change it: clawdive set model.coordinates={}  (or run this again with --set)",
+            name(chosen)
+        );
+        return Ok(ExitCode::from(1));
+    }
+    let file = settings
+        .config
+        .clone()
+        .or_else(config::default_path)
+        .context("cannot tell where the config file is: HOME is not set")?;
+    let changes = clawdive::settings::Changes {
+        model_preset: None,
+        commander_preset: None,
+        set: vec![("model.coordinates".to_string(), serde_json::Value::String(name(chosen).to_string()))],
+    };
+    clawdive::settings::apply(&file, &changes)?;
+    println!("Saved to {}.", file.display());
+    Ok(ExitCode::SUCCESS)
+}
+
 fn command_doctor(settings: &Settings) -> Result<ExitCode> {
     let mut failures = 0u32;
     let mut check = |name: &str, result: Result<String>| match result {
@@ -1482,6 +1558,7 @@ fn main() -> ExitCode {
         Command::Transcribe { file, settings } => command_transcribe(file, settings),
         Command::Service { command } => command_service(command),
         Command::Doctor { settings } => command_doctor(settings),
+        Command::Calibrate { settings, set } => command_calibrate(settings, *set),
         Command::Init { preset, path, force } => command_init(*preset, path.clone(), *force),
         Command::Config { settings, json: false } => command_config(settings),
         Command::Config { settings, json: true } => {

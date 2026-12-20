@@ -459,7 +459,7 @@ Not started, and it conflicts with "any model": only providers with a real-time 
 Tried on 20 December 2026: see [docs/open-weights-models.md](docs/open-weights-models.md). Open after it:
 
 - The benchmark tasks run with the three proposed models on a real Mac. Nothing so far shows whether they can carry a long task.
-- `clawdive doctor` finding a model's coordinate system by itself, and that setting in the app.
+- Built: `clawdive calibrate` finds a model's coordinate system and can save it. Open: the same from the app, run by itself when the model is changed.
 - Which of the open models run on a Mac, through Ollama.
 
 ### Local models

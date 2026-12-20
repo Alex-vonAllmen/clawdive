@@ -566,6 +566,70 @@ fn openai_batch(actions: Value) -> Value {
 }
 
 #[test]
+fn calibrate_finds_the_coordinate_system_a_model_answers_in_and_can_save_it() {
+    let click = |x: i64, y: i64| (200, openai_reply(json!({"action": "click", "x": x, "y": y})));
+    // The middle of each of the four targets on the built-in picture, in
+    // pixels and on the 0 to 1000 grid.
+    let pixels = [(254, 110), (155, 193), (1050, 110), (1116, 407)];
+    let grid = [(199, 137), (121, 241), (820, 137), (872, 509)];
+
+    // A model that always answers in pixels: right when asked for pixels,
+    // far off when its numbers are read as a grid.
+    let replies = pixels.iter().chain(pixels.iter()).map(|(x, y)| click(*x, *y)).collect();
+    let (address, seen) = serve(replies);
+    let output = clawdive()
+        .args(["calibrate", "--base-url", &format!("{address}/v1"), "--model", "fake-vision"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(stdout.contains("image_pixels     4 of 4 clicks landed"), "{stdout}");
+    assert!(stdout.contains("normalized_1000  0 of 4 clicks landed"), "{stdout}");
+    assert!(stdout.contains("answers in \"image_pixels\", which is what is set"), "{stdout}");
+    // Eight calls, each with the picture and one target named, and nothing else.
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert_eq!(requests.len(), 8);
+    assert!(requests[0].body.to_string().contains("Click the Save button in the toolbar. Do nothing else."));
+
+    // A model that answers on the grid, with pixels set: it says so, and
+    // with --set the config file is changed.
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("config.toml");
+    let (address, _seen) = serve(Vec::new());
+    std::fs::write(
+        &file,
+        format!("# mine\n[model]\nprovider = \"openai\"\nbase_url = \"{address}/v1\"\nmodel = \"fake-vision\"\napi_key_env = \"\"\n"),
+    )
+    .unwrap();
+    for set in [false, true] {
+        let replies =
+            pixels.iter().map(|_| click(10, 700)).chain(grid.iter().map(|(x, y)| click(*x, *y))).collect();
+        let (address, _seen) = serve(replies);
+        let mut command = clawdive();
+        command.args(["calibrate", "--base-url", &format!("{address}/v1"), "--config"]).arg(&file);
+        if set {
+            command.arg("--set");
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("answers in \"normalized_1000\", but \"image_pixels\" is set"), "{stdout}");
+        assert_eq!(output.status.success(), set, "{stdout}");
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(saved.contains("coordinates = \"normalized_1000\""), set, "{saved}");
+        assert!(saved.starts_with("# mine\n"), "{saved}");
+    }
+
+    // A model whose clicks land nowhere is called what it is.
+    let (address, _seen) = serve((0..8).map(|_| click(5, 5)).collect());
+    let output = clawdive()
+        .args(["calibrate", "--base-url", &format!("{address}/v1"), "--model", "fake-vision"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("did not land its clicks in either system"));
+}
+
+#[test]
 fn engine_runs_a_batch_through_the_host() {
     let (address, _seen) = serve(vec![
         (
