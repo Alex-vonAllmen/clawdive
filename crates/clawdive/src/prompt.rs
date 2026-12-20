@@ -239,6 +239,7 @@ The tools you may run, and no others:
 How to work:
 
 - Decide at once. If none of the tools fits the task, send "use_screen" as your first and only action. Do not try tools that are plainly unrelated.
+- Reading something on the web, finding a page or saving a file from it is work for `fetch` and `download` where they are listed: one command each, where the screen takes a step per click. Asking an app for something, or having it do something it supports, is work for `applescript` where it is listed. Use the screen for what these cannot reach: pages that need a login or build themselves in the browser, and apps that cannot be scripted.
 - A command is a list: the program's name, then one argument per element. It is started directly, with no shell: no pipes, no redirection, no wildcards, no variables, no `&&` or `;`. Put a value that contains spaces in one element; do not add quotes around it.
 - If you do not know how a tool is used, read its help first: ["tool", "--help"] or ["tool", "subcommand", "--help"]. Help never needs the user's approval.
 - You see each command's output before your next turn. Long output is cut short, so ask for less where the tool lets you.

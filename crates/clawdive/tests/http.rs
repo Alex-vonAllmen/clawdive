@@ -302,6 +302,9 @@ fn clawdive() -> Command {
     command.env("CLAWDIVE_AUDIT_LOG", "off");
     // Nor is the developer's own Keychain asked for keys.
     command.env("CLAWDIVE_KEYCHAIN", "off");
+    // These tests are about the screen stage unless they say otherwise;
+    // the built-in tools would put a command-line stage in front of it.
+    command.env("CLAWDIVE_BUILTINS", "off");
     command
 }
 

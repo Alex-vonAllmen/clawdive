@@ -471,6 +471,29 @@ impl Default for McpConfig {
 }
 
 /// A command-line program the agent may run in place of driving the screen.
+/// Which of the built-in tools the command-line stage may use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BuiltinsConfig {
+    /// `fetch`, which reads a public web page as text, and `download`,
+    /// which saves one into the Downloads folder.
+    pub web: bool,
+    /// Ask before a download. A fetch only reads and is never asked about.
+    pub download_asks: bool,
+    /// `applescript`, which runs a script through `osascript`. Always
+    /// asked about.
+    pub applescript: bool,
+    /// Offer `applescript` on a system that is not macOS too. For tests.
+    #[serde(skip)]
+    pub applescript_anywhere: bool,
+}
+
+impl Default for BuiltinsConfig {
+    fn default() -> Self {
+        BuiltinsConfig { web: true, download_asks: true, applescript: true, applescript_anywhere: false }
+    }
+}
+
 /// Its name is the key of its `[tools.<name>]` section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -626,6 +649,8 @@ pub struct Config {
     pub models: ModelsConfig,
     /// Command-line programs the agent may run, by name.
     pub tools: std::collections::BTreeMap<String, ToolConfig>,
+    /// The tools that are built in.
+    pub builtins: BuiltinsConfig,
     /// What is kept on the Mac.
     pub privacy: PrivacyConfig,
     /// Dictating a task.
@@ -1072,6 +1097,20 @@ abandon_after_secs = 300
 # answer it gives is logged as such, and announced on your phone if you use
 # phone approval.
 agent_may_approve = false
+
+# Tools that are built in, for the same purpose as the command-line tools
+# below: to do a task without the screen where that is possible.
+#   fetch        reads a public web page or file as text. It only reads, as
+#                loading an address in a browser does, and never asks. It
+#                does not reach this Mac or your local network.
+#   download     saves a web address as a file in your Downloads folder,
+#                never over an existing file. Asks unless download_asks = false.
+#   applescript  runs a script through macOS's osascript. Always asks: a
+#                script can do whatever you can.
+[builtins]
+web = true
+download_asks = true
+applescript = true
 
 # Command-line tools ClawDive may use in place of the screen. Where one of
 # them can do the task, no screenshot is taken and the task is done in a

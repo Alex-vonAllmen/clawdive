@@ -85,6 +85,19 @@ Across these runs the first decision took 1.2 to 2.6 seconds with the small mode
 | Privacy check | runs on the Mac | layers 1 and 2 built without a model (app list, text shapes); the local model of layer 3 is not. See "Keeping sensitive data on the Mac" |
 | Voice | speech to text for dictated tasks, and speech back if replies are spoken | speech to text built: macOS's own recognition, kept on the device, or a transcription model under `[models.voice]`. Spoken replies are not built |
 
+### Built in since: fetch, download, applescript
+
+The first recorded benchmark run took 33 steps on the screen for something that is three requests: find the podcast's feed, find the transcript's address in it, save it. The command stage had no tool that reads a web page. It now has `fetch` and `download`, and `applescript` for apps that can be scripted, which is how Claude does much of its work on a Mac (see [docs/computer-use-landscape.md](docs/computer-use-landscape.md)).
+
+Open on these:
+
+- None has run on a user's Mac. The benchmark task has not been repeated with them.
+- The Automation prompt macOS shows for a script that addresses an app has not been seen, and the app's bundle got its usage description for it untested.
+- A search by `fetch` depends on a search engine answering a plain request. A proper search tool, with a provider the user chooses, would be surer.
+- `applescript` always asks. Scripts that only read ("what is the address of the front tab") could be let through by a list of the user's own, as `safe` patterns do for tools.
+- Every task now begins with a decision by the command model. With no `[models.commander]` set, that is the main model and costs a few seconds.
+- An allowlist of sites (idea 1 below) would apply to `fetch` and `download` as to the browser.
+
 ### Still open
 
 - Secrets in command output are blanked by shape before the output goes to the model (keys and tokens, private keys, passwords as name and value, one-time codes, card numbers, and the user's own patterns). It does not understand content: a password in a sentence or a private message passes. Closing that gap needs the local model described under "Keeping sensitive data on the Mac", which for text is a far lighter job than for screenshots.

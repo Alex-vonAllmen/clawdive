@@ -52,6 +52,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>ClawDive runs a script to ask an app for something or have it do something, after you approved that script.</string>
     <key>NSMicrophoneUsageDescription</key><string>ClawDive listens when you choose to say a task instead of typing it.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>ClawDive turns a task you say into text, on this Mac.</string>
 </dict>

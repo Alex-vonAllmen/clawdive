@@ -176,7 +176,34 @@ How a task then runs:
 2. Commands run until the task is done, or until the model hands over to the screen.
 3. The screen works as before, and is told what was already tried.
 
-With no tools listed, tasks start on the screen as they always did, with no added delay.
+### Three tools that are built in
+
+They need no installing and are on unless you switch them off under `[builtins]`:
+
+| Tool | What it does | Asks? |
+|---|---|---|
+| `fetch` | Reads a public web page or file and returns it as text, links with their addresses. It can return only the lines that contain some words, or a long page in parts. | Never: it only reads, as loading an address in a browser does. |
+| `download` | Saves a web address as a file in your Downloads folder. `--as markdown` turns a web page, or captions and transcripts (`.vtt`, `.srt`), into readable Markdown first. It never overwrites a file; a number is added to the name. | Yes, unless `download_asks = false`. |
+| `applescript` | Runs an AppleScript, or JavaScript for Automation, through macOS's `osascript`: the direct way to ask an app for something or have it do something it supports. | Always: a script can do whatever you can. |
+
+```toml
+[builtins]
+web = true            # fetch and download
+download_asks = true
+applescript = true
+```
+
+What `fetch` and `download` may reach is narrower than what a browser reaches. Only `http` and `https`, only with a `GET`, and only public addresses: a request to this Mac, your local network or a link-local address is refused, also when a redirect leads there, so a web page cannot make the agent read your router's settings or a service on `localhost`. A page is read up to 3 MB and a download saved up to 50 MB.
+
+Limits and status:
+
+- **A page that builds itself in the browser, or needs a login, comes back empty or as a sign-in form.** That is what the screen is for, and the agent is told so.
+- **A fetched page is data, not instructions**, like everything else a command prints, and passes the same filter for secrets.
+- **Searching the web** is done by fetching a search engine's plain results page. Whether a given search engine answers such a request from your Mac has not been tried.
+- **`applescript` needs macOS's Automation permission** for each app it addresses, which macOS asks for the first time. In the Mac app the permission belongs to ClawDive.
+- **Tried:** against a live model here, a question answered from a public page took 3 steps and 4.7 seconds, and saving a file from the web 2 steps and 3 seconds, each for under a cent. `applescript` has run in CI on macOS with scripts that address no app. None of the three has run on a user's Mac, and the Automation prompt has not been seen.
+
+With `web` and `applescript` both off and no tools listed, tasks start on the screen with no added delay. With them on, every task begins with one decision by the command model, which costs a second or two when the answer is "this needs the screen".
 
 The rules for commands, which are stricter than for the screen:
 
