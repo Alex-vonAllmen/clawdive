@@ -360,5 +360,5 @@ Not started, and not next. The engine, the gate, the model adapters, the MCP ser
 ### Housekeeping
 
 - The repository's description on GitHub is not set.
-- Releases: the build script and the workflow exist and the script runs in CI, but no release has been published, and nothing is signed with an Apple Developer ID or notarized. A stable signing identity would also let macOS keep the permissions across updates.
+- Releases: v0.1.0 is published with the command-line program for both kinds of Mac; the app is not in it, because it is not merged yet. Nothing is signed with an Apple Developer ID or notarized. A stable signing identity would also let macOS keep the permissions across updates.
 - The names `clawdive` and `clawdive-core` are free on crates.io but nothing is published there.
