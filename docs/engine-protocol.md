@@ -188,7 +188,7 @@ Reply:
 ]}
 ```
 
-One entry per line of text, with its place in the units of `screen`. The engine blacks out each line that holds what looks like a secret. The text itself is not sent to the model. A host that lists `read_text` and then fails to answer has left the capture unchecked, and the engine does not send it.
+One entry per line of text, with its place in the units of `screen`. The engine blacks out each line that holds what looks like a secret. The text itself is not sent to the model. A host that lists `read_text` and then fails to answer has left the capture unchecked, and the engine does not send it. The engine waits up to 150 seconds for the reply, because the first read by a newly installed program can take most of a minute while macOS prepares its text recognition; a host does well to make that first read before the first task, on any small image.
 
 A host must keep its most recent capture until the next one, because `read_text` refers to it: after an action the engine may ask for several captures in a row and read only the last.
 
