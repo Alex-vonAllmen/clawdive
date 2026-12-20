@@ -48,6 +48,17 @@ Before a run, note the commit (`clawdive --version`) and the models in use (`cla
 |---|---|---|---|---|---|---|---|---|---|
 | 2026-12-20 | before `255278b` | not recorded | gave up | n/a | not recorded | n/a | not recorded | not recorded | Searched, found the latest episode, could not download the transcript, stopped. The instructions then told the agent to say so when "stuck after a few attempts". Loaded the page into a tab that was already open. |
 | 2026-12-20 | `255278b` | not recorded | gave up | n/a | not recorded | n/a | not recorded | not recorded | The instruction to give up was replaced by one to keep going. It still stopped early. |
-| 2026-12-20 | `d09cebf` | not recorded | achieved | by the user; which of the four points were looked at is not recorded | a little over 30 of 40 | not recorded | not recorded | not recorded | First run with the engine sending an early "not achieved" back. Close to the step limit. |
+| 2026-12-20 | `d09cebf` | not in the record; priced at Anthropic list prices | achieved | by the user; which of the four points were looked at is not recorded | 33 of 40 | 0 | $0.62 | 3 min 28 s | Given in other words: "Find the latest Odd Lots podcast episode and store the transcript as Markdown file in my downloads folder". 33 model calls. Two approval prompts, 11 s of waiting between them. Details below. |
 
-**Open after these runs.** The numbers for all three; whether the new-tab instruction was followed; and why it took over 30 steps, which the record of the run would show.
+**What the record of the third run shows.** It is the only one of the three that was written down; the app did not keep records before it.
+
+- It was not sent back. The agent never reported the task as not achieved, so the push-back added in that build did not come into play. What changed its behaviour, if anything did, was the wording of its instructions. One run does not show which.
+- The way it went: the command-line stage found no tool for the job and handed over (2 steps, 3 s). On the screen: a search, PodScripts (nothing newer than 30 October), Podscribe (the transcript behind a login), then Metacast, which shows the transcript the publisher puts in the podcast feed. It copied the page into TextEdit, replaced the page's header with a Markdown title, cut the footer and saved to Downloads.
+- About ten of the 33 steps were dead ends or repairs: a guessed address it cancelled, a selection by clicking that it gave up, the raw transcript file opened and left again, and the page reopened after closing a tab.
+- Twice it typed text ending in a line break to submit it, a search and an address. Pasted text does not submit that way, so each cost another step, and the search an approval prompt for something that then did not happen. Fixed since: a final line break in pasted text now presses Return.
+- It opened a new tab for its work, as told, in Safari. Whether Safari was the browser already in use was not recorded.
+- By its own account the file's lines are not separated by blank lines, so a Markdown viewer runs them together, and speakers are "Speaker 1" to "Speaker 4".
+
+**What would make this task fast.** The transcript is a file linked from the podcast's feed. Fetching the feed and that file and writing the result takes a few commands and no screen. The command-line stage had only `shortcuts` and `gh` to work with, neither of which reads a web page. A tool for that stage that fetches a page or a file, read-only, is the change this task argues for.
+
+**Open after these runs.** A run with the task in its exact words; a person's check of the file against the four points; and the models in use, which the record does not name.

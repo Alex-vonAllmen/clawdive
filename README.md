@@ -529,7 +529,7 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 - the model marked as consequential (the prompt tells it to mark anything that sends, deletes, pays, changes settings or runs a command),
 - is a shortcut that deletes, sends or logs out (⌘⌫, ⌘↩, ⇧⌘Q and similar),
-- types text containing a line break, which submits in many apps (a single web address followed by Return is let through: that is how a page is loaded from the address bar),
+- types text containing a line break, which submits in many apps (a single web address followed by Return is let through: that is how a page is loaded from the address bar). A line break at the end of the text is entered as the Return key, whether the text is pasted or typed key by key,
 - types text that looks like a destructive or privileged shell command,
 - clicks a button, link or menu item whose label says that it sends, pays, deletes or publishes, whatever the model said about the click (see below),
 - runs a command-line tool, unless the command matches a pattern you marked as safe for that tool.

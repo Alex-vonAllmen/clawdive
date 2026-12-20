@@ -29,7 +29,7 @@ use crate::llm::Model;
 use crate::ui::{PendingConfirm, Report, Ui};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
-use clawdive_core::action::{Action, Button, Step};
+use clawdive_core::action::{before_final_break, Action, Button, Step};
 use clawdive_core::control::Control;
 use clawdive_core::geometry::{ScreenPoint, Size};
 use clawdive_core::keys::{Key, KeyCombo, NamedKey};
@@ -380,13 +380,33 @@ impl Desktop for RemoteDesktop {
     fn perform(&mut self, approved: &Approved, frame: &Frame) -> Result<()> {
         // Only an approved action can reach this point: `Approved` cannot be
         // built outside the gate.
-        let action = wire_action(approved.action(), frame, self.typing)?;
-        let reply =
-            self.host.borrow_mut().request(json!({"type": "perform", "action": action}), HOST_TIMEOUT)?;
-        match reply_error(&reply) {
-            Some(error) => Err(anyhow!("{error}")),
-            None => Ok(()),
+        // Pasted text that ends in a line break: the text, then Return.
+        // See `before_final_break`.
+        let mut actions = Vec::new();
+        match approved.action() {
+            Action::Type { text } if self.typing == Typing::Paste => match before_final_break(text) {
+                Some(before) => {
+                    if !before.is_empty() {
+                        actions.push(wire_action(
+                            &Action::Type { text: before.to_string() },
+                            frame,
+                            self.typing,
+                        )?);
+                    }
+                    actions.push(wire_keys("return")?);
+                }
+                None => actions.push(wire_action(approved.action(), frame, self.typing)?),
+            },
+            action => actions.push(wire_action(action, frame, self.typing)?),
         }
+        for action in actions {
+            let reply =
+                self.host.borrow_mut().request(json!({"type": "perform", "action": action}), HOST_TIMEOUT)?;
+            if let Some(error) = reply_error(&reply) {
+                return Err(anyhow!("{error}"));
+            }
+        }
+        Ok(())
     }
 
     fn keep_out(&mut self, apps: &[String]) {
