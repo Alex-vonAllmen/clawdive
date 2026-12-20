@@ -1,0 +1,1019 @@
+import AppKit
+import Carbon.HIToolbox
+import ClawDiveKit
+
+/// The menu-bar app: owns the windows and relays between the user, the Mac
+/// and the Rust engine.
+///
+/// The engine decides what happens. This class acts on the desktop only when
+/// the engine sends a `perform` request, which it does only for an action
+/// that has passed its approval gate.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private let stateItem = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
+    private let newTaskItem = NSMenuItem(title: "New Task…", action: #selector(showComposer), keyEquivalent: "")
+    private let spokenTaskItem = NSMenuItem(
+        title: "New Spoken Task…", action: #selector(showVoiceComposer), keyEquivalent: "")
+    private let stopItem = NSMenuItem(title: "Stop Task", action: #selector(stopTask), keyEquivalent: "")
+    /// Shown once a newer build of the app is on disk.
+    private let updateItem = NSMenuItem(
+        title: "Restart to Update", action: #selector(restartToUpdate), keyEquivalent: "")
+    private let composer = Composer()
+    private let overlay = StatusOverlay()
+    private var hotKey: HotKey?
+    private var voiceHotKey: HotKey?
+    /// How a spoken task becomes text, as the engine reports it.
+    private var voice = VoiceSettings()
+    /// The microphone session of the task being spoken, if one is.
+    private var dictation: Dictation?
+    /// The shortcut that opens the task window. The engine reports the
+    /// user's choice from the config file once it has started.
+    private var shortcut = Shortcut.standard
+    /// The keys of the keyboard layout in use.
+    private var layout: [Character: KeyStroke] = [:]
+    private var escapeMonitor: Any?
+    private var lastEscape = Date.distantPast
+    /// Watches for the user's own mouse and keyboard input while a task
+    /// runs, so that the engine can keep the agent's hands off meanwhile.
+    private var userInputMonitor: Any?
+    private var lastUserInputReport = Date.distantPast
+    /// When the agent last acted, and when a dialog of this app last
+    /// closed: input right after either is not the user taking over.
+    private var lastPerform = Date.distantPast
+    private var lastModal = Date.distantPast
+    private var modalOpen = false
+
+    private var engine: EngineProcess?
+    private var input: InputDriver?
+    /// Input events wait between one another, so they run off the main thread.
+    private let inputQueue = DispatchQueue(label: "clawdive.input")
+    private var taskRunning = false
+    private var engineReady = false
+    /// The id of the engine's `confirm` request whose dialog is on screen.
+    private var openConfirmID: Int?
+    /// Set while the engine is being restarted on purpose, after a change
+    /// of settings, so that its exit is not reported as a problem.
+    private var restarting = false
+    /// A restart that has to wait for the running task to end.
+    private var restartWhenIdle = false
+    /// The model the engine reported when it started, for the task record.
+    private var modelName = "model unknown"
+    /// What happened in each task, kept on disk for looking at afterwards.
+    private let taskLog = TaskLog(folder: TaskLog.standardFolder)
+    /// Notices a newer build of this app on disk, and whether one is there.
+    private var buildWatch: BuildWatch?
+    private var updateReady = false
+    private var updateTimer: Timer?
+
+    private let settingsWindow = SettingsWindowController()
+    private lazy var settings: SettingsModel = {
+        let model = SettingsModel(
+            cli: { [weak self] in self?.engineCLI() }, envFile: envFileURL, layout: KeyMap.currentLayout())
+        model.onSaved = { [weak self] in self?.restartEngine() }
+        return model
+    }()
+    private var envFileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/clawdive/env")
+    }
+
+    /// What the menu-bar icon says about the app.
+    private enum Mood {
+        case idle, working, problem
+    }
+
+    // MARK: Launch
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMainMenu()
+        buildMenu()
+        // The first read of text on a screen takes most of a minute in a
+        // newly installed app. It is made now, so that a task need not wait.
+        DispatchQueue.global(qos: .utility).async { TextReader.warmUp() }
+        layout = KeyMap.currentLayout()
+        input = InputDriver(layout: layout)
+        composer.onSubmit = { [weak self] task in self?.start(task) }
+        composer.onStopListening = { [weak self] in self?.finishListening(run: true) }
+        composer.onEdit = { [weak self] in self?.typedWhileListening() }
+        composer.onCancel = { [weak self] in
+            self?.dictation?.cancel()
+            self?.dictation = nil
+        }
+
+        // The standard shortcut opens the task window from anywhere until
+        // the engine reports the one in the config file.
+        register(Shortcut.standard)
+
+        // Escape twice in quick succession stops a running task.
+        escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.noteKeyDown(event)
+        }
+
+        let ownInput: NSEvent.EventTypeMask = [
+            .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .scrollWheel, .keyDown,
+        ]
+        userInputMonitor = NSEvent.addGlobalMonitorForEvents(matching: ownInput) { [weak self] event in
+            self?.noteUserInput(event)
+        }
+
+        checkPermissions()
+        startEngine()
+        watchForNewBuild()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        engine?.terminate()
+    }
+
+    /// Opens the record of the most recent task: its steps, what came of
+    /// each, and how it ended.
+    @objc private func showLastTask() {
+        guard let file = taskLog.latest else {
+            overlay.show("No task has run yet", for: 4)
+            return
+        }
+        NSWorkspace.shared.open(file)
+    }
+
+    // MARK: Updates
+
+    /// Starts looking, every two seconds, for a newer build of this app in
+    /// the place this one was started from.
+    private func watchForNewBuild() {
+        if CommandLine.arguments.contains(Relaunch.marker) {
+            overlay.show("ClawDive was updated and has restarted", kind: .done, for: 6)
+        }
+        // Only an app bundle can be opened again by its path.
+        guard Bundle.main.bundleURL.pathExtension == "app", let app = Bundle.main.executablePath else { return }
+        var paths = [app]
+        let engine = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/clawdive-engine").path
+        if FileManager.default.fileExists(atPath: engine) {
+            paths.append(engine)
+        }
+        buildWatch = BuildWatch(paths: paths)
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.lookForNewBuild() }
+        RunLoop.main.add(timer, forMode: .common)
+        updateTimer = timer
+    }
+
+    /// Whether a restart would take something from the user: a task that
+    /// is running, a window they are in, a question they are answering.
+    private var busy: Bool { waitingFor != nil }
+
+    /// What a restart is waiting for, in words for the menu, or `nil` if
+    /// nothing stands in its way.
+    private var waitingFor: String? {
+        if taskRunning { return "a task is running" }
+        if modalOpen { return "a question is open" }
+        if dictation != nil { return "it is listening" }
+        if composer.isVisible { return "the task window is open" }
+        if settingsWindow.isVisible { return "the Settings window is open" }
+        return nil
+    }
+
+    private func lookForNewBuild() {
+        if !updateReady {
+            guard buildWatch?.check() == true else { return }
+            updateReady = true
+            updateItem.isHidden = false
+            if busy {
+                overlay.show(
+                    "A newer ClawDive is ready",
+                    detail: "It restarts by itself as soon as you are done here, or from the menu: Restart to Update.",
+                    kind: .notice, for: 8)
+            }
+        }
+        // The menu says what the restart is waiting for, so that it is
+        // plain why nothing has happened yet.
+        if let reason = waitingFor {
+            updateItem.title = "Restart to Update (waits while \(reason))"
+        } else {
+            relaunch()
+        }
+    }
+
+    /// The menu's Restart to Update. A running task is not cut off; any
+    /// other window gives way, because the user asked.
+    @objc private func restartToUpdate() {
+        if taskRunning {
+            overlay.show(
+                "A task is running", detail: "ClawDive restarts with the new build when it ends.", kind: .notice,
+                for: 6)
+            return
+        }
+        relaunch()
+    }
+
+    /// Quits, and has the app on disk opened once this copy is gone.
+    private func relaunch() {
+        updateTimer?.invalidate()
+        updateTimer = nil
+        guard Relaunch.start(waitingFor: ProcessInfo.processInfo.processIdentifier, bundle: Bundle.main.bundlePath)
+        else {
+            overlay.show(
+                "ClawDive could not restart itself", detail: "Quit it and open it again to use the new build.",
+                kind: .problem, for: 10)
+            return
+        }
+        NSApp.terminate(nil)
+    }
+
+    /// The app has no menu bar of its own, but the standard editing
+    /// shortcuts only work where a menu defines them. Without this, a topic
+    /// or a key could not be pasted into the settings window.
+    private func buildMainMenu() {
+        let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        let app = NSMenu()
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        app.addItem(settingsItem)
+        app.addItem(.separator())
+        app.addItem(NSMenuItem(title: "Quit ClawDive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appItem.submenu = app
+        main.addItem(appItem)
+
+        let fileItem = NSMenuItem()
+        let file = NSMenu(title: "File")
+        file.addItem(NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        fileItem.submenu = file
+        main.addItem(fileItem)
+
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"))
+        edit.addItem(NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z"))
+        edit.addItem(.separator())
+        edit.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        edit.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        edit.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        edit.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        NSApp.mainMenu = main
+    }
+
+    /// Shows the app's state in the menu bar as an icon. Template images
+    /// follow the menu bar's own colour, light or dark.
+    private func setMood(_ mood: Mood) {
+        let (symbol, description): (String, String) = {
+            switch mood {
+            case .idle: return ("cursorarrow.rays", "ClawDive")
+            case .working: return ("cursorarrow.motionlines", "ClawDive is working")
+            case .problem: return ("exclamationmark.triangle", "ClawDive has a problem")
+            }
+        }()
+        guard let button = statusItem.button else { return }
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description) {
+            image.isTemplate = true
+            button.image = image
+            button.title = ""
+        } else {
+            // A system without that symbol still gets something to click.
+            button.image = nil
+            button.title = "ClawDive"
+        }
+        button.toolTip = description
+    }
+
+    private func buildMenu() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        setMood(.idle)
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        stateItem.isEnabled = false
+        menu.addItem(stateItem)
+        menu.addItem(.separator())
+        newTaskItem.target = self
+        menu.addItem(newTaskItem)
+        spokenTaskItem.target = self
+        menu.addItem(spokenTaskItem)
+        stopItem.target = self
+        stopItem.isEnabled = false
+        menu.addItem(stopItem)
+        updateItem.target = self
+        updateItem.isHidden = true
+        menu.addItem(updateItem)
+        let lastTask = NSMenuItem(title: "Show Last Task", action: #selector(showLastTask), keyEquivalent: "")
+        lastTask.target = self
+        menu.addItem(lastTask)
+        menu.addItem(.separator())
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+        let permissions = NSMenuItem(title: "Check Permissions…", action: #selector(showPermissions), keyEquivalent: "")
+        permissions.target = self
+        menu.addItem(permissions)
+        menu.addItem(NSMenuItem(title: "Quit ClawDive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        statusItem.menu = menu
+    }
+
+    private func setState(_ text: String) {
+        stateItem.title = text
+    }
+
+    /// Registers the shortcut that opens the task window, in place of the
+    /// one registered before, and shows it in the menu.
+    private func register(_ shortcut: Shortcut) {
+        // Releasing the old one unregisters it.
+        hotKey = nil
+        hotKey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.modifiers) { [weak self] in
+            self?.toggleComposer()
+        }
+        self.shortcut = shortcut
+        newTaskItem.title = hotKey == nil
+            ? "New Task…  (\(shortcut.label) could not be registered)"
+            : "New Task…  \(shortcut.label)"
+    }
+
+    /// Registers the shortcut for a spoken task, or none.
+    private func registerVoice(_ shortcut: Shortcut?) {
+        voiceHotKey = nil
+        guard let shortcut else {
+            spokenTaskItem.title = "New Spoken Task…"
+            return
+        }
+        voiceHotKey = HotKey(id: 2, keyCode: shortcut.keyCode, modifiers: shortcut.modifiers) { [weak self] in
+            self?.toggleVoiceComposer()
+        }
+        spokenTaskItem.title = voiceHotKey == nil
+            ? "New Spoken Task…  (\(shortcut.label) could not be registered)"
+            : "New Spoken Task…  \(shortcut.label)"
+    }
+
+    // MARK: Permissions
+
+    private func checkPermissions() {
+        if !ScreenCapture.isPermitted {
+            ScreenCapture.requestPermission()
+        }
+        if !InputDriver.isTrusted {
+            // Shows the system prompt that leads to the Accessibility list.
+            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+    }
+
+    @objc private func showPermissions() {
+        let screen = ScreenCapture.isPermitted ? "granted" : "NOT granted"
+        let accessibility = InputDriver.isTrusted ? "granted" : "NOT granted"
+        let alert = NSAlert()
+        alert.messageText = "Permissions"
+        alert.informativeText = """
+            Screen Recording: \(screen)
+            Accessibility: \(accessibility)
+
+            Both are granted to ClawDive in System Settings › Privacy & Security. \
+            Quit and reopen ClawDive after changing them.
+
+            If a switch there is already on and this still says NOT granted, the switch \
+            belongs to an earlier build of the app: macOS ties it to the app's signature, \
+            and a rebuilt app has a new one. Reset removes the old entries so that macOS \
+            asks again.
+            """
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Open Privacy Settings")
+        alert.addButton(withTitle: "Reset…")
+        NSApp.activate(ignoringOtherApps: true)
+        switch alert.runModal() {
+        case .alertSecondButtonReturn:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
+                NSWorkspace.shared.open(url)
+            }
+        case .alertThirdButtonReturn:
+            resetPermissions()
+        default:
+            break
+        }
+    }
+
+    /// Removes this app's entries from the Screen Recording and Accessibility
+    /// lists. An entry left by an earlier build shows as switched on and
+    /// grants nothing, and macOS does not ask again while it is there.
+    private func resetPermissions() {
+        let id = Bundle.main.bundleIdentifier ?? "dev.clawdive.app"
+        let tool = EngineCLI(executable: URL(fileURLWithPath: "/usr/bin/tccutil"), environment: [:])
+        let failed = ["ScreenCapture", "Accessibility"].filter { tool.run(["reset", $0, id]).status != 0 }
+        let alert = NSAlert()
+        if failed.isEmpty {
+            alert.messageText = "Permissions were reset"
+            alert.informativeText = """
+                Quit ClawDive and open it again. macOS asks for Screen Recording and \
+                Accessibility once more; allow both, then quit and reopen ClawDive a last time.
+                """
+        } else {
+            alert.messageText = "The reset did not work"
+            alert.informativeText = """
+                In System Settings › Privacy & Security, select ClawDive under Screen Recording \
+                and under Accessibility, remove it with the minus button, then reopen ClawDive.
+                """
+        }
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    // MARK: Settings
+
+    @objc private func showSettings() {
+        settingsWindow.show(settings)
+    }
+
+    /// The engine's command line, for reading and changing the settings.
+    private func engineCLI() -> EngineCLI? {
+        engineURL().map { EngineCLI(executable: $0, environment: engineEnvironment()) }
+    }
+
+    /// Starts the engine afresh so that it reads the changed settings. A
+    /// running task is left to finish first.
+    private func restartEngine() {
+        if taskRunning {
+            restartWhenIdle = true
+            return
+        }
+        restartWhenIdle = false
+        guard let engine, engine.isRunning else {
+            startEngine()
+            return
+        }
+        restarting = true
+        engineReady = false
+        setState("Restarting…")
+        engine.terminate()
+    }
+
+    /// The first time tools are found that the user has not been asked
+    /// about, the settings window opens on them. Nothing is used before the
+    /// user has switched it on there.
+    private func offerToolsOnce() {
+        let key = "toolsOffered"
+        guard !UserDefaults.standard.bool(forKey: key), let cli = engineCLI() else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let listed = cli.run(["tools", "--json"])
+            let text = listed.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tools = Wire.decode(text).map(ToolInfo.list(json:)) ?? []
+            DispatchQueue.main.async {
+                guard !tools.isEmpty, !tools.contains(where: \.inUse), !self.taskRunning else { return }
+                UserDefaults.standard.set(true, forKey: key)
+                self.settings.offeringTools = true
+                self.settingsWindow.show(self.settings, tab: .tools)
+            }
+        }
+    }
+
+    // MARK: Engine
+
+    /// Where the engine binary is: beside this executable in the app bundle,
+    /// then `CLAWDIVE_ENGINE`, then where `cargo install` puts it.
+    private func engineURL() -> URL? {
+        let manager = FileManager.default
+        var candidates: [URL] = []
+        if let bundled = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("clawdive-engine") {
+            candidates.append(bundled)
+        }
+        if let override = ProcessInfo.processInfo.environment["CLAWDIVE_ENGINE"], !override.isEmpty {
+            candidates.append(URL(fileURLWithPath: override))
+        }
+        candidates.append(manager.homeDirectoryForCurrentUser.appendingPathComponent(".cargo/bin/clawdive"))
+        return candidates.first { manager.isExecutableFile(atPath: $0.path) }
+    }
+
+    /// The environment for the engine: this app's own, plus `KEY=value`
+    /// lines from `~/.config/clawdive/env`. An app started from Finder does
+    /// not see variables set in a shell, so API keys can be put there.
+    private func engineEnvironment() -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        guard let text = try? String(contentsOf: envFileURL, encoding: .utf8) else { return environment }
+        for line in text.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), let equals = trimmed.firstIndex(of: "=") else { continue }
+            var name = String(trimmed[..<equals]).trimmingCharacters(in: .whitespaces)
+            if name.hasPrefix("export ") {
+                name = String(name.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+            }
+            var value = String(trimmed[trimmed.index(after: equals)...]).trimmingCharacters(in: .whitespaces)
+            if value.count >= 2, let first = value.first, first == value.last, first == "\"" || first == "'" {
+                value = String(value.dropFirst().dropLast())
+            }
+            if !name.isEmpty {
+                environment[name] = value
+            }
+        }
+        return environment
+    }
+
+    private func startEngine() {
+        guard let url = engineURL() else {
+            setState("Engine not found")
+            setMood(.problem)
+            report(problem: "The ClawDive engine was not found.",
+                   detail: "Install it with `cargo install`, or set CLAWDIVE_ENGINE to its path.")
+            return
+        }
+        let engine = EngineProcess(executable: url, arguments: ["engine"], environment: engineEnvironment())
+        engine.onMessage = { [weak self] message in self?.handle(message) }
+        engine.onExit = { [weak self] status in
+            guard let self else { return }
+            self.engineReady = false
+            self.finishTask()
+            if self.restarting {
+                self.restarting = false
+                self.startEngine()
+                return
+            }
+            self.setMood(.problem)
+            if self.stateItem.title.hasPrefix("Engine problem") { return }
+            self.setState("Engine stopped (status \(status))")
+        }
+        do {
+            try engine.start()
+            self.engine = engine
+        } catch {
+            setState("Engine could not start")
+            setMood(.problem)
+            report(problem: "The ClawDive engine could not be started.", detail: error.localizedDescription)
+        }
+    }
+
+    private func handle(_ message: JSONObject) {
+        guard let engine, let type = message["type"] as? String else { return }
+        // Everything that says how the task went is kept, for afterwards.
+        if taskRunning, let line = TaskLog.line(for: message) {
+            taskLog.note(line)
+        }
+        switch type {
+        case "ready":
+            guard (message["protocol"] as? NSNumber)?.intValue == Wire.protocolVersion else {
+                setState("Engine problem: version mismatch")
+                report(problem: "The engine speaks a different protocol version.",
+                       detail: "Rebuild the app and the engine from the same source.")
+                engine.terminate()
+                return
+            }
+            engineReady = true
+            // What this app can answer beyond the basic requests: what
+            // control is at a screen position, which windows are on the
+            // screen, and what text its last capture holds.
+            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text", "focus"]])
+            setMood(.idle)
+            modelName = message["model"] as? String ?? "model unknown"
+            setState("Ready · \(modelName)")
+            offerToolsOnce()
+            // The shortcut from the config file, `[app] shortcut`.
+            if let wire = message["shortcut"] as? JSONObject {
+                if let chosen = Shortcut(wire: wire, layout: layout) {
+                    if chosen != shortcut || hotKey == nil {
+                        register(chosen)
+                    }
+                } else {
+                    newTaskItem.title = "New Task…  \(shortcut.label) (the configured shortcut cannot be used)"
+                }
+            }
+            // A spoken task: its shortcut, and what turns speech into text.
+            voice = VoiceSettings(wire: message["voice"] as? JSONObject)
+            registerVoice((message["voice_shortcut"] as? JSONObject).flatMap { Shortcut(wire: $0, layout: layout) })
+
+        case "fatal":
+            let error = message["error"] as? String ?? "unknown error"
+            setState("Engine problem: see Settings")
+            setMood(.problem)
+            report(problem: "The engine could not start.", detail: error)
+
+        case "capture":
+            Task {
+                do {
+                    // The apps the user keeps private are left out of
+                    // the image itself.
+                    let withoutApps = message["without_apps"] as? [String] ?? []
+                    let capture = try await ScreenCapture.captureMainDisplay(withoutApps: withoutApps)
+                    engine.reply(to: message, [
+                        "ok": true,
+                        "image": capture.jpeg.base64EncodedString(),
+                        "screen": ["w": capture.screenWidth, "h": capture.screenHeight],
+                    ])
+                } catch {
+                    engine.reply(to: message, ["ok": false, "error": "screen capture failed: \(error.localizedDescription)"])
+                }
+            }
+
+        case "perform":
+            // The one place this app acts on the desktop.
+            guard let object = message["action"] as? JSONObject, let action = DesktopAction(object), let input else {
+                engine.reply(to: message, ["ok": false, "error": "the app does not understand this action"])
+                return
+            }
+            lastPerform = Date()
+            inputQueue.async {
+                do {
+                    try input.perform(action)
+                    engine.reply(to: message, ["ok": true])
+                } catch {
+                    engine.reply(to: message, ["ok": false, "error": error.localizedDescription])
+                }
+                DispatchQueue.main.async { self.lastPerform = Date() }
+            }
+
+        case "focus":
+            // Read only: whether the keyboard's focus is in a password
+            // field, where the engine types nothing.
+            inputQueue.async {
+                if let field = ControlInspector.focusedField() {
+                    engine.reply(to: message, ["ok": true, "secure": field.secure, "role": field.role])
+                } else {
+                    engine.reply(to: message, ["ok": false, "error": "the focused element could not be read"])
+                }
+            }
+
+        case "windows":
+            // Read only: where the windows are, so that the engine can
+            // black out those of the user's private apps.
+            inputQueue.async {
+                if let windows = WindowList.onScreen() {
+                    engine.reply(to: message, ["ok": true, "windows": windows.map(\.wire)])
+                } else {
+                    engine.reply(to: message, ["ok": false, "error": "the list of windows could not be read"])
+                }
+            }
+
+        case "read_text":
+            // Read only, and on this Mac: the text in the last capture,
+            // so that the engine can black out lines that hold a secret.
+            guard let capture = ScreenCapture.last else {
+                engine.reply(to: message, ["ok": false, "error": "there is no capture to read"])
+                return
+            }
+            if !TextReader.isWarm {
+                overlay.show(
+                    "Getting ready to check the screen for secrets. The first time after an install this can "
+                        + "take a minute.", for: 60)
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let lines = try TextReader.lines(
+                        in: capture.image, screenWidth: capture.screenWidth, screenHeight: capture.screenHeight)
+                    engine.reply(to: message, ["ok": true, "lines": lines.map(\.wire)])
+                } catch {
+                    engine.reply(to: message, ["ok": false, "error": "the text could not be read: \(error.localizedDescription)"])
+                }
+            }
+
+        case "inspect":
+            // Read only: what is under a position the engine is about to
+            // click. Off the main thread, because the app that owns the
+            // control may take a moment to answer.
+            guard let x = (message["x"] as? NSNumber)?.intValue, let y = (message["y"] as? NSNumber)?.intValue else {
+                engine.reply(to: message, ["ok": false, "error": "the request has no position"])
+                return
+            }
+            inputQueue.async {
+                if let control = ControlInspector.control(atX: x, y: y) {
+                    engine.reply(to: message, ["ok": true, "role": control.role, "label": control.label])
+                } else {
+                    engine.reply(to: message, ["ok": false, "error": "nothing readable at that position"])
+                }
+            }
+
+        case "confirm":
+            // The dialog runs from the run loop, not from inside this
+            // message handler, so that further engine messages, a `cancel`
+            // among them, are still delivered while it is up.
+            let id = (message["id"] as? NSNumber)?.intValue
+            openConfirmID = id
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                guard let self else { return }
+                let approved = self.confirm(message)
+                // If the engine withdrew the question meanwhile, it was
+                // answered elsewhere and no reply is wanted.
+                guard self.openConfirmID == id else { return }
+                self.openConfirmID = nil
+                self.taskLog.note(approved ? "    the user allowed it" : "    the user declined it")
+                engine.reply(to: message, ["approved": approved])
+            }
+
+        case "cancel":
+            // The question was answered on the user's phone, or timed out.
+            if let id = (message["id"] as? NSNumber)?.intValue, id == openConfirmID {
+                openConfirmID = nil
+                NSApp.abortModal()
+                overlay.show("Answered on your phone", for: 4)
+            }
+
+        case "ask":
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                guard let self else { return }
+                let answer = self.ask(message["question"] as? String ?? "")
+                engine.reply(to: message, ["answer": answer ?? NSNull()])
+            }
+
+        case "step":
+            let number = (message["number"] as? NSNumber)?.intValue ?? 0
+            let action = message["action"] as? String ?? ""
+            // What the agent does, and below it the model's own sentence
+            // on what the step is for.
+            overlay.show("\(number) · \(action)", detail: message["note"] as? String ?? "", kind: .working)
+
+        case "result":
+            if message["ok"] as? Bool == false {
+                overlay.show("That did not work", detail: message["text"] as? String ?? "", kind: .problem)
+            }
+
+        case "info":
+            let text = message["text"] as? String ?? ""
+            overlay.show(text, kind: text.hasPrefix("paused") ? .paused : .notice, for: 8)
+
+        case "finished":
+            finishTask()
+            taskLog.end()
+            var text = message["text"] as? String ?? ""
+            let outcome = message["outcome"] as? String ?? ""
+            var prefix = outcome == "done" ? "Done" : outcome == "stopped" ? "Stopped" : "Did not finish"
+            var kind: StatusOverlay.Kind = outcome == "done" ? .done : outcome == "stopped" ? .notice : .problem
+            // The agent's own word that it did not get there is not a "Done".
+            let admitted = "Not achieved:"
+            if outcome == "done", text.hasPrefix(admitted) {
+                prefix = "Not achieved"
+                kind = .problem
+                text = String(text.dropFirst(admitted.count)).trimmingCharacters(in: .whitespaces)
+            }
+            if kind == .problem {
+                text += text.isEmpty ? "" : "\n"
+                text += "What it tried is in the menu: Show Last Task."
+            }
+            // A longer answer stays up longer: it is all the user sees of it.
+            let reading = min(max(12, Double(text.count) / 12), 40)
+            overlay.show(prefix, detail: text, kind: kind, for: reading)
+            if let usage = message["usage"] as? JSONObject, let lines = usage["summary"] as? [String], let last = lines.last {
+                setState(last)
+            }
+
+        default:
+            // Event types added later are ignored, as the protocol asks.
+            break
+        }
+    }
+
+    // MARK: Tasks
+
+    @objc private func showComposer() {
+        composer.show()
+    }
+
+    private func toggleComposer() {
+        if composer.isVisible {
+            dictation?.cancel()
+            dictation = nil
+            composer.hide()
+        } else {
+            composer.show()
+        }
+    }
+
+    // MARK: A spoken task
+
+    @objc private func showVoiceComposer() {
+        dictation?.cancel()
+        composer.show(listening: true)
+        let session = Dictation(settings: voice)
+        dictation = session
+        session.onText = { [weak self] text in
+            guard let self, self.dictation === session else { return }
+            self.composer.setText(text)
+        }
+        session.onLevel = { [weak self] level in
+            guard let self, self.dictation === session else { return }
+            self.composer.setLevel(level)
+        }
+        // A pause after speech ends the recording, as Return does, but
+        // never runs the task: the text is shown first.
+        session.onPause = { [weak self] in
+            guard let self, self.dictation === session else { return }
+            self.finishListening(run: false)
+        }
+        session.onEnded = { [weak self] problem in
+            guard let self, self.dictation === session else { return }
+            if let problem {
+                // Recognition gave up. What was understood stays to be edited.
+                session.cancel()
+                self.dictation = nil
+                self.composer.setMode(.typing)
+                self.overlay.show(problem.localizedDescription, kind: .problem, for: 8)
+            } else {
+                // The longest time is over: as if the user had stopped it.
+                self.finishListening(run: false)
+            }
+        }
+        session.start { [weak self] problem in
+            guard let self, self.dictation === session, let problem else { return }
+            self.dictation = nil
+            self.composer.setMode(.typing)
+            self.overlay.show(problem.localizedDescription, kind: .problem, for: 10)
+        }
+    }
+
+    /// The user began to type while the window was listening. With macOS's
+    /// recognition the words so far stay and listening ends. With a model
+    /// nothing has been written down yet, and writing it down now would
+    /// replace what the user is typing, so the recording is dropped.
+    private func typedWhileListening() {
+        if voice.engine == .model {
+            dictation?.cancel()
+            dictation = nil
+            composer.setMode(.typing)
+        } else {
+            finishListening(run: false)
+        }
+    }
+
+    /// The voice shortcut opens the window listening. Pressed again while it
+    /// listens, it ends the listening as Return does.
+    private func toggleVoiceComposer() {
+        if composer.isVisible, composer.mode == .listening {
+            finishListening(run: true)
+        } else {
+            showVoiceComposer()
+        }
+    }
+
+    /// Ends the listening. With macOS's recognition the words are already
+    /// in the window, which the user has been watching, and `run` starts
+    /// the task. With a model the recording is turned into text first and
+    /// shown: that text has not been seen yet, so it never runs unseen.
+    private func finishListening(run: Bool) {
+        guard let session = dictation else { return }
+        dictation = nil
+        let recording = session.stop()
+        guard voice.engine == .model else {
+            composer.setMode(.review)
+            let task = composer.text
+            if run, !task.isEmpty {
+                composer.hide()
+                start(task)
+            }
+            return
+        }
+        guard let recording, let cli = engineCLI() else {
+            composer.setMode(.typing)
+            overlay.show(recording == nil ? "Nothing was recorded." : "The engine was not found.", for: 5)
+            return
+        }
+        composer.setMode(.transcribing)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("clawdive-\(UUID().uuidString).wav")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var result = EngineCLI.Output(status: -1, stdout: "", stderr: "the recording could not be saved")
+            if (try? recording.write(to: file, options: .atomic)) != nil {
+                result = cli.run(["transcribe", file.path], timeout: 90)
+                try? FileManager.default.removeItem(at: file)
+            }
+            DispatchQueue.main.async {
+                guard self.composer.isVisible, self.composer.mode == .transcribing else { return }
+                self.composer.setMode(.review)
+                if result.succeeded {
+                    self.composer.setText(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+                } else {
+                    self.overlay.show(
+                        "What you said could not be written down", detail: result.problem, kind: .problem, for: 10)
+                }
+            }
+        }
+    }
+
+    private func start(_ task: String) {
+        guard let engine, engineReady else {
+            overlay.show("The engine is not running", for: 5)
+            return
+        }
+        guard !taskRunning else {
+            overlay.show("A task is already running. Press Esc twice to stop it.", for: 5)
+            return
+        }
+        taskRunning = true
+        taskLog.begin(task: task)
+        taskLog.note("model: \(modelName)")
+        setMood(.working)
+        stopItem.isEnabled = true
+        overlay.show("Starting…", kind: .working)
+        engine.send(["type": "run", "task": task])
+    }
+
+    private func finishTask() {
+        let wasRunning = taskRunning
+        taskRunning = false
+        stopItem.isEnabled = false
+        if wasRunning {
+            setMood(.idle)
+        }
+        if restartWhenIdle {
+            restartEngine()
+        }
+    }
+
+    @objc private func stopTask() {
+        guard taskRunning else { return }
+        overlay.show("Stopping…", kind: .working)
+        engine?.send(["type": "stop"])
+    }
+
+    /// Tells the engine that the user is using the mouse or keyboard
+    /// themselves, so that it waits with its next action.
+    ///
+    /// Not every event is the user's: the agent's own carry a mark, and
+    /// the pointer may still be settling right after the agent moved it.
+    /// Input that answers one of this app's dialogs is not a takeover.
+    private func noteUserInput(_ event: NSEvent) {
+        guard taskRunning, !modalOpen, let engine else { return }
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == InputDriver.eventTag { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastPerform) > 0.3, now.timeIntervalSince(lastModal) > 1.5,
+              now.timeIntervalSince(lastUserInputReport) > 0.5
+        else { return }
+        lastUserInputReport = now
+        engine.send(["type": "user_input"])
+    }
+
+    private func noteKeyDown(_ event: NSEvent) {
+        guard taskRunning, event.keyCode == UInt16(kVK_Escape) else { return }
+        // Ignore Escape presses the agent itself made.
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == InputDriver.eventTag { return }
+        let now = Date()
+        if now.timeIntervalSince(lastEscape) < 0.6 {
+            stopTask()
+        }
+        lastEscape = now
+    }
+
+    // MARK: Talking to the user
+
+    /// Shows a modal alert in front of everything, then gives focus back to
+    /// the app that had it, so the agent's next action lands where it should.
+    private func runModal(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        let previous = NSWorkspace.shared.frontmostApplication
+        overlay.hide()
+        NSApp.activate(ignoringOtherApps: true)
+        modalOpen = true
+        let response = alert.runModal()
+        modalOpen = false
+        lastModal = Date()
+        if let previous, previous.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previous.activate(options: [])
+            // Let the switch happen before the engine sends the next action.
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        }
+        return response
+    }
+
+    /// Asks whether an action may run. Only a click on Allow approves; the
+    /// default button, Return and Escape all decline.
+    private func confirm(_ request: JSONObject) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Allow this action?"
+        var text = request["action"] as? String ?? ""
+        if let reason = request["reason"] as? String {
+            text += "\n\nAsked because \(reason)."
+        }
+        if let note = request["note"] as? String, !note.isEmpty {
+            text += "\n\nThe model says: \(note)"
+        }
+        alert.informativeText = text
+        alert.addButton(withTitle: "Deny")
+        alert.addButton(withTitle: "Allow")
+        return runModal(alert) == .alertSecondButtonReturn
+    }
+
+    private func ask(_ question: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = "ClawDive asks"
+        alert.informativeText = question
+        // The answer goes to the model like any other text, and the field
+        // sits right where a question about a password appears.
+        let caution = NSTextField(wrappingLabelWithString:
+            "Your answer is sent to the model. Do not type a password or a code here.")
+        caution.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        caution.textColor = .secondaryLabelColor
+        caution.frame = NSRect(x: 0, y: 0, width: 320, height: 30)
+        let field = NSTextField(frame: NSRect(x: 0, y: 36, width: 320, height: 24))
+        let below = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
+        below.addSubview(caution)
+        below.addSubview(field)
+        alert.accessoryView = below
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Skip")
+        alert.window.initialFirstResponder = field
+        guard runModal(alert) == .alertFirstButtonReturn else { return nil }
+        // OK with nothing typed is an answer too: "done", after a request
+        // to do something by hand. Only Skip leaves the question open.
+        let answer = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return answer.isEmpty ? "OK" : answer
+    }
+
+    private func report(problem: String, detail: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = problem
+        alert.informativeText = detail
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+}

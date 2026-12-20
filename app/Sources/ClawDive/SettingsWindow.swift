@@ -1,0 +1,616 @@
+import AppKit
+import ClawDiveKit
+import SwiftUI
+
+/// The tabs of the settings window.
+enum SettingsTab: Hashable {
+    case general, models, tools, approval, privacy
+}
+
+/// What the settings window shows and edits.
+///
+/// The window never reads or writes the config file itself. It asks the
+/// engine for the settings and hands changes back to it, so every change
+/// passes the engine's own checks, and the file keeps its comments.
+final class SettingsModel: ObservableObject {
+    @Published var draft = SettingsSnapshot()
+    @Published var saved = SettingsSnapshot()
+    @Published var tools: [ToolInfo] = []
+    @Published var savedTools: [ToolInfo] = []
+    /// The user's own patterns as typed, one per line.
+    @Published var patternsText = ""
+    /// The apps kept out of screenshots as typed, one per line.
+    @Published var privateAppsText = ""
+    /// A new API key. Never read back from the file, only written to it.
+    @Published var apiKey = ""
+    /// A key for the voice model, typed and not yet saved.
+    @Published var voiceApiKey = ""
+    @Published var message = ""
+    @Published var failed = false
+    @Published var busy = false
+    @Published var tab = SettingsTab.general
+    /// Whether the window opened by itself to ask about tools.
+    @Published var offeringTools = false
+    /// Whether the next key press is taken as the new shortcut.
+    @Published var recordingShortcut = false
+    /// Why the last key press could not be a shortcut, if it could not.
+    @Published var shortcutNote = ""
+    private var shortcutMonitor: Any?
+
+    /// Called after a successful save, so that the app can restart the
+    /// engine with the new settings.
+    var onSaved: (() -> Void)?
+
+    private let cli: () -> EngineCLI?
+    private let envFile: URL
+    /// What each key produces with nothing held, on the keyboard in use.
+    private let keys: [UInt16: Character]
+
+    init(cli: @escaping () -> EngineCLI?, envFile: URL, layout: [Character: KeyStroke]) {
+        self.cli = cli
+        self.envFile = envFile
+        self.keys = KeyMap.unshifted(in: layout)
+    }
+
+    private var typedPatterns: [String] {
+        patternsText.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var typedPrivateApps: [String] {
+        privateAppsText.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    var changed: Bool {
+        draft != saved || tools != savedTools || !apiKey.isEmpty || !voiceApiKey.isEmpty
+            || typedPatterns != saved.patterns
+            || typedPrivateApps != saved.privateApps
+    }
+
+    private func note(_ text: String, failed: Bool = false) {
+        message = text
+        self.failed = failed
+    }
+
+    /// Reads the settings and the tools from the engine.
+    func load(keepingMessage: Bool = false) {
+        guard let cli = cli() else {
+            note("The engine was not found, so the settings cannot be read.", failed: true)
+            return
+        }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let described = cli.run(["config", "--json"])
+            let listed = cli.run(["tools", "--json"])
+            let clean = { (text: String) in text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let snapshot = Wire.decode(clean(described.stdout)).flatMap(SettingsSnapshot.init(json:))
+            let tools = Wire.decode(clean(listed.stdout)).map(ToolInfo.list(json:)) ?? []
+            DispatchQueue.main.async {
+                self.busy = false
+                guard let snapshot else {
+                    self.note("The settings could not be read: \(described.problem)", failed: true)
+                    return
+                }
+                self.saved = snapshot
+                self.draft = snapshot
+                self.tools = tools
+                self.savedTools = tools
+                self.patternsText = snapshot.patterns.joined(separator: "\n")
+                self.privateAppsText = snapshot.privateApps.joined(separator: "\n")
+                self.apiKey = ""
+                self.voiceApiKey = ""
+                if let problem = snapshot.problem {
+                    self.note("These settings cannot be used yet: \(problem)", failed: true)
+                } else if !keepingMessage {
+                    self.note("")
+                }
+            }
+        }
+    }
+
+    // MARK: The shortcut
+
+    /// Takes the next key press in this window as the new shortcut. The
+    /// press is swallowed, so that it does nothing else.
+    func recordShortcut() {
+        guard !recordingShortcut else {
+            stopRecording()
+            return
+        }
+        recordingShortcut = true
+        shortcutNote = ""
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            // Escape, with nothing held, gives up.
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if event.keyCode == 53, flags.isDisjoint(with: [.control, .option, .command, .shift]) {
+                self.stopRecording()
+                return nil
+            }
+            var held: KeyModifiers = []
+            if flags.contains(.control) { held.insert(.control) }
+            if flags.contains(.option) { held.insert(.option) }
+            if flags.contains(.shift) { held.insert(.shift) }
+            if flags.contains(.command) { held.insert(.command) }
+            // The key itself, not what Shift makes of it: Shift-comma is
+            // recorded as the comma key.
+            let key = self.keys[event.keyCode].map { String($0) } ?? event.charactersIgnoringModifiers
+            if let recorded = ShortcutText.config(held: held, keyCode: event.keyCode, characters: key) {
+                self.draft.shortcut = recorded
+                self.stopRecording()
+            } else {
+                self.shortcutNote = "That cannot be a shortcut. Hold Control (⌃), Option (⌥) or Command (⌘) and "
+                    + "press another key."
+            }
+            return nil
+        }
+    }
+
+    func stopRecording() {
+        if let shortcutMonitor {
+            NSEvent.removeMonitor(shortcutMonitor)
+        }
+        shortcutMonitor = nil
+        recordingShortcut = false
+    }
+
+    func revert() {
+        stopRecording()
+        draft = saved
+        tools = savedTools
+        patternsText = saved.patterns.joined(separator: "\n")
+        privateAppsText = saved.privateApps.joined(separator: "\n")
+        apiKey = ""
+        voiceApiKey = ""
+        note("")
+    }
+
+    /// Hands every change to the engine. Nothing is kept from a change the
+    /// engine refuses; its reason is shown.
+    func save() {
+        guard let cli = cli() else {
+            note("The engine was not found, so nothing was saved.", failed: true)
+            return
+        }
+        stopRecording()
+        draft.patterns = typedPatterns
+        draft.privateApps = typedPrivateApps
+        let (draft, saved, tools, savedTools, apiKey, envFile) =
+            (self.draft, self.saved, self.tools, self.savedTools, self.apiKey, self.envFile)
+        let voiceApiKey = self.voiceApiKey
+        busy = true
+        note("Saving…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var problem: String?
+            if !apiKey.isEmpty {
+                // The variable the chosen service reads its key from.
+                let name = draft.preset(draft.modelPreset)?.apiKeyEnv ?? draft.apiKeyEnv
+                if name.isEmpty {
+                    problem = "this model needs no API key"
+                } else {
+                    // Into the Keychain, through the engine, and out of the
+                    // file an earlier version of this app kept it in.
+                    let stored = cli.run(["key", "set", name], input: apiKey + "\n")
+                    if stored.succeeded {
+                        try? EnvFile.remove(name, from: envFile)
+                    } else {
+                        problem = "the API key could not be saved: \(stored.problem)"
+                    }
+                }
+            }
+            if problem == nil, !voiceApiKey.isEmpty {
+                let name = draft.voiceKeyEnv.trimmingCharacters(in: .whitespaces)
+                if name.isEmpty {
+                    problem = "this voice service needs no API key"
+                } else {
+                    let stored = cli.run(["key", "set", name], input: voiceApiKey + "\n")
+                    if !stored.succeeded {
+                        problem = "the voice model's API key could not be saved: \(stored.problem)"
+                    }
+                }
+            }
+            if problem == nil, let arguments = draft.arguments(changingFrom: saved) {
+                let result = cli.run(arguments)
+                if !result.succeeded {
+                    problem = result.problem
+                }
+            }
+            if problem == nil {
+                for (tool, old) in zip(tools, savedTools) {
+                    guard let arguments = tool.arguments(changingFrom: old) else { continue }
+                    let result = cli.run(arguments)
+                    if !result.succeeded {
+                        problem = result.problem
+                        break
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                self.busy = false
+                if let problem {
+                    self.note("Not saved: \(problem)", failed: true)
+                    return
+                }
+                self.offeringTools = false
+                self.note("Saved. ClawDive is using the new settings.")
+                self.onSaved?()
+                self.load(keepingMessage: true)
+            }
+        }
+    }
+
+    /// Fills in what a newly chosen service brings with it.
+    func modelPresetChanged() {
+        if draft.modelPreset == saved.modelPreset {
+            draft.modelName = saved.modelName
+        } else if let preset = draft.preset(draft.modelPreset) {
+            draft.modelName = preset.model
+        }
+    }
+
+    func commanderToggled() {
+        if draft.commanderEnabled, draft.commanderPreset.isEmpty {
+            draft.commanderPreset = draft.modelPreset.isEmpty ? "anthropic" : draft.modelPreset
+        }
+    }
+
+    /// The hint under the voice model's fields.
+    var voiceModelHint: String {
+        let said = "You speak, press Return, and the text is shown for you to check; a second Return runs it."
+        guard let service = VoiceService.at(draft.voiceServer) else {
+            return "Any server with OpenAI's audio/transcriptions endpoint works. " + said
+        }
+        if service.keyEnv.isEmpty {
+            let model = draft.voiceModel.isEmpty ? service.model : draft.voiceModel
+            return "The recording stays on this Mac and no key is needed. Ollama has to be running, and the "
+                + "model fetched once with: ollama pull \(model). " + said
+        }
+        return "The recording is sent to \(service.title). Its key is kept in the Keychain as \(service.keyEnv); "
+            + "leave the field empty to keep the one in use. " + said
+    }
+
+    /// The hint under the API key field.
+    var keyHint: String {
+        let name = draft.preset(draft.modelPreset)?.apiKeyEnv ?? draft.apiKeyEnv
+        if name.isEmpty {
+            return "This service runs on your Mac and needs no key."
+        }
+        return "Kept in the Keychain as \(name). Leave empty to keep the key in use, or if you signed in "
+            + "another way."
+    }
+
+    // MARK: Approval on the phone
+
+    func newTopic() {
+        guard let cli = cli() else { return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = cli.run(["approval", "new-topic"])
+            let topic = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                self.busy = false
+                guard result.succeeded, !topic.isEmpty else {
+                    self.note("No topic could be made: \(result.problem)", failed: true)
+                    return
+                }
+                self.draft.ntfyTopic = topic
+                self.note("A new topic is filled in. Subscribe to it in the ntfy app on your phone, then save.")
+            }
+        }
+    }
+
+    func copyTopic() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(draft.ntfyTopic, forType: .string)
+        note("Copied. Paste it into the ntfy app, and treat it as a password.")
+    }
+
+    func testPhone() {
+        guard !changed else {
+            note("Save first; the test uses the saved settings.", failed: true)
+            return
+        }
+        guard let cli = cli() else { return }
+        busy = true
+        note("A test prompt is on its way to your phone. Answer it there…")
+        let wait = TimeInterval(saved.timeoutSecs) + 30
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = cli.run(["approval", "test"], timeout: wait)
+            let answer = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                self.busy = false
+                if result.succeeded {
+                    self.note("It works: your phone answered \"\(answer)\".")
+                } else {
+                    self.note("The test did not work: \(result.problem)", failed: true)
+                }
+            }
+        }
+    }
+}
+
+/// The settings window's contents.
+struct SettingsView: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TabView(selection: $model.tab) {
+                general.tabItem { Label("General", systemImage: "gearshape") }.tag(SettingsTab.general)
+                models.tabItem { Label("Models", systemImage: "cpu") }.tag(SettingsTab.models)
+                toolList.tabItem { Label("Tools", systemImage: "terminal") }.tag(SettingsTab.tools)
+                approval.tabItem { Label("Approval", systemImage: "hand.raised") }.tag(SettingsTab.approval)
+                privacy.tabItem { Label("Privacy", systemImage: "lock") }.tag(SettingsTab.privacy)
+            }
+            .padding(12)
+            Divider()
+            HStack(alignment: .center, spacing: 12) {
+                if model.busy {
+                    ProgressView().controlSize(.small)
+                }
+                Text(model.message)
+                    .font(.callout)
+                    .foregroundStyle(model.failed ? Color.red : Color.secondary)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Revert") { model.revert() }
+                    .disabled(!model.changed || model.busy)
+                Button("Save") { model.save() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!model.changed || model.busy)
+            }
+            .padding(12)
+        }
+        .frame(width: 660, height: 560)
+    }
+
+    private func hint(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var general: some View {
+        Form {
+            Section {
+                LabeledContent("Shortcut for a new task") {
+                    Button(model.recordingShortcut ? "Press the keys…" : ShortcutText.display(model.draft.shortcut)) {
+                        model.recordShortcut()
+                    }
+                }
+                hint(model.shortcutNote.isEmpty
+                    ? "Click it, then press the new shortcut. It needs Control (⌃), Option (⌥) or Command (⌘). "
+                        + "Escape leaves it as it is."
+                    : model.shortcutNote)
+            }
+            Section("Saying a task instead of typing it") {
+                TextField("Language", text: $model.draft.voiceLanguage, prompt: Text("the Mac's own, or de-CH, en-GB…"))
+                if model.draft.voiceEngine == "apple" {
+                    Toggle("Never send what I say to Apple", isOn: $model.draft.voiceOnDeviceOnly)
+                    hint("macOS turns what you say into text, and the words appear as you speak; Return runs the "
+                        + "task. With the switch on, a language that macOS cannot recognise on the Mac itself is "
+                        + "refused rather than sent to Apple's servers. This needs Dictation or Siri switched on "
+                        + "in System Settings. A voice model can do the job instead: see Models.")
+                } else {
+                    hint("A voice model turns what you say into text. Which one is set under Models.")
+                }
+                hint("The shortcut for a spoken task is voice_shortcut under [app] in the config file "
+                    + "(Control-Option-V unless changed).")
+            }
+            Section("How far one task may go") {
+                TextField("Steps", value: $model.draft.maxSteps, format: .number)
+                TextField("Cost in dollars", value: $model.draft.maxCost, format: .number.precision(.fractionLength(0...2)))
+                hint("ClawDive keeps trying other ways until a task is done, so these two limits are what ends "
+                    + "one that cannot be done. A cost of 0 sets no limit; the cost of each task is shown when "
+                    + "it ends.")
+            }
+            Section {
+                Picker("Ask before acting", selection: $model.draft.confirm) {
+                    Text("Before actions that send, delete or run commands").tag("risky")
+                    Text("Before every action").tag("always")
+                    Text("Never (not recommended)").tag("never")
+                }
+                Picker("Entering text", selection: $model.draft.typing) {
+                    Text("Paste it: fast and exact").tag("paste")
+                    Text("Type it key by key").tag("keys")
+                }
+            }
+            Section {
+                LabeledContent("Config file", value: model.saved.file)
+                hint("Everything here is kept in that file, which can also be edited by hand.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var models: some View {
+        Form {
+            Section("The model that works the screen") {
+                Picker("Service", selection: $model.draft.modelPreset) {
+                    if model.draft.modelPreset.isEmpty {
+                        Text("Custom, set in the config file").tag("")
+                    }
+                    ForEach(model.draft.presets) { preset in
+                        Text(preset.title).tag(preset.name)
+                    }
+                }
+                TextField("Model", text: $model.draft.modelName, prompt: Text("its name, as the service spells it"))
+                SecureField("API key", text: $model.apiKey, prompt: Text("leave empty to keep the one in use"))
+                hint(model.keyHint)
+            }
+            Section("The model that decides and runs commands") {
+                Toggle("Use a separate, faster model for this", isOn: $model.draft.commanderEnabled)
+                if model.draft.commanderEnabled {
+                    Picker("Service", selection: $model.draft.commanderPreset) {
+                        if model.draft.commanderPreset.isEmpty {
+                            Text("Choose…").tag("")
+                        }
+                        ForEach(model.draft.presets) { preset in
+                            Text(preset.title).tag(preset.name)
+                        }
+                    }
+                    TextField(
+                        "Model", text: $model.draft.commanderModel, prompt: Text("for example claude-haiku-5-5"))
+                }
+                hint("This job reads no screenshots, so a small model is enough and much quicker. Without it, the "
+                    + "model above does both jobs.")
+            }
+            Section("The model that turns speech into text") {
+                Toggle("Use a voice model for spoken tasks", isOn: Binding(
+                    get: { model.draft.voiceEngine == "model" },
+                    set: { model.draft.voiceEngine = $0 ? "model" : "apple" }
+                ))
+                if model.draft.voiceEngine == "model" {
+                    Picker("Service", selection: Binding(
+                        get: { model.draft.voiceService },
+                        set: { model.draft.chooseVoiceService($0) }
+                    )) {
+                        if model.draft.voiceService.isEmpty {
+                            Text(model.draft.voiceServer.isEmpty ? "Choose…" : "Another server").tag("")
+                        }
+                        ForEach(VoiceService.all) { service in
+                            Text(service.title).tag(service.name)
+                        }
+                    }
+                    TextField("Server", text: $model.draft.voiceServer, prompt: Text("its address, ending in /v1"))
+                    TextField("Model", text: $model.draft.voiceModel, prompt: Text("its name, as the server spells it"))
+                    if !model.draft.voiceKeyEnv.isEmpty {
+                        SecureField("API key", text: $model.voiceApiKey, prompt: Text("leave empty to keep the one in use"))
+                    }
+                    hint(model.voiceModelHint)
+                } else {
+                    hint("Without one, macOS turns what you say into text, which needs Dictation or Siri switched "
+                        + "on. A voice model needs neither, and can run on this Mac with Ollama.")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onChange(of: model.draft.modelPreset) { model.modelPresetChanged() }
+        .onChange(of: model.draft.commanderEnabled) { model.commanderToggled() }
+    }
+
+    private var toolList: some View {
+        Form {
+            Section {
+                if model.offeringTools {
+                    Text("ClawDive found command-line tools on this Mac. Which may it use?").font(.headline)
+                }
+                hint("Where one of these tools can do a task, ClawDive uses it in place of the screen: the task "
+                    + "takes seconds, and no screenshot is sent anywhere. Before a tool changes anything, ClawDive "
+                    + "shows you the exact command and waits for your yes. Nothing is used until you switch it on.")
+            }
+            if model.tools.isEmpty {
+                Section {
+                    Text("None of the tools ClawDive knows is installed on this Mac.")
+                    hint("It knows gog, gh, remindctl, things, himalaya, memo and shortcuts. Any other program can "
+                        + "be added by hand in the config file.")
+                }
+            }
+            ForEach($model.tools) { $tool in
+                Section {
+                    Toggle(isOn: $tool.inUse) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(tool.name).font(.headline)
+                            Text(tool.about)
+                            Text(tool.path).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if tool.canReadFreely {
+                        Toggle("May read without asking: \(tool.readsInWords)", isOn: $tool.readsFreely)
+                            .disabled(!tool.inUse)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var approval: some View {
+        Form {
+            Section {
+                Picker("Ask for approval", selection: $model.draft.ask) {
+                    Text("On this Mac").tag("screen")
+                    Text("On my phone").tag("remote")
+                    Text("On both; the first answer counts").tag("both")
+                }
+                TextField("Give up after (seconds)", value: $model.draft.timeoutSecs, format: .number)
+                hint("An action nobody answers in that time is not carried out.")
+            }
+            Section("Your phone, through the ntfy app") {
+                TextField("Topic", text: $model.draft.ntfyTopic, prompt: Text("clawdive-…"))
+                TextField("Server", text: $model.draft.ntfyServer)
+                HStack {
+                    Button("Make a new topic") { model.newTopic() }
+                    Button("Copy the topic") { model.copyTopic() }
+                        .disabled(model.draft.ntfyTopic.isEmpty)
+                    Button("Send a test to my phone") { model.testPhone() }
+                }
+                .disabled(model.busy)
+                hint("The topic works as a password: whoever knows it can read the prompts and answer them. "
+                    + "Subscribe to it in the ntfy app on your phone. The prompts pass through the ntfy server.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var privacy: some View {
+        Form {
+            Section {
+                Toggle("Blank secrets in what command-line tools print", isOn: $model.draft.redact)
+                hint("Before a tool's output is sent to the model, keys and tokens, private keys, passwords written "
+                    + "as a name and a value, one-time codes and card numbers are replaced with a note. This goes "
+                    + "by shape: a secret written in a sentence is not caught.")
+            }
+            Section("Apps kept out of screenshots, one per line") {
+                TextEditor(text: $model.privateAppsText)
+                    .frame(height: 110)
+                hint("By the name the app has in the Dock. Their windows are left out of every screenshot, and "
+                    + "ClawDive does not click into them, type into them or open them. Add a messenger or "
+                    + "anything else you keep private. Notification banners are not covered.")
+            }
+            Section {
+                Toggle("Black out secrets that show on the screen", isOn: $model.draft.redactScreen)
+                hint("The text in each screenshot is read on this Mac, and lines that hold a key, token, password "
+                    + "or card number are blacked out before the screenshot is sent. It goes by shape and reading "
+                    + "text from an image misreads now and then, so it cannot catch everything.")
+            }
+            Section("Also blank whatever matches these patterns, one per line") {
+                TextEditor(text: $model.patternsText)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(height: 90)
+                hint("Regular expressions. An account number, for example: CH\\d{2}(?: ?\\d{4}){4} ?\\d")
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// Owns the settings window.
+final class SettingsWindowController {
+    private var window: NSWindow?
+
+    /// Whether the window is on the screen, where it may hold changes that
+    /// have not been saved.
+    var isVisible: Bool { window?.isVisible == true }
+
+    /// Shows the window on `tab`, with freshly read settings.
+    func show(_ model: SettingsModel, tab: SettingsTab? = nil) {
+        if let tab {
+            model.tab = tab
+        }
+        if window == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: model)))
+            window.title = "ClawDive Settings"
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            self.window = window
+        }
+        if window?.isVisible != true {
+            model.load()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}

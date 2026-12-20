@@ -77,6 +77,31 @@ What the Keychain gives you here: the key is encrypted with your login password 
 
 Behind a corporate proxy, ClawDive follows `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. Model servers on this machine are always reached directly.
 
+## The Mac app (preview)
+
+There is also a menu-bar app that puts a task window on a keyboard shortcut, in place of the terminal. It runs the same engine underneath. It has had one hands-on session on a MacBook: tasks ran from the task window, including a comment posted on a GitHub issue through a browser, with the approval dialog raised before the post. Stopping a task, a changed shortcut and approval from a phone have not been tried in the app. The settings window and the menu-bar icon have been compiled and unit-tested in CI and not yet seen on a Mac.
+
+Build it (this also builds the engine and puts it inside the app):
+
+```bash
+scripts/build-app.sh
+```
+
+```bash
+open build/ClawDive.app
+```
+
+- **Shortcut.** Control-Option-C opens the task window from any app. Type a task and press Return. Escape closes the window. To change it, open Settings, click the shortcut and press the new one; it needs Control, Option or Command. The menu shows the shortcut in use. (In the config file it is `shortcut` under `[app]`, spelled out as in `"cmd+shift+space"`.)
+- **Menu-bar icon.** A pointer with rays when idle, with motion lines while a task runs, and a warning triangle when something is wrong. Its menu's first line says what.
+- **Stopping.** Press Escape twice quickly, or choose Stop Task in the ClawDive menu.
+- **Settings.** Settings… in the menu opens a window for the shortcut, when to ask, the models for the screen and for commands, the command-line tools ClawDive may use, approval on your phone, and what is kept on the Mac. It changes the same `~/.config/clawdive/config.toml` the command line uses, keeps what else is in that file, and shows the engine's reason when a change is refused. The first time ClawDive finds tools you have not been asked about, the window opens on them by itself; nothing is used until you switch it on.
+- **Updates.** When the app on disk is replaced by a newer build, the running one notices within a few seconds and restarts with it, as soon as no task is running and none of its windows is open. Until then its menu offers Restart to Update. It does not fetch new versions by itself.
+- **What a task did.** The menu's Show Last Task opens a record of the most recent task: each step with the model's reason, what came of it, and how the task ended. The records are text files under `~/Library/Logs/ClawDive/tasks`, readable by you only, and the last 50 tasks are kept. They hold the task as you gave it and the actions as shown on the screen, typed text included, and no screenshots.
+- **Permissions.** Grant Screen Recording and Accessibility to ClawDive itself, not to your terminal, then quit and reopen it. The menu's Check Permissions shows what is granted. Each rebuild changes the app's signature, and the earlier grants stop applying although their switches in System Settings still show as on. Check Permissions has a Reset button that removes the old entries so that macOS asks again; `tccutil reset ScreenCapture dev.clawdive.app` and `tccutil reset Accessibility dev.clawdive.app` do the same from a terminal. Signing with a stable identity avoids this, and a certificate you make yourself is enough: Keychain Access > Certificate Assistant > Create a Certificate, named `ClawDive Dev`, identity type Self-Signed Root, certificate type Code Signing. The build script then signs with it, and on macOS 27 a rebuilt app kept both grants.
+- **API key.** An app started from Finder does not see variables set in a shell. Put the key in `~/.config/clawdive/env` as a `NAME=value` line, for example `ANTHROPIC_API_KEY=...`, and keep that file private (`chmod 600`). If you signed in with `ant auth login` instead of using a key, the app has to be able to find `ant`, which Finder's short `PATH` usually does not include: put your shell's `PATH` in that file with `printf 'PATH=%s\n' "$PATH" > ~/.config/clawdive/env`. The rest of the configuration is the same `~/.config/clawdive/config.toml` the command line uses.
+
+Approval prompts are native Allow/Deny dialogs, and pasted text restores everything that was on the clipboard, including images and files.
+
 ## Models
 
 Two protocols cover nearly everything:
@@ -244,8 +269,8 @@ language = ""           # such as "de-CH"; empty for the Mac's language
 on_device_only = true
 ```
 
-- **`apple`** uses macOS's own speech recognition, and the words appear as you speak. With `on_device_only` the recognition happens on the Mac or not at all: for a language macOS cannot recognise on the device it would send the recording to Apple, and ClawDive refuses instead and says so.
-- **`model`** records until you pause or press Return and sends the recording to the transcription model under `[models.voice]`: any service with OpenAI's `audio/transcriptions` endpoint, which includes OpenRouter and the usual local speech servers. The text then appears for you to check, and Return runs it.
+- **`apple`** uses macOS's own speech recognition, and the words appear as you speak. With `on_device_only` the recognition happens on the Mac or not at all: for a language macOS cannot recognise on the device it would send the recording to Apple, and ClawDive refuses instead and says so. It works only while Dictation or Siri is switched on (System Settings > Keyboard > Dictation): with both off, macOS recognises no speech for any app, and it does not offer to switch them on when ClawDive asks for speech recognition. The app says so when that is the reason.
+- **`model`** needs neither Siri nor Dictation. It records until you pause or press Return and sends the recording to the transcription model under `[models.voice]`: any service with OpenAI's `audio/transcriptions` endpoint, which includes OpenRouter and the usual local speech servers. The text then appears for you to check, and Return runs it.
 
 ```toml
 [models.voice]
@@ -265,7 +290,7 @@ model = "lfm3-audio:2b"
 api_key_env = ""
 ```
 
-Fetch the model once with `ollama pull lfm3-audio:2b` (1.7 GB). `gemma4:e2b` (4.6 GB), the model Ollama's own documentation uses for this, works as well.
+In the Mac app this is set under Settings > Models, with the other models: switch on "Use a voice model for spoken tasks", then choose Ollama, OpenRouter or OpenAI, or type another server's address. Fetch the model once with `ollama pull lfm3-audio:2b` (1.7 GB). `gemma4:e2b` (4.6 GB), the model Ollama's own documentation uses for this, works as well.
 
 `clawdive transcribe recording.wav` does the same from the command line and prints the text.
 
@@ -606,7 +631,7 @@ cargo kani -p clawdive-core
 See [ROADMAP.md](ROADMAP.md) for the intended end state, what comes next and what is open.
 
 - No spoken answers, and no listening for a wake word: a spoken task starts with a shortcut and ends with Return.
-- No graphical interface. It is a command-line tool with system dialogs for approval.
+- The graphical app is a first preview with one hands-on session behind it (see above). The command-line tool is the better-tested path.
 - The model works from screenshots only. The accessibility interface is used for one thing, the label under a click, and what it returns is not sent to the model.
 - Main display only.
 - Replies are not streamed, and each model call carries a full screenshot. This is slower than a real-time agent that streams video and audio; the timing line after each run shows where the seconds go.
