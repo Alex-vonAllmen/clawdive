@@ -1,0 +1,68 @@
+{
+ "the small close box (an x) at the right end of the window's title bar": [
+  1186,
+  58,
+  1202,
+  74
+ ],
+ "the Save button in the toolbar": [
+  224,
+  96,
+  285,
+  124
+ ],
+ "the Delete button in the toolbar": [
+  377,
+  96,
+  449,
+  124
+ ],
+ "the Search mail field": [
+  900,
+  96,
+  1200,
+  124
+ ],
+ "Drafts in the sidebar": [
+  70,
+  180,
+  240,
+  206
+ ],
+ "Archive in the sidebar": [
+  70,
+  248,
+  240,
+  274
+ ],
+ "the message from Finance team in the list": [
+  262,
+  196,
+  700,
+  246
+ ],
+ "the Email field": [
+  740,
+  222,
+  1160,
+  252
+ ],
+ "the Remember me checkbox": [
+  738,
+  338,
+  758,
+  358
+ ],
+ "the Forgot password? link": [
+  1030,
+  338,
+  1144,
+  358
+ ],
+ "the Sign in button": [
+  1072,
+  392,
+  1160,
+  422
+ ]
+}

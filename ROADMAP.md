@@ -454,6 +454,14 @@ Not started, and it conflicts with "any model": only providers with a real-time 
 - What OpenAI and Google currently offer has not been checked first-hand.
 - A comment in OpenDive's source reports that sending frames as live video performed worse on Gemini Live than sending a screenshot after each batch. We have not verified this. If it holds, a persistent session with batching may deliver most of the benefit without video.
 
+### Other models than Claude
+
+Tried on 20 December 2026: see [docs/open-weights-models.md](docs/open-weights-models.md). Open after it:
+
+- The benchmark tasks run with the three proposed models on a real Mac. Nothing so far shows whether they can carry a long task.
+- `clawdive doctor` finding a model's coordinate system by itself, and that setting in the app.
+- Which of the open models run on a Mac, through Ollama.
+
 ### Local models
 
 - The one local model tested (`qwen3-vl:2b`) wrote 1,000 to 6,600 tokens of reasoning per step, and none of four request settings turned that off through Ollama's OpenAI-compatible endpoint. At that volume a step takes minutes even on fast hardware.

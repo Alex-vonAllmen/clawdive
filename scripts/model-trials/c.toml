@@ -1,0 +1,11 @@
+# The settings the trials start from. Each trial names its model on the
+# command line; the key is read from OPENROUTER_API_KEY or the Keychain.
+[model]
+provider = "openai"
+base_url = "https://openrouter.ai/api/v1"
+model = "anthropic/claude-haiku-5.5"
+api_key_env = "OPENROUTER_API_KEY"
+
+[privacy]
+private_apps = []
+redact_screen = false

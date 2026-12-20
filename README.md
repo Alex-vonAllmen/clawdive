@@ -136,6 +136,10 @@ export OPENROUTER_API_KEY="your-key-here"
 
 Then set `model` in `~/.config/clawdive/config.toml` to a model that takes images and supports tool calling, using OpenRouter's id for it, such as `anthropic/claude-sonnet-5.5`. For Claude models ClawDive turns on prompt caching, so earlier screenshots are not billed at full price on every step.
 
+### Open-weights models
+
+Fifteen open-weights models were tried through ClawDive on OpenRouter for clicking accuracy, the command stage and a planted instruction; eight clicked as accurately as Claude on the test screen at a fortieth of Opus's price. The results, a proposal of three to try first and what the trials do not show are in [docs/open-weights-models.md](docs/open-weights-models.md). One finding to know whatever model you use: most models answer correctly in only one of the two coordinate systems (`coordinates = "image_pixels"` or `"normalized_1000"` under `[model]`), and with the wrong one a model looks as if it cannot click. `scripts/model-trials` finds out which.
+
 ### Ollama
 
 Runs entirely on your Mac: nothing leaves the machine and there is no per-call cost.
