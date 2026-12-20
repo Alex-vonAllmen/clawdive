@@ -662,6 +662,72 @@ final class ShortcutTextTests: XCTestCase {
         XCTAssertTrue(TextReader.isWarm)
     }
 
+    // MARK: The end of a spoken task
+
+    /// Feeds a detector `seconds` of sound at one loudness, in pieces the
+    /// size the microphone delivers, and says whether it answered.
+    private func hear(_ detector: inout PauseDetector, _ loudness: Float, for seconds: Double) -> Bool {
+        var answered = false
+        var left = seconds
+        while left > 0.0001 {
+            let piece = min(0.085, left)
+            if detector.hear(loudness: loudness, for: piece) { answered = true }
+            left -= piece
+        }
+        return answered
+    }
+
+    func testAPauseAfterSpeechEndsTheRecordingAndSilenceAloneDoesNot() {
+        // A quiet room and nothing said: it keeps listening.
+        var silent = PauseDetector()
+        XCTAssertFalse(hear(&silent, 0.002, for: 30))
+        XCTAssertFalse(silent.heardSpeech)
+
+        // A sentence, then quiet: it answers after the pause, once.
+        var spoken = PauseDetector(pause: 1.6)
+        XCTAssertFalse(hear(&spoken, 0.002, for: 1))
+        XCTAssertFalse(hear(&spoken, 0.06, for: 2.5))
+        XCTAssertTrue(spoken.heardSpeech)
+        XCTAssertFalse(hear(&spoken, 0.002, for: 1.4))
+        XCTAssertTrue(hear(&spoken, 0.002, for: 0.4))
+        XCTAssertFalse(hear(&spoken, 0.002, for: 5))
+    }
+
+    func testAShortBreakBetweenWordsDoesNotEndTheRecording() {
+        var detector = PauseDetector(pause: 1.6)
+        XCTAssertFalse(hear(&detector, 0.002, for: 0.5))
+        for _ in 0..<5 {
+            XCTAssertFalse(hear(&detector, 0.05, for: 1.2))
+            XCTAssertFalse(hear(&detector, 0.003, for: 0.9))
+        }
+        XCTAssertTrue(hear(&detector, 0.003, for: 1.0))
+    }
+
+    func testANoisyRoomAndAClickAreNotSpeech() {
+        // A steady hum well above the floor: not speech, however long.
+        var humming = PauseDetector()
+        XCTAssertFalse(hear(&humming, 0.02, for: 20))
+        XCTAssertFalse(humming.heardSpeech)
+        // Speech above the hum is still heard, and the pause after it found.
+        XCTAssertFalse(hear(&humming, 0.12, for: 2))
+        XCTAssertTrue(humming.heardSpeech)
+        XCTAssertTrue(hear(&humming, 0.02, for: 2))
+
+        // One loud click is not a sentence.
+        var clicked = PauseDetector()
+        XCTAssertFalse(hear(&clicked, 0.002, for: 1))
+        XCTAssertFalse(hear(&clicked, 0.3, for: 0.085))
+        XCTAssertFalse(hear(&clicked, 0.002, for: 10))
+        XCTAssertFalse(clicked.heardSpeech)
+    }
+
+    func testLoudnessIsTheRootOfTheMeanSquare() {
+        let samples: [Float] = [0.5, -0.5, 0.5, -0.5]
+        samples.withUnsafeBufferPointer { XCTAssertEqual(PauseDetector.loudness(of: $0), 0.5, accuracy: 0.0001) }
+        let none: [Float] = []
+        none.withUnsafeBufferPointer { XCTAssertEqual(PauseDetector.loudness(of: $0), 0) }
+    }
+
     // MARK: A spoken task
 
     func testVoiceSettingsComeFromTheEnginesReadyMessage() {

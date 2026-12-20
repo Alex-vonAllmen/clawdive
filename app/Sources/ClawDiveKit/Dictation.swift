@@ -134,6 +134,12 @@ public final class Dictation {
     /// Listening ended without `stop` or `cancel`: recognition failed, or
     /// the longest time was reached (`nil`).
     public var onEnded: ((DictationError?) -> Void)?
+    /// How loud the microphone is right now, from 0 to 1, a few times a
+    /// second: for showing that something is being heard.
+    public var onLevel: ((Float) -> Void)?
+    /// The speaker has said something and then paused. Called once.
+    public var onPause: (() -> Void)?
+    private var pauses = PauseDetector()
 
     public init(settings: VoiceSettings) {
         self.settings = settings
@@ -199,13 +205,22 @@ public final class Dictation {
         samples = []
         let keep = settings.engine == .model
         let live = request
+        pauses = PauseDetector()
+        let rate = format.sampleRate
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             live?.append(buffer)
-            guard keep, let self, let channel = buffer.floatChannelData?[0] else { return }
+            guard let self, let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
             let heard = UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))
+            let loudness = PauseDetector.loudness(of: heard)
             self.lock.lock()
-            self.samples.append(contentsOf: heard)
+            if keep { self.samples.append(contentsOf: heard) }
+            let paused = self.pauses.hear(loudness: loudness, for: Double(buffer.frameLength) / rate)
             self.lock.unlock()
+            DispatchQueue.main.async {
+                guard self.isRunning else { return }
+                self.onLevel?(min(loudness * 12, 1))
+                if paused { self.onPause?() }
+            }
         }
         tapped = true
         audio.prepare()

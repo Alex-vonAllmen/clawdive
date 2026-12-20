@@ -645,6 +645,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, self.dictation === session else { return }
             self.composer.setText(text)
         }
+        session.onLevel = { [weak self] level in
+            guard let self, self.dictation === session else { return }
+            self.composer.setLevel(level)
+        }
+        // A pause after speech ends the recording, as Return does, but
+        // never runs the task: the text is shown first.
+        session.onPause = { [weak self] in
+            guard let self, self.dictation === session else { return }
+            self.finishListening(run: false)
+        }
         session.onEnded = { [weak self] problem in
             guard let self, self.dictation === session else { return }
             if let problem {
@@ -699,7 +709,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dictation = nil
         let recording = session.stop()
         guard voice.engine == .model else {
-            composer.setMode(.typing)
+            composer.setMode(.review)
             let task = composer.text
             if run, !task.isEmpty {
                 composer.hide()
@@ -722,7 +732,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             DispatchQueue.main.async {
                 guard self.composer.isVisible, self.composer.mode == .transcribing else { return }
-                self.composer.setMode(.typing)
+                self.composer.setMode(.review)
                 if result.succeeded {
                     self.composer.setText(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
                 } else {
