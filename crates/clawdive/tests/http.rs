@@ -1947,6 +1947,34 @@ fn binary_logs_phone_approvals_and_shows_the_log() {
     }
     assert!(String::from_utf8_lossy(&output.stderr).contains("1 prompts recorded"));
 
+    // `approval verify` finds the chain whole, and the entry the phone was
+    // shown in it. With the Keychain off there is no record to hold the
+    // log's end against, and that is said.
+    let shown = format!("{}:{}", records[0]["seq"], &records[0]["chain"].as_str().unwrap()[..12]);
+    let verify = |file: &std::path::Path, expect: &str| {
+        let output = clawdive()
+            .env("CLAWDIVE_AUDIT_LOG", file)
+            .args(["approval", "verify", "--expect", expect, "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        (output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let (sound, said) = verify(&log, &shown);
+    assert!(sound, "{said}");
+    assert!(said.contains("chain: intact, 2 entries"), "{said}");
+    assert!(said.contains("given: entry 1 is in the log with that hash"), "{said}");
+    assert!(said.contains("Keychain: no record"), "{said}");
+    // The answer turned from approved into declined by hand: it shows.
+    let forged = directory.path().join("forged.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&forged, text.replacen("\"event\":\"approved\"", "\"event\":\"declined\"", 1)).unwrap();
+    let (sound, said) = verify(&forged, &shown);
+    assert!(!sound && said.contains("chain: BROKEN"), "{said}");
+    // A hash from the phone that the log does not hold.
+    let (sound, said) = verify(&log, "1:0123456789ab");
+    assert!(!sound && said.contains("MISMATCH"), "{said}");
+
     // Turned off, there is nothing to show, and that is said.
     let output = clawdive().args(["approval", "log", "--config"]).arg(&config).output().unwrap();
     assert_eq!(output.status.code(), Some(1));

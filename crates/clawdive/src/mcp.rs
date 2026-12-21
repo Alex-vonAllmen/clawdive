@@ -977,7 +977,7 @@ impl Server {
         // says they asked. Like an approval, it does not happen off the
         // record.
         let client = meta.and_then(|meta| meta.get(META_CLIENT)).unwrap_or(&self.client);
-        let audit = AuditLog::new(audit_log_path(&self.config.approval));
+        let audit = AuditLog::anchored(audit_log_path(&self.config.approval));
         if let Err(error) = audit.task_started(&id, task, "mcp", client) {
             return Err(format!(
                 "The task was not started, because it could not be written to the approval log: {error:#}"

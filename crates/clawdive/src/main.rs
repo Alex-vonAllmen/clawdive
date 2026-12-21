@@ -256,6 +256,18 @@ enum ApprovalCommand {
         #[command(flatten)]
         settings: Settings,
     },
+    /// Check that the record of approval prompts has not been changed:
+    /// that every entry follows on the one before it, and that the record
+    /// ends where the Keychain says it does.
+    Verify {
+        /// An entry's number and hash from somewhere else, to check the
+        /// record against: what a phone notification shows as
+        /// "Log entry 57:9f2c41d0a3b1".
+        #[arg(long, value_name = "NUMBER:HASH")]
+        expect: Option<String>,
+        #[command(flatten)]
+        settings: Settings,
+    },
     /// Show the record of approval prompts: when each was raised, how it
     /// was settled, on which channel, and how long it took.
     Log {
@@ -998,6 +1010,31 @@ fn command_approval(command: &ApprovalCommand) -> Result<ExitCode> {
             eprintln!();
             eprintln!("Anyone who knows the topic can approve actions on this Mac. Treat it as a password.");
             Ok(ExitCode::SUCCESS)
+        }
+        ApprovalCommand::Verify { expect, settings } => {
+            let config = settings.resolve()?;
+            let Some(path) = approval::audit_log_path(&config.approval) else {
+                eprintln!("the approval log is turned off");
+                return Ok(ExitCode::from(1));
+            };
+            let expected = match expect {
+                Some(text) => Some(clawdive::auditchain::Head::parse(text).with_context(|| {
+                    format!("{text:?} is not an entry's number and hash, such as 57:9f2c41d0a3b1")
+                })?),
+                None => None,
+            };
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+            };
+            let anchor = approval::AuditLog::anchored(Some(path.clone())).anchor();
+            let (lines, sound) = approval::verify_log(&text, anchor.as_ref(), expected.as_ref());
+            eprintln!("{}", path.display());
+            for line in lines {
+                println!("{line}");
+            }
+            Ok(if sound { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         ApprovalCommand::Log { last, settings } => {
             let config = settings.resolve()?;

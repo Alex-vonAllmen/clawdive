@@ -249,7 +249,7 @@ pub fn key(name: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -288,7 +288,7 @@ mod tests {
     /// exercised on every platform. An item is given up by emptying its
     /// file; an empty file counts as no item.
     #[cfg(unix)]
-    fn stand_in(directory: &Path) -> Keychain {
+    pub(crate) fn stand_in(directory: &Path) -> Keychain {
         use std::os::unix::fs::PermissionsExt;
         let tool = directory.join("security");
         let script = r#"#!/bin/sh

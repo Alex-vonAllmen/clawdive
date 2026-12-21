@@ -375,6 +375,15 @@ The approval log exists and is not tamper-proof. The goal is a log that can be t
 
 Where it meets what exists: the log is an append-only file owned by the user, and the roadmap already says it proves nothing against someone who can act as that user. A chain of hashes shows changes to the middle of the file but not a file cut off at its end or rewritten whole; that needs the latest hash kept somewhere the user's own programs cannot rewrite.
 
+**Status: a first version is built.** Every entry is numbered and chained by a hash to the one before it; the last entry's number and hash are kept in the Keychain; a phone notification carries the entry it belongs to; and `clawdive approval verify` checks all three. The investigation is written up in [docs/approval-log-integrity.md](docs/approval-log-integrity.md), with what each part shows and what it cannot.
+
+Still open from the idea:
+
+- Signing each entry. It adds something only with a key no other program can use, which needs the app signed with a Developer ID.
+- Storage the platform protects. The Keychain item can be replaced by any program running as the user. The system's own log, which the user's programs cannot delete from, is the cheapest next witness and has not been tried.
+- Controlled access for an auditor: an export that carries the chain, and a way to read the log without the owner's account.
+- None of this has run on a real Mac; the Keychain part runs only there.
+
 ### 4. Replayable tasks: record, derive, confirm, replay, schedule
 
 Today ClawDive carries out a task. The goal is to create replayable tasks from a live recording:

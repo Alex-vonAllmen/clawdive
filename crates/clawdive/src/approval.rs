@@ -19,6 +19,7 @@
 //! Mac, and the notification's text passes through the ntfy server.
 
 use crate::agent::Outcome;
+use crate::auditchain::{self, Head};
 use crate::config::{ApprovalConfig, AskWhere, Detail, NtfyConfig};
 use crate::llm::http::{join_url, key_from_env, JsonClient};
 use crate::ui::{Report, Ui};
@@ -342,25 +343,48 @@ pub fn audit_log_path(config: &ApprovalConfig) -> Option<PathBuf> {
 /// `requested` line when it is raised and a second line when it is settled,
 /// so a prompt that was never answered still shows.
 ///
-/// The file is plain and belongs to the user: it records what happened, but
-/// someone with access to the account can edit it.
+/// The file is plain and belongs to the user, so someone with access to the
+/// account can edit it. What they cannot do is edit it unseen: every entry
+/// is chained to the one before it, and the last entry's number and hash
+/// are also kept in the Keychain. See [`crate::auditchain`].
 pub struct AuditLog {
     path: Option<PathBuf>,
+    /// Where the chain's head is kept beside the file, if anywhere.
+    anchor: Option<crate::secrets::Keychain>,
 }
 
+/// The name the chain's head is kept under in the Keychain.
+pub const ANCHOR_NAME: &str = "CLAWDIVE_APPROVAL_LOG_HEAD";
+
 impl AuditLog {
-    /// A log at `path`, or one that records nothing for `None`.
+    /// A log at `path`, or one that records nothing for `None`. Its head is
+    /// kept nowhere but in the file.
     pub fn new(path: Option<PathBuf>) -> AuditLog {
-        AuditLog { path }
+        AuditLog { path, anchor: None }
     }
 
-    fn append(&self, record: &Value) -> Result<()> {
-        let Some(path) = &self.path else { return Ok(()) };
+    /// A log at `path` whose head is also kept in the user's Keychain,
+    /// where there is one.
+    pub fn anchored(path: Option<PathBuf>) -> AuditLog {
+        let anchor = crate::secrets::keychain_in_use().then(crate::secrets::Keychain::login);
+        AuditLog { path, anchor }
+    }
+
+    /// A log whose head is kept in a particular keychain. For tests.
+    pub fn anchored_in(path: Option<PathBuf>, keychain: crate::secrets::Keychain) -> AuditLog {
+        AuditLog { path, anchor: Some(keychain) }
+    }
+
+    /// Adds an entry, chained to the one before it, and returns the
+    /// chain's new head. `None` if the log is turned off.
+    fn append(&self, record: &Value) -> Result<Option<Head>> {
+        use std::io::Read;
+        let Some(path) = &self.path else { return Ok(None) };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
+        options.create(true).read(true).append(true);
         #[cfg(unix)]
         {
             // The log quotes actions, text to be typed included.
@@ -368,16 +392,47 @@ impl AuditLog {
             options.mode(0o600);
         }
         let mut file = options.open(path).with_context(|| format!("opening {}", path.display()))?;
-        writeln!(file, "{record}").with_context(|| format!("writing {}", path.display()))?;
+        // One writer at a time: an entry follows on the one before it, so
+        // two written at once would both follow on the same one.
+        file.lock().with_context(|| format!("locking {}", path.display()))?;
+        let mut so_far = String::new();
+        file.read_to_string(&mut so_far).with_context(|| format!("reading {}", path.display()))?;
+        if !so_far.is_empty() && !so_far.ends_with('\n') {
+            // A line cut short by a crash. It stays, on a line of its own.
+            file.write_all(b"\n").with_context(|| format!("writing {}", path.display()))?;
+            so_far.push('\n');
+        }
+        let (previous, seq) = auditchain::next_after(&so_far);
+        let mut record = record.clone();
+        if let Some(fields) = record.as_object_mut() {
+            fields.insert("seq".into(), json!(seq));
+        }
+        let body = record.to_string();
+        let chain = auditchain::link(&previous, &body);
+        let line =
+            auditchain::seal(&body, &chain).context("an entry of the approval log is not an object")?;
+        writeln!(file, "{line}").with_context(|| format!("writing {}", path.display()))?;
         file.sync_data().with_context(|| format!("saving {}", path.display()))?;
-        Ok(())
+        drop(file);
+        let head = Head { seq, chain };
+        if let Some(anchor) = &self.anchor {
+            // The entry is written whether or not the anchor can be: a log
+            // without its anchor is still a log, and `verify` says so.
+            let _ = anchor.set(ANCHOR_NAME, &head.text());
+        }
+        Ok(Some(head))
+    }
+
+    /// The chain's head as the Keychain has it, if it has one.
+    pub fn anchor(&self) -> Option<Head> {
+        Head::parse(&self.anchor.as_ref()?.get(ANCHOR_NAME).ok()??)
     }
 
     /// Records that a task was started from outside this Mac's own terminal
     /// or app: `origin` says how (`mcp`), `client` who says they asked. The
     /// client's name is whatever it reported about itself and is not checked.
     pub fn task_started(&self, task_id: &str, task: &str, origin: &str, client: &Value) -> Result<()> {
-        self.append(&json!({
+        self.append_only(&json!({
             "event": "task_started",
             "task_id": task_id,
             "at": now_rfc3339(),
@@ -387,7 +442,12 @@ impl AuditLog {
         }))
     }
 
-    /// Records that a prompt was raised.
+    fn append_only(&self, record: &Value) -> Result<()> {
+        self.append(record).map(|_| ())
+    }
+
+    /// Records that a prompt was raised, and returns the head of the log's
+    /// chain with that entry in it.
     fn requested(
         &self,
         id: &str,
@@ -396,7 +456,7 @@ impl AuditLog {
         reason: Reason,
         channels: &[&str],
         wait: Duration,
-    ) -> Result<()> {
+    ) -> Result<Option<Head>> {
         self.append(&json!({
             "event": "requested",
             "id": id,
@@ -413,7 +473,7 @@ impl AuditLog {
 
     /// Records how a prompt was settled.
     fn settled(&self, id: &str, resolution: &Resolution, waited: Duration) -> Result<()> {
-        self.append(&json!({
+        self.append_only(&json!({
             "event": resolution.outcome,
             "id": id,
             "at": now_rfc3339(),
@@ -421,6 +481,99 @@ impl AuditLog {
             "waited_ms": u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
         }))
     }
+}
+
+/// What `clawdive approval verify` says about a log: a line per finding,
+/// and whether everything checked out.
+///
+/// `anchor` is the chain's head as the Keychain has it. `expected` is a
+/// head from somewhere else, such as a notification on the phone.
+pub fn verify_log(text: &str, anchor: Option<&Head>, expected: Option<&Head>) -> (Vec<String>, bool) {
+    use auditchain::Against;
+    let report = auditchain::verify(text);
+    let mut lines = Vec::new();
+    let mut sound = report.intact();
+    let entries = |count: u64| if count == 1 { "1 entry".to_string() } else { format!("{count} entries") };
+    if report.entries == 0 && report.earlier_lines == 0 {
+        lines.push("chain: the log is empty".to_string());
+    } else if report.intact() {
+        let mut line = format!("chain: intact, {}", entries(report.entries));
+        if let Some(head) = &report.head {
+            line.push_str(&format!(", the last is {}:{}", head.seq, head.short()));
+        }
+        lines.push(line);
+    } else {
+        lines.push(format!("chain: BROKEN in {} place(s)", report.problems.len()));
+        lines.extend(report.problems.iter().map(|problem| format!("    {problem}")));
+    }
+    if report.earlier_lines > 0 {
+        lines.push(format!(
+            "    {} line(s) are from before the log was chained. They are covered as a whole from the first \
+             chained entry on; what happened to them before that cannot be told.",
+            report.earlier_lines
+        ));
+    }
+    // A line about how the log stands against a head kept elsewhere, and
+    // whether that is as it should be.
+    let compare = |name: &str, head: &Head, kept_current: bool| -> (String, bool) {
+        match auditchain::against(text, head) {
+            Against::Matches => (format!("{name}: the log ends where it says, at entry {}", head.seq), true),
+            // The Keychain is written after every entry, so a log that
+            // has gone on without it was written to by something else, or
+            // while the Keychain was locked.
+            Against::Later(true) if kept_current => (
+                format!(
+                    "{name}: entry {} is in the log as recorded, but the log has gone on since without the \
+                     record being kept up",
+                    head.seq
+                ),
+                true,
+            ),
+            Against::Later(true) => {
+                (format!("{name}: entry {} is in the log with that hash", head.seq), true)
+            }
+            Against::Later(false) => (
+                format!(
+                    "{name}: MISMATCH. Entry {} is not in the log with that hash: the log was rewritten",
+                    head.seq
+                ),
+                false,
+            ),
+            Against::Missing(count) => (
+                format!(
+                    "{name}: MISSING. It records entry {}, and the log ends {} before that: entries were \
+                     removed from its end",
+                    head.seq,
+                    entries(count)
+                ),
+                false,
+            ),
+            Against::Rewritten => (
+                format!(
+                    "{name}: MISMATCH. Entry {} has another hash in the log: the log was rewritten",
+                    head.seq
+                ),
+                false,
+            ),
+        }
+    };
+    match anchor {
+        Some(head) => {
+            let (line, fine) = compare("Keychain", head, true);
+            lines.push(line);
+            sound &= fine;
+        }
+        None => lines.push(
+            "Keychain: no record of the log's last entry, so a log cut off at its end would not show here"
+                .to_string(),
+        ),
+    }
+    if let Some(head) = expected {
+        let (line, fine) = compare("given", head, false);
+        lines.push(line);
+        sound &= fine;
+    }
+    (lines, sound)
 }
 
 /// One prompt as read back from the log.
@@ -560,7 +713,7 @@ impl<'a> ApprovalUi<'a> {
             ask: config.ask,
             timeout: Duration::from_secs(config.timeout_secs),
             detail: config.ntfy.detail,
-            audit: AuditLog::new(audit_log_path(config)),
+            audit: AuditLog::anchored(audit_log_path(config)),
             task: task.to_string(),
             side: None,
         })
@@ -581,11 +734,16 @@ impl<'a> ApprovalUi<'a> {
 
     /// Puts the prompt to the configured channels and waits for an answer.
     /// The first answer from any of them counts.
-    fn resolve(&mut self, step: &Step, reason: Reason) -> Resolution {
+    fn resolve(&mut self, step: &Step, reason: Reason, logged: Option<&Head>) -> Resolution {
         let phone = self.ntfy.as_ref().filter(|_| self.ask != AskWhere::Screen);
         let mut remote = None;
         if let Some(ntfy) = phone {
-            let text = approval_text(step, reason, self.detail);
+            let mut text = approval_text(step, reason, self.detail);
+            if let Some(head) = logged {
+                // The phone keeps what the Mac cannot rewrite: where the
+                // log stood when this was asked.
+                text.push_str(&format!("\n\nLog entry {}:{}", head.seq, head.short()));
+            }
             match ntfy.ask("ClawDive: allow this action?", &text, self.timeout) {
                 Ok(question) => {
                     remote = Some(question);
@@ -702,14 +860,17 @@ impl Ui for ApprovalUi<'_> {
                 return false;
             }
         };
-        if let Err(error) = self.audit.requested(&id, &self.task, step, reason, &channels, self.timeout) {
-            self.inner.report(&Report::Info(format!(
-                "the approval log could not be written, so the action is declined: {error:#}"
-            )));
-            return false;
-        }
+        let logged = match self.audit.requested(&id, &self.task, step, reason, &channels, self.timeout) {
+            Ok(logged) => logged,
+            Err(error) => {
+                self.inner.report(&Report::Info(format!(
+                    "the approval log could not be written, so the action is declined: {error:#}"
+                )));
+                return false;
+            }
+        };
         let started = Instant::now();
-        let resolution = self.resolve(step, reason);
+        let resolution = self.resolve(step, reason, logged.as_ref());
         if let Err(error) = self.audit.settled(&id, &resolution, started.elapsed()) {
             self.inner.report(&Report::Info(format!(
                 "the approval log could not be written, so the action is declined: {error:#}"
@@ -822,6 +983,86 @@ mod tests {
         assert_eq!(rfc3339_utc(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339_utc(1_735_689_599), "2024-12-31T23:59:59Z");
         assert_eq!(rfc3339_utc(-1), "1969-12-31T23:59:59Z");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_chained_and_a_change_to_it_shows() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("approvals.jsonl");
+        let log = AuditLog::anchored_in(Some(path.clone()), crate::secrets::tests::stand_in(folder.path()));
+        for task in ["first", "second", "third"] {
+            log.task_started(task, "do the thing", "mcp", &json!({"name": "tester"})).unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Still one JSON object per line, now numbered and chained.
+        for (index, line) in text.lines().enumerate() {
+            let record: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["seq"], index as u64 + 1);
+            assert_eq!(record["chain"].as_str().unwrap().len(), 64);
+        }
+        let anchor = log.anchor().expect("the head is kept in the keychain");
+        assert_eq!(anchor.seq, 3);
+        let (lines, sound) = verify_log(&text, Some(&anchor), None);
+        assert!(sound, "{lines:?}");
+        assert!(lines[0].starts_with("chain: intact, 3 entries"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line == "Keychain: the log ends where it says, at entry 3"),
+            "{lines:?}"
+        );
+
+        // An entry changed in the middle.
+        let changed = text.replacen("\"task_id\":\"second\"", "\"task_id\":\"harmless\"", 1);
+        let (lines, sound) = verify_log(&changed, Some(&anchor), None);
+        assert!(!sound);
+        assert!(lines[0].starts_with("chain: BROKEN"), "{lines:?}");
+
+        // The last entry cut off: the chain that is left is sound, and
+        // the keychain shows that there was more.
+        let cut: String = text.lines().take(2).map(|line| format!("{line}\n")).collect();
+        let (lines, sound) = verify_log(&cut, Some(&anchor), None);
+        assert!(!sound);
+        assert!(lines[0].starts_with("chain: intact"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("MISSING") && line.contains("1 entry before that")),
+            "{lines:?}"
+        );
+        // Without an anchor that cannot be told, and the report says so.
+        let (lines, sound) = verify_log(&cut, None, None);
+        assert!(sound);
+        assert!(lines.iter().any(|line| line.contains("would not show here")), "{lines:?}");
+
+        // What a phone notification shows is checked the same way.
+        let second = auditchain::verify(&cut).head.unwrap();
+        let shown = Head { seq: 2, chain: second.short().to_string() };
+        let (lines, sound) = verify_log(&text, Some(&anchor), Some(&shown));
+        assert!(
+            sound && lines.iter().any(|line| line == "given: entry 2 is in the log with that hash"),
+            "{lines:?}"
+        );
+        let wrong = Head { seq: 2, chain: "0123456789ab".into() };
+        assert!(!verify_log(&text, Some(&anchor), Some(&wrong)).1);
+    }
+
+    #[test]
+    fn a_log_begun_before_the_chain_goes_on_chained() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("approvals.jsonl");
+        // Two lines as an earlier version wrote them, the second cut short
+        // by a crash, with no line break at its end.
+        std::fs::write(&path, "{\"event\":\"requested\",\"id\":\"old\"}\n{\"event\":\"appro").unwrap();
+        let log = AuditLog::new(Some(path.clone()));
+        log.task_started("new", "do the thing", "mcp", &json!({})).unwrap();
+        log.task_started("newer", "do the thing", "mcp", &json!({})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 4);
+        let report = auditchain::verify(&text);
+        assert!(report.intact(), "{report:?}");
+        assert_eq!((report.entries, report.earlier_lines), (2, 2));
+        // The old prompts are still read.
+        assert_eq!(read_audit_log(&text).len(), 1);
+        // And a change to an old line now shows.
+        assert!(!auditchain::verify(&text.replacen("old", "new", 1)).intact());
     }
 
     #[test]

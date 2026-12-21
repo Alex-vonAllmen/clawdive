@@ -395,7 +395,7 @@ The second line's `event` is `approved`, `declined`, `timed_out` (nobody answere
 
 - **Nothing is approved off the record.** If the log cannot be written, the prompt is not raised and the action is declined.
 - **It records prompts, not every action.** Actions that needed no approval are not in it. For a full record of one run, use `--trace-dir`.
-- **It is not tamper-proof.** The file is readable and writable only by your account (mode 600), but anyone acting as you can edit it. For an audit that has to hold against that, ship the file elsewhere as it grows.
+- **A change to it shows.** The file is readable and writable only by your account (mode 600), and anyone acting as you can edit it. But every entry is chained by a hash to the one before it, the last entry's number and hash are also kept in your Keychain, and each notification on your phone carries the entry it belongs to. `clawdive approval verify` checks the chain and the Keychain, and with `--expect` a number and hash from your phone. An entry that was changed, removed or added shows; so does a log cut off at its end. It is not proof against someone who has your account and knows how this works, except through what your phone holds. [docs/approval-log-integrity.md](docs/approval-log-integrity.md) says what each part shows and what would take more.
 - **It quotes actions**, text about to be typed included, the same as the prompt did. A prompt shows typed text whole up to 2,000 characters; beyond that it says how many characters it leaves out, and so does the log.
 
 To move it, set `audit_log` under `[approval]` to a path, or set `CLAWDIVE_AUDIT_LOG`. `audit_log = "off"` keeps no record.
