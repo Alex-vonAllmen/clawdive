@@ -10,7 +10,11 @@
 
 **A change to the approval log shows.** Entries are numbered and chained by a hash, the last one is also kept in the Keychain, and a phone notification names the entry it belongs to. `clawdive approval verify` checks all three. See [docs/approval-log-integrity.md](docs/approval-log-integrity.md).
 
-None of the four has run on a real Mac yet.
+**The window's outline before any screenshot.** A task that needs the screen is first tried from the window in front as macOS describes it, in words: buttons, fields and text, which the model acts on by name. No picture is sent for a task done that way, and a model that cannot see pictures can do it. Private apps, blocked pages, hidden fields and secrets are kept out of the outline. The task goes on with screenshots when the outline does not show what it needs. `outline = false` under `[agent]` turns it off; only the Mac app can read an outline. See [docs/outline.md](docs/outline.md).
+
+**The README leads with privacy.** What leaves the Mac at each stage, where each model runs, and every privacy setting are in one section. The long setup texts moved to [docs/mcp.md](docs/mcp.md), [docs/voice.md](docs/voice.md) and [docs/command-line-tools.md](docs/command-line-tools.md).
+
+None of the five features has run on a real Mac yet.
 
 ## 0.2.0
 

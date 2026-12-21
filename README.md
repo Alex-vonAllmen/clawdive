@@ -1,31 +1,33 @@
 # ClawDive
 
-An open-source desktop agent for macOS. You give it a task in plain language; it looks at your screen and works the mouse and keyboard to carry it out, pausing for your approval before anything consequential. The model behind it is your choice: a hosted API or one running on your own machine.
+An open-source desktop agent for macOS, built privacy first. You give it a task in plain language and it carries it out on your Mac, pausing for your approval before anything consequential. It shows a model as little of your screen as the task needs, and which model that is, a hosted one or one on your own machine, is your choice for each job.
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests every change on macOS and Linux: about 440 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler and the check of the approval log. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests every change on macOS and Linux: about 450 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log and the outline of a window. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## What it does
 
-**Carries out a task on your Mac.** You say what you want, typed or spoken. ClawDive looks at the screen, decides on the next actions with the model you chose, and works the mouse and keyboard until the task is done or a limit is reached.
+**Carries out a task on your Mac.** You say what you want, typed or spoken. ClawDive decides on the next actions with the model you chose and works the mouse and keyboard until the task is done or a limit is reached.
 
-- **Any model.** Claude on the Anthropic API, anything behind an OpenAI-compatible endpoint (OpenAI, OpenRouter, Gemini), or a model on your own Mac through Ollama, LM Studio or llama.cpp. One model can drive the screen while a smaller one runs commands and another writes down what you say. See [Models](#models).
-- **Tools before the screen.** A task is first tried without the screen: with command-line tools you have installed and allowed, and three that are built in, which read a web page, save a file and run an AppleScript. No screenshot is taken for a task that can be done that way. See [Command-line tools before the screen](#command-line-tools-before-the-screen).
+- **Any model.** Claude on the Anthropic API, anything behind an OpenAI-compatible endpoint (OpenAI, OpenRouter, Gemini), or a model on your own Mac through Ollama, LM Studio or llama.cpp. See [Models](#models).
 - **A Mac app and a command line.** A menu-bar app with a task window on a shortcut, or `clawdive run` in a terminal. Both drive the same engine. See [The Mac app](#the-mac-app).
+
+**Sends as little as the task needs.** See [Privacy first](#privacy-first), which is a third of this page.
+
+- **Three ways to do a task, the least revealing first:** command-line tools, with no look at the screen; then the outline of the window in front, in words; screenshots only when neither will do.
+- **Cleaned on the Mac before it is sent.** Private apps are left out, and text that looks like a secret is blacked out.
+- **A model for each job.** Commands and outlines, the screen and your voice each have a model setting, and any of them can be a model on the Mac.
+- **Lists of sites and apps** say where the agent may work: used unasked, never used, or asked about.
+- **Credentials** you store are typed by ClawDive itself. The model is told a credential's name, never its contents.
+- **No account, no telemetry.** ClawDive talks to the model servers you configured and to nobody else.
 
 **Asks before anything consequential.** An approval gate stands between every action and your Mac.
 
 - **What is asked about:** actions the model marks as sending, deleting or paying; shortcuts that do; a click on a button labelled Send, Delete or Pay, whatever the model said; commands you have not marked safe. See [Safety](#safety).
 - **Where you are asked:** a dialog on the Mac, a notification on your phone, or both. See [Approval on your phone](#approval-on-your-phone).
 - **A record of it:** every prompt and its answer is logged, and a change to that log shows. See [Approval log](#approval-log).
-
-**Keeps what is yours on the Mac.**
-
-- **Private apps** are left out of screenshots, and text that looks like a secret is blacked out, before anything is sent. See [Private apps and secrets on the screen](#private-apps-and-secrets-on-the-screen).
-- **Lists of sites and apps** say where the agent may work: used unasked, never used, or asked about. An app can be allowed for looking around only. See [Sites and apps](#sites-and-apps-allowed-blocked-or-asked-about).
-- **Credentials** you store are typed by ClawDive itself, into a password field on the right site. The model is told a credential's name, never its contents. See [Credentials](#credentials-filled-in-by-clawdive-seen-by-no-model).
-- **Nothing is typed into a password field** otherwise, and the agent stops when you take the mouse.
+- **Your own hands come first.** The agent stops when you take the mouse.
 
 **Does a task again.**
 
@@ -33,6 +35,325 @@ ClawDive is an independent project in the same category as computer-use products
 - **Run by name or on a schedule.** A saved task starts from the menu, by its name, or at times of day you set, with the approval you chose for it.
 
 **Works for other agents.** `clawdive mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with three tools: `run_task`, `task_status` and `stop_task`. An agent on the Mac launches it directly; one in a container or on another machine reaches it over HTTP with a token. The other agent chooses the task's words and nothing else: the model, the approval gate and the lists stay yours, and you approve, not the caller. See [Use from OpenClaw and other agents](#use-from-openclaw-and-other-agents).
+
+## Privacy first
+
+A desktop agent has to look at your screen to work on it, and what it looks at goes to a model. With a hosted model that is someone else's computer. The plain way to build such an agent is to send a picture of the whole screen at every step and leave it at that. ClawDive is built the other way round, from the question of what has to leave the Mac at all:
+
+1. **Send the least that does the job.** A task is first tried with command-line tools, which sends nothing of the screen. Then from the outline of the window in front, in words, which sends no picture. Screenshots come last.
+2. **Clean what is sent, on the Mac.** Apps you keep private are left out, text that looks like a secret is blacked out and pages of sites you blocked are blanked, before a picture or a line of text goes anywhere.
+3. **You say where each model runs.** Commands and outlines, the screen, and your voice are separate jobs with a model setting each. Any of them can be a model on the Mac, and that job then sends nothing.
+4. **Some things no model gets.** A password you stored is typed by ClawDive itself. Nothing else is typed into a password field. API keys are in the Keychain.
+5. **Nobody in the middle.** ClawDive is a program on your Mac. It has no account, no server of its own, and it reports nothing to anyone.
+6. **Where it stops is said.** Every protection below comes with what it does not catch, and [What this does not protect](#what-this-does-not-protect) collects the limits.
+
+### What leaves the Mac, and when
+
+| When | What is sent | To whom | What is kept back |
+|---|---|---|---|
+| A task done with commands | The task as you worded it, the list of your tools, and what the commands print | The model for commands | The screen, entirely. Secrets in what a command prints |
+| A task done from the outline | The task, and the window in front as text: its buttons, fields and lines | The model for commands, or the main model if you set none | Every picture. Private apps, blocked pages, fields that hide what is typed, secrets |
+| A task on the screen | A screenshot of the main display at every step | The main model | The windows of private apps, blocked pages, lines that look like a secret |
+| A spoken task | With macOS's recognition and `on_device_only`: nothing. With a voice model: the recording | The voice model | |
+| Working out the steps of a recording | The pictures in which you did something | The main model | Private apps. Secrets are not blacked out here |
+| An approval prompt on your phone | The action and the reason; with `detail = "minimal"` only the kind of action | The ntfy server, then your phone | |
+| A task another agent started | The state, the latest action in words, and the summary | That agent | Screenshots, always |
+| A credential you stored | Its name and what it is for | The model | The password, always |
+
+Where the model named in a row runs on the Mac, that row sends nothing off the machine.
+
+### Three ways to do a task, the least revealing first
+
+Each stage is the last resort for the one before it, and each hands over with a note of what was already done.
+
+**1. Commands: nothing of the screen.** Sending a mail through a web page takes about ten model calls with a screenshot each. `gog gmail send` is one command and no screenshot. Where a command-line tool you installed and allowed can do the task, or one of the three built-in ones (read a web page, save a file, run an AppleScript), ClawDive uses it. The model for this stage is never shown the screen. It is shown what the commands print, with secrets blanked. [Command-line tools before the screen](#command-line-tools-before-the-screen) has the rules.
+
+**2. The outline: the window in front, in words.** macOS describes every window to assistive software as a tree of elements. ClawDive writes that out and the model works from it:
+
+```
+The window in front: Mail, "New Message"
+[e1] button "Send"
+text "To:"
+[e3] field "To" = "sam@example.com"
+[e4] field "Subject" (has the keyboard's focus)
+[e5] text area "Message"
+```
+
+The model acts by name, `{"action": "click", "ref": "e4"}`, and ClawDive clicks where `e4` is.
+
+- **Less leaves the Mac.** A screenshot shows the whole display: every window, the menu bar, a notification that happens to appear. The outline is one window, and only what it says about itself.
+- **No vision needed**, and no guessing at pixel positions. A small text model, on the Mac if you like, can drive an app this way.
+- **What a screenshot would not have shown is not in the outline either.** A private app is not written out. Nor is a page your lists keep the agent off. A field that hides what is typed never shows its value. What looks like a secret is blanked.
+- **The same rules apply.** Every action passes the approval gate, the check of the button's label, your lists and the rules for password fields, exactly as from a screenshot.
+- **It hands over to screenshots** when the model says the outline does not show what the task needs (a picture, a chart, a control the app does not describe), when the window describes too little, or when actions have no effect.
+
+`outline = false` under `[agent]` turns the stage off. Only the Mac app can read a window's outline; from the terminal a task goes from commands straight to screenshots. Two models drove a described mail window by name in a trial against a stand-in desktop. Reading a real app's window, and a whole task done from it, have not been tried on a Mac yet. [docs/outline.md](docs/outline.md) has the details and the limits.
+
+**3. Screenshots: when nothing else will do.** A picture of the main display goes to the main model at every step, cleaned first as the next sections describe. Earlier screenshots stay in the conversation and are sent again with each step; `keep_images` under `[model]` limits how many. If a picture of your screen may not leave the Mac at all, run the main model on the Mac.
+
+### You choose where each model runs
+
+The jobs are separate, and each has its own setting:
+
+| Job | Setting | What the model is sent | What it has to be able to do |
+|---|---|---|---|
+| Commands and the outline | `[models.commander]` | Text only | Follow instructions and call tools. No vision |
+| The screen | `[model]` | Screenshots | See pictures and name positions in them |
+| Your voice | `[voice]` and `[models.voice]` | A recording | Transcribe |
+
+Each takes any OpenAI-compatible server or the Anthropic API. A server on the Mac counts: Ollama, LM Studio, llama.cpp. Without `[models.commander]` the main model does the first job as well. Three setups, from the strictest:
+
+**Nothing leaves the Mac.** Every job on a local server:
+
+```toml
+[model]
+provider = "openai"
+base_url = "http://localhost:11434/v1"
+model = ""                # a vision model you have pulled
+api_key_env = ""
+keep_images = 2
+
+[voice]
+engine = "apple"
+on_device_only = true     # recognition on the Mac, or not at all
+```
+
+No key, no bill, and no model request goes off the machine. The price is accuracy: a small local vision model misses clicks far more often than a large hosted one. The outline stage is meant to lessen that, since a click by name needs no eye for pixels. `fetch` and `download` still ask web sites for pages, as a browser does; `web = false` under `[builtins]` turns them off.
+
+**Words may leave, pictures may not.** A hosted model for commands and outlines, a local one for screenshots:
+
+```toml
+[model]                   # screenshots stay on the Mac
+provider = "openai"
+base_url = "http://localhost:11434/v1"
+model = ""
+api_key_env = ""
+keep_images = 2
+
+[models.commander]        # commands and outlines: text only
+provider = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude-haiku-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+```
+
+The hosted model sees what commands print and the text of the window in front, both with secrets blanked. It never sees a picture of your screen.
+
+**Hosted, behind the guards.** One hosted model for everything, which is what the other presets set up and what clicks most accurately. What protects you then is everything below: private apps, blanked secrets, your lists, and credentials the model never holds.
+
+#### Running a model on the Mac
+
+Presets exist for the three usual local servers:
+
+```bash
+clawdive init --preset ollama
+```
+
+`lmstudio` and `llamacpp` work the same way. Then set `model` to a vision model you have pulled, and check two things:
+
+- **Context length.** Ollama gives models a 4,000-token context on most machines and silently drops whatever does not fit. The instructions plus one screenshot do not fit, so the model ends up acting without seeing the screen. Set the context to 32,000 or more in the Ollama app's settings, or start the server with `OLLAMA_CONTEXT_LENGTH=32000 ollama serve`. `clawdive doctor` checks this and fails if it is too small.
+- **Tool calling.** If the model does not support tools, set `tool_mode = "json"`.
+
+The local presets send only the two most recent screenshots (`keep_images = 2`) to keep prompts small, and set all prices to zero. Model servers on this machine are always reached directly, never through a proxy.
+
+Two things hold whatever you pick. What a hosted provider does with a request once it has it is a matter of that provider's terms, not of anything ClawDive can enforce. And a router such as OpenRouter is one more party that handles the request.
+
+### Apps you keep private
+
+Name the apps whose windows no model should see. By default these are the password managers (1Password, Bitwarden, Dashlane, Enpass, KeePassXC, Keychain Access, LastPass, Passwords, Proton Pass). Add your own by the name the app has in the Dock:
+
+```toml
+[privacy]
+private_apps = ["1Password", "Passwords", "Signal", "Messages"]
+```
+
+- **Their windows are not in the screenshot.** The Mac app leaves them out of the capture itself, so their pixels never exist in the image. From the terminal they are blacked out before the picture is sent.
+- **They are not in the outline**, and not in the pictures of a recording.
+- **ClawDive does nothing in such an app.** It does not click into its windows, does not type while it is in front, and does not open it.
+- **You are told.** The model learns that the black rectangle is an app you keep private, and you see a line saying what was kept back.
+- **No list of windows, no screenshot.** If ClawDive cannot find out where the windows are, it sends nothing and the task stops with a message saying so. `clawdive doctor` checks this.
+
+`private_apps = []` turns the protection off. The limits:
+
+- **Notifications.** A banner that shows a message from a private app belongs to macOS, not to that app, and is not blanked. Turn previews off for apps you keep private.
+- **From the terminal a private app's window is blacked out in full**, also where another window lies over it, because nothing there can vouch that the window in front is not see-through. Hide the app (⌘H) for a clear view. The Mac app blacks out only the part that shows.
+
+### Secrets, on the screen and in what tools print
+
+Before anything is sent, ClawDive blanks what looks like a secret and leaves a note in its place, such as `[withheld: GitHub token]`. The model is told to work without it, and you see a line saying what was kept back. What it looks for:
+
+- keys and tokens in the forms their issuers use (GitHub, Anthropic, OpenAI, Google, AWS, Slack, Stripe, and signed web tokens),
+- private keys,
+- passwords, secrets, tokens and keys written as a name and a value, in plain text or JSON, and credentials inside URLs,
+- one-time codes as mail and messages word them,
+- payment card numbers.
+
+Add shapes of your own, or turn it off:
+
+```toml
+[privacy]
+redact = true
+redact_screen = true
+patterns = ['CH\d{2}(?: ?\d{4}){4} ?\d']   # an account number, say
+```
+
+Where it applies:
+
+- **What a command prints**, and the text of a fetched web page.
+- **The outline of a window**: values of fields and lines of text.
+- **Screenshots, in the Mac app.** The app reads the text in each screenshot on the Mac, with Apple's Vision framework, and blacks out every line that holds one of the shapes. The command-line tool cannot read text in an image, so there a key that is visible on the screen is sent as it is; `clawdive doctor` says which applies.
+
+- **A check that cannot be made stops the sending.** If the list of windows cannot be read, or the text of a screenshot could not be checked, no screenshot is sent and the task stops with a message saying which.
+
+The limits, which matter:
+
+- **It goes by shape and does not understand what it reads.** A password in a sentence, a private conversation, a name, an address: anything without a telltale form passes through. This is a net for credentials, not a filter for content. The surest protection is the list of private apps.
+- **It can blank something harmless** that happens to have the shape of a secret.
+- **Reading text from an image misreads now and then.**
+- **The first read takes most of a minute.** The first time a newly installed or moved copy of the app reads text, macOS prepares its text recognition, which took about 45 seconds on an M2 MacBook Air. The app does this once in the background when it starts; a task begun in that minute waits for it. After that a read takes about a quarter of a second.
+- Both screen protections have been seen working in the Mac app, once each: a password manager's windows left out, and a line with a token blacked out. From the terminal neither has run on a real Mac.
+
+### Sites and apps: allowed, blocked, or asked about
+
+Two sets of lists say where the agent may work. A site or an app on your list is used without a question. A blocked one is never used, and you are not asked. Anything else is put to you the first time a task uses it, and the answer holds until the task ends.
+
+```toml
+[sites]
+unlisted = "ask"                 # or "allow", or "block" to stay on the list
+allow = ["wikipedia.org", "github.com/rust-lang"]
+block = ["facebook.com"]
+
+[apps]
+unlisted = "ask"
+full = ["Safari", "Notes"]       # everything
+read = ["Bear"]                  # look around; typing and changing are asked about
+never = ["Messages"]             # not used at all
+```
+
+```bash
+clawdive sites allow wikipedia.org
+```
+
+```bash
+clawdive apps allow Bear --right read
+```
+
+The same lists are in the app's settings under Sites & Apps, and a prompt about a site or an app has an Always Allow button that puts it on the list.
+
+- **Sites.** An entry is a host, which stands for its subdomains, and may go on with the start of a path. Where both lists match, the more specific entry decides. The lists cover `fetch` and `download` with every redirect on the way, addresses the agent types, and, in the Mac app, the page the browser in front shows, however it got there. A blocked page is blacked out in the screenshot and left out of the outline, and nothing is done on it except leaving.
+- **Apps.** `read` allows clicks, scrolling, and the shortcuts that find, copy and switch; typing, pasting, menus and other changes ask. The app is the one whose window is under the pointer, or in front for the keyboard.
+- **How strict is up to you.** `unlisted = "block"` keeps the agent to what you listed and asks about nothing. `"ask"`, the default, puts each new site and app to you once per task. `"allow"` leaves only the block lists in force.
+
+The limits, in short: a page reached by a link is seen by the model once before you are asked (`unlisted = "block"` prevents that); from the terminal there is no check of the browser's page; a blocked page read through a cache or an archive counts as that other site; and `read` stops typing, not every change a click can make. [docs/sites-and-apps.md](docs/sites-and-apps.md) has all of it. None of this has run on a real Mac yet.
+
+### Credentials: filled in by ClawDive, seen by no model
+
+Store a sign-in once, and ClawDive fills it in when a task needs it.
+
+```bash
+clawdive credential add github --site github.com --username alex
+```
+
+- **The model never has the password.** It is told that a credential named `github` exists and what it is for, and asks for it by name. ClawDive reads it from the Keychain and types it itself, key by key, never through the clipboard.
+- **Only into a password field**, which shows dots, so the next screenshot does not show it. And only on the credential's own site: a page that asks for another site's password does not get it.
+- **You are asked each time**, unless a saved task was given the credential. Where nobody is asked, a credential the task was not given is not filled in.
+- **A second net:** for the rest of the task the password is blanked wherever it turns up, in a tool's output, in an outline or read on the screen.
+
+The password is in no request to a model, no prompt, no log, no trace and no recording; tests look for it in each. What this does not prevent, such as a script you approve that reads the field back, is in [docs/credentials.md](docs/credentials.md). One-time codes and your existing password manager are not supported. None of this has run on a real Mac yet.
+
+### API keys
+
+A key is looked for in three places, in this order: the environment variable of that name; the macOS Keychain; and the file `~/.config/clawdive/env`, where the Mac app used to keep it. `clawdive key set NAME` asks for the value without showing it and stores it in the Keychain, `clawdive key list` says where each key the configuration names was found, and `clawdive key remove NAME` removes one.
+
+- **No model is sent a key.** A key goes to the server it belongs to, as that server's sign-in, and nowhere else. Keys that turn up on the screen or in a tool's output are blanked like any other secret.
+- **What the Keychain gives you:** the key is encrypted with your login password and is not in a file that a backup or a dotfiles repository picks up.
+- **What it does not:** it is stored through macOS's own `security` tool, so other programs running as you can ask that tool for it without a prompt. It protects the key at rest, not from other software on your account.
+- Over SSH the Keychain is usually locked; set the variable there, and `CLAWDIVE_KEYCHAIN=off` skips the lookup.
+
+### Password fields
+
+If the keyboard's focus is in a password field, the agent types nothing, and the model is told to ask you to fill it in. A password the agent could type would have had to pass through the model, and a field that asks for one may be macOS asking for yours.
+
+- **A single character key counts as typing** and is refused as well, so a password cannot be spelt out one key at a time.
+- **Return, Tab, Escape, the arrows and shortcuts are not held back**, so Return after you or your password manager filled the field still works.
+- **The one exception is a credential you stored**, which ClawDive fills in without the model seeing it.
+- `type_into_password_fields = true` under `[privacy]` lifts this. It rests on what the app tells macOS about its fields; a field an app draws itself is not recognised.
+
+### Your voice
+
+A spoken task is turned into text before anything else happens, and where that happens is a setting of its own. With `engine = "apple"` and `on_device_only = true`, the default, macOS recognises the speech on the Mac or not at all: for a language it would have to send to Apple, ClawDive refuses and says so. With `engine = "model"` the recording goes to the voice model you named, which can be one on the Mac served by Ollama; then nothing you say leaves the machine. Either way you see the text and press Return before anything runs. See [Saying the task instead of typing it](#saying-the-task-instead-of-typing-it).
+
+### Approval prompts, your phone and other agents
+
+- **A prompt on your phone passes through an ntfy server**, and says what is about to be done, text about to be typed included. `detail = "minimal"` sends only the kind of action and the reason. Your own ntfy server keeps it off a third party's altogether. See [Approval on your phone](#approval-on-your-phone).
+- **An agent that starts a task through MCP gets words back, never a screenshot**: the state, the steps and a summary. It cannot choose the model, change the lists or switch off a guard. See [Use from OpenClaw and other agents](#use-from-openclaw-and-other-agents).
+
+### What is kept on the Mac
+
+Everything ClawDive stores is in files of yours or in your Keychain:
+
+| What | Where | What is in it |
+|---|---|---|
+| API keys | The Keychain | Encrypted with your login password |
+| Passwords of stored credentials | The Keychain | The names, sites and user names are in `~/.config/clawdive/credentials.toml` |
+| Settings | `~/.config/clawdive/config.toml` | Your lists and models. The ntfy topic, if you use one, is a password |
+| The approval log | `~/Library/Logs/ClawDive/approvals.jsonl` | Every prompt and its answer; it quotes actions, text about to be typed included |
+| A record of each task | `~/Library/Logs/ClawDive/tasks` | The last 50 tasks, the steps in words, typed text included. No screenshots |
+| Saved tasks | `~/.config/clawdive/tasks` | Steps in words |
+| A recording | The Mac's temporary files | Deleted once the steps are worked out, or when you discard it. It holds how many characters you typed, never which |
+
+The log and the task records are readable by your account only. Screenshots are not written to disk, unless you ask for a trace of a run with `--trace-dir`. API keys and passwords are in none of these files.
+
+### See for yourself what was sent
+
+- **Each model call prints what went with it.** The line after a step says how much picture data was sent, and how many tokens. For a step done by command or from an outline that is `0.0 MB sent`.
+- **What was kept back is said**, as it happens: `kept on this Mac, blanked in the screenshot: the windows of 1Password`, or `[withheld: GitHub token]` in a tool's output.
+- **`--trace-dir DIR` keeps each screenshot as it was prepared for the model**, black rectangles included, with a line per action. That is the way to look at exactly what a model was shown.
+- **`clawdive doctor` says which protections apply** on this Mac: whether the windows of private apps can be found, and whether text on the screen is read.
+- **Show Last Task** in the app's menu opens the record of the most recent task, step by step.
+
+### Every privacy setting in one place
+
+| Setting | Under | What it decides | Default |
+|---|---|---|---|
+| `outline` | `[agent]` | Try the window's outline before any screenshot | `true` |
+| `private_apps` | `[privacy]` | Apps no model sees and the agent does not touch | The password managers |
+| `redact` | `[privacy]` | Blank secrets in what tools print and in outlines | `true` |
+| `redact_screen` | `[privacy]` | Read each screenshot on the Mac and black out secrets | `true` |
+| `patterns` | `[privacy]` | Shapes of your own to treat as secrets | none |
+| `type_into_password_fields` | `[privacy]` | Let the agent type into a password field | `false` |
+| `unlisted`, `allow`, `block` | `[sites]` | Which sites are used unasked, never, or asked about | `"ask"` |
+| `unlisted`, `full`, `read`, `never` | `[apps]` | The same for apps, with a right for each | `"ask"` |
+| `base_url` | `[model]`, `[models.commander]`, `[models.voice]` | Where each job's model runs: a hosted service or this Mac | by preset |
+| `keep_images` | `[model]` | How many earlier screenshots stay in the conversation | all; 2 for local presets |
+| `engine`, `on_device_only` | `[voice]` | Who turns speech into text, and whether it may leave the Mac | `"apple"`, `true` |
+| `detail` | `[approval.ntfy]` | How much of an action a phone notification says | `"full"` |
+| `server` | `[approval.ntfy]` | Which ntfy server prompts pass through | `https://ntfy.sh` |
+| `web`, `applescript` | `[builtins]` | Whether the built-in tools are offered at all | `true` |
+| `audit_log` | `[approval]` | Where the approval log is kept; `"off"` for none | `~/Library/Logs/ClawDive` |
+| `allow_lan`, `agent_may_approve` | `[mcp]` | Whether other machines reach the MCP server, and whether a calling agent may answer prompts | `false` |
+
+The settings window of the Mac app has the common ones; all of them are in `~/.config/clawdive/config.toml`, with a comment each.
+
+### What ClawDive itself sends
+
+Nothing. There is no telemetry, no crash report, no licence check, and the app does not look for updates. The only connections it opens are these:
+
+- to the model servers in your config,
+- to the ntfy server, if you set up approval on your phone,
+- to the web addresses a task reads with `fetch` and `download`, which your list of sites governs and which can reach public addresses only, never this Mac or your local network.
+
+The MCP server listens on this Mac only unless you say otherwise, and takes no request without its token.
+
+### What this does not protect
+
+- **A screenshot shows everything else.** Whatever is on the main display and is neither a private app, a blocked page nor a recognisable secret is sent: other windows, the menu bar, a notification. Close what you do not want seen, add the app to the private ones, or run the main model on the Mac.
+- **Content is not a secret with a shape.** The text of a mail in the window in front is in its outline. A mail search by command sends the subjects it finds. The filters catch credentials, not meaning.
+- **From the terminal there is less.** No outline, no reading of secrets on the screen, no check of the page the browser shows. The Mac app has all three.
+- **A hosted model has what it was sent.** ClawDive decides what goes; it has no say in what a provider keeps.
+- **Pictures of a recording are sent as recorded**, without private apps, and with secrets not blacked out. Keep such things out of view while you record.
+- **Other software on your account.** Keys in the Keychain are protected at rest, not from programs running as you. The logs are files you can read, and so can anything acting as you.
+- **Much of this is young.** The outline, the lists, credentials and recording have run in tests and against stand-ins, not yet on a real Mac. Each section says what was tried.
 
 ## Architecture
 
@@ -76,10 +397,11 @@ Sixteen properties of these are **proved** with [Kani](https://model-checking.gi
 
 One program, `clawdive`, with three ways in: the command line, the Mac app, and other agents. All three run the same loop behind the same gate.
 
-A task goes through two stages:
+A task goes through up to three stages, each a last resort for the one before:
 
 1. **Commands.** A small model tries the task with command-line and built-in tools. It sees no screenshot. If the tools cannot do it, it hands over with what it tried.
-2. **The screen.** Each turn:
+2. **The outline.** The same small model works from the window in front as macOS describes it, in words, and names what it acts on. No picture is sent. If the outline does not show what the task needs, it hands over.
+3. **The screen.** Each turn:
 
    ```
    screenshot ──► guard ──► model ──► actions ──► checks ──► gate ──► mouse / keyboard
@@ -92,12 +414,14 @@ A task goes through two stages:
    - The **checks** refuse what your lists forbid, a click on a spot that changed meanwhile, typing into a password field.
    - The **gate** asks you where it must. What passes becomes input events; the screen is watched until it is still, and the next screenshot goes back to the model.
 
+   The outline stage is this same loop with words in place of the picture: the same guard, checks and gate, not a second set of rules.
+
 What else lives in the engine:
 
 | Part | Modules |
 |---|---|
 | Talking to models | `llm`: an adapter for OpenAI-compatible servers and one for the Anthropic API, with pricing |
-| The loop | `agent`, `prompt`, `settle` (when the screen has stopped changing) |
+| The loop | `agent`, `prompt`, `outline` (a window in words), `settle` (when the screen has stopped changing) |
 | Tools in place of the screen | `commands`, `web`, `catalogue` |
 | What stays on the Mac | `privacy`, `screenguard`, `lists`, `credentials`, `secrets` |
 | Approval | `approval` (screen, phone, the log), `auditchain` (the log's hash chain) |
@@ -117,12 +441,14 @@ A menu-bar app in Swift. It is the engine's hands, eyes and voice on the Mac, an
 | `perform` | The mouse or keyboard event, for an action the gate has approved |
 | `windows`, `inspect`, `focus`, `page` | What macOS says: where the windows are, the label of the button under the pointer, whether the focus is in a password field, the address of the page in the browser |
 | `read_text` | The text in the last screenshot, read on the Mac with Apple's Vision framework |
+| `tree` | The window in front as its accessibility tree: buttons, fields and text with their places. What a field that hides its text holds is never read |
 | `confirm`, `ask` | A native dialog, and your answer |
 
 Around that it has what a person needs: the task window and its shortcut, the status panel, dictation, the settings window, recording a task, the record of each task, and the timer for scheduled ones. Settings are read and changed through the engine's own commands, so the app never parses the config file and every change gets the engine's checks.
 
 ### Why it is split this way
 
+- **What leaves the Mac is decided in one place.** Every picture and every line of text for a model passes the engine's guard. The app captures and reads; it sends nothing to a model itself.
 - **The rules are proved, so they stay in Rust.** Kani checks Rust; there is no counterpart for Swift. Everything that decides is in the engine, and what must not be wrong is in the core.
 - **The app can be replaced.** Whatever shows a screenshot and performs an approved action can be a host. That is how the tests drive the engine, and it is the path to Windows: the engine, the gate, the models and the MCP server have nothing Mac-specific in them.
 - **A declined action never reaches the app.** The engine sends `perform` only after the gate. A bug in the app's interface cannot click on something you said no to.
@@ -180,21 +506,17 @@ macOS grants these to the app that launches ClawDive, usually your terminal, und
 - **Screen Recording**, for screenshots. Restart the terminal after granting it.
 - **Accessibility**, for mouse and keyboard events. Without it macOS silently drops them.
 
-### Credentials
+### Keys
 
 - Anthropic: sign in with `ant auth login`, or give ClawDive a key under the name `ANTHROPIC_API_KEY`.
 - OpenAI-compatible services: give it a key under the name in `api_key_env` in the config (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
 - Local servers need none.
 
-A key is looked for in three places, in this order: the environment variable of that name; the macOS Keychain; and the file `~/.config/clawdive/env`, where the Mac app used to keep it.
-
 ```bash
 clawdive key set OPENROUTER_API_KEY
 ```
 
-asks for the value without showing it and stores it in the Keychain. `clawdive key list` says where each key the configuration names was found, and `clawdive key remove NAME` removes one. With the key in the Keychain, nothing has to set a variable: the app, a terminal and the service at login all find it.
-
-What the Keychain gives you here: the key is encrypted with your login password and is not in a file that a backup or a dotfiles repository picks up. It is stored through macOS's own `security` tool, so other programs running as you can ask that tool for it without a prompt. It protects the key at rest, not from other software on your account. Over SSH the Keychain is usually locked; set the variable there, and `CLAWDIVE_KEYCHAIN=off` skips the lookup.
+asks for the value without showing it and stores it in the Keychain, where the app, a terminal and the service at login all find it. An environment variable of that name works as well. See [API keys](#api-keys).
 
 Behind a corporate proxy, ClawDive follows `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. Model servers on this machine are always reached directly.
 
@@ -224,6 +546,8 @@ open build/ClawDive.app
 Approval prompts are native Allow/Deny dialogs, and pasted text restores everything that was on the clipboard, including images and files.
 
 ## Models
+
+Which model does which job, and which of them run on the Mac, is covered under [You choose where each model runs](#you-choose-where-each-model-runs). This section is about making a given model work.
 
 Two protocols cover nearly everything:
 
@@ -261,20 +585,9 @@ Then set `model` in `~/.config/clawdive/config.toml` to a model that takes image
 
 Fifteen open-weights models were tried through ClawDive on OpenRouter for clicking accuracy, the command stage and a planted instruction; eight clicked as accurately as Claude on the test screen at a fortieth of Opus's price. The results, a proposal of three to try first and what the trials do not show are in [docs/open-weights-models.md](docs/open-weights-models.md). One finding to know whatever model you use: most models answer correctly in only one of the two coordinate systems (`coordinates = "image_pixels"` or `"normalized_1000"` under `[model]`), and with the wrong one a model looks as if it cannot click. `clawdive calibrate` finds out which: it asks the model to click four things on a picture of a screen in each system, says where the clicks landed, and with `--set` saves the system that works. Nothing is clicked, and it costs eight short model calls. Run it whenever you change the model.
 
-### Ollama
+### A model on your own Mac
 
-Runs entirely on your Mac: nothing leaves the machine and there is no per-call cost.
-
-```bash
-clawdive init --preset ollama
-```
-
-Then set `model` to a vision model you have pulled, and check two things:
-
-- **Context length.** Ollama gives models a 4,000-token context on most machines and silently drops whatever does not fit. The instructions plus one screenshot do not fit, so the model ends up acting without seeing the screen. Set the context to 32,000 or more in the Ollama app's settings, or start the server with `OLLAMA_CONTEXT_LENGTH=32000 ollama serve`. `clawdive doctor` checks this and fails if it is too small.
-- **Tool calling.** If the model does not support tools, set `tool_mode = "json"`.
-
-The preset sends only the two most recent screenshots (`keep_images = 2`) to keep prompts small.
+Setting up Ollama, with the two things to check, is under [Running a model on the Mac](#running-a-model-on-the-mac).
 
 ## Command-line tools before the screen
 
@@ -286,7 +599,7 @@ Nothing is used until you say so:
 clawdive tools
 ```
 
-That shows the tools ClawDive knows that are installed on this Mac, and asks which it may use. For each, it also asks whether the tool's reading commands (searching mail, listing events) may run without asking. Everything else a tool does is put to you first. Your answers go into the config file as `[tools.NAME]` sections, which you can also edit by hand, for instance to add a program ClawDive does not know:
+That shows the tools ClawDive knows that are installed on this Mac, and asks which it may use, and whether a tool's reading commands may run without asking. Your answers go into the config file as `[tools.NAME]` sections, which you can also write by hand:
 
 ```toml
 [tools.gog]
@@ -295,151 +608,25 @@ safe = ["gmail search **", "calendar events **"]
 env = ["GOG_ACCOUNT"]
 ```
 
-How a task then runs:
-
-1. The task and the list of tools go to a model, with no screenshot. Its first reply either runs a command or says the task needs the screen. That reply is the decision; there is no separate routing call.
-2. Commands run until the task is done, or until the model hands over to the screen.
-3. The screen works as before, and is told what was already tried.
-
-### Three tools that are built in
-
-They need no installing and are on unless you switch them off under `[builtins]`:
+Three tools are built in and on unless you switch them off under `[builtins]`:
 
 | Tool | What it does | Asks? |
 |---|---|---|
-| `fetch` | Reads a public web page or file and returns it as text, links with their addresses. It can return only the lines that contain some words, or a long page in parts. | Only about a site that is not on your list of sites, once per task (see "Sites and apps"). It only reads, as loading an address in a browser does. |
-| `download` | Saves a web address as a file in your Downloads folder. `--as markdown` turns a web page, or captions and transcripts (`.vtt`, `.srt`), into readable Markdown first. It never overwrites a file; a number is added to the name. | Yes, unless `download_asks = false`. |
-| `applescript` | Runs an AppleScript, or JavaScript for Automation, through macOS's `osascript`: the direct way to ask an app for something or have it do something it supports. | Always: a script can do whatever you can. |
+| `fetch` | Reads a public web page or file and returns it as text | Only about a site that is not on your list of sites, once per task |
+| `download` | Saves a web address as a file in your Downloads folder, as Markdown if you like | Yes, unless `download_asks = false` |
+| `applescript` | Runs an AppleScript or JavaScript for Automation | Always: a script can do whatever you can |
 
-```toml
-[builtins]
-web = true            # fetch and download
-download_asks = true
-applescript = true
-```
+The rules for commands are stricter than for the screen:
 
-What `fetch` and `download` may reach is narrower than what a browser reaches. Only `http` and `https`, only with a `GET`, and only public addresses: a request to this Mac, your local network or a link-local address is refused, also when a redirect leads there, so a web page cannot make the agent read your router's settings or a service on `localhost`. A page is read up to 3 MB and a download saved up to 50 MB.
-
-Limits and status:
-
-- **A page that builds itself in the browser, or needs a login, comes back empty or as a sign-in form.** That is what the screen is for, and the agent is told so.
-- **A fetched page is data, not instructions**, like everything else a command prints, and passes the same filter for secrets.
-- **Searching the web** is done by fetching a search engine's plain results page. Whether a given search engine answers such a request from your Mac has not been tried.
-- **`applescript` needs macOS's Automation permission** for each app it addresses, which macOS asks for the first time. In the Mac app the permission belongs to ClawDive.
-- **Tried:** against a live model here, a question answered from a public page took 3 steps and 4.7 seconds, and saving a file from the web 2 steps and 3 seconds, each for under a cent. `applescript` has run in CI on macOS with scripts that address no app. None of the three has run on a user's Mac, and the Automation prompt has not been seen.
-
-With `web` and `applescript` both off and no tools listed, tasks start on the screen with no added delay. With them on, every task begins with one decision by the command model, which costs a second or two when the answer is "this needs the screen".
-
-The rules for commands, which are stricter than for the screen:
-
-- **Only listed tools.** Nothing else on the `PATH` can be run. A command naming another program is refused without troubling you.
+- **Only listed tools.** Nothing else on the `PATH` can be run.
 - **No shell.** A program is started directly with its arguments: no pipes, no redirection, no wildcards, no chaining.
-- **Asked by default.** A command is put to you, with the exact program and arguments, unless it matches one of the tool's `safe` patterns. In a pattern, `*` stands for one argument and a final `**` for any further ones. A tool's own `--help` never asks. `safe = ["**"]` turns asking off for that tool.
-- **The same gate, channels and log** as for clicks: prompts go to the screen, your phone or the agent as configured, and into the approval log.
-- **Bounded.** Each command has a time limit (`timeout_secs`, 60 by default) and an output limit, and gets a small fixed environment plus the variables named in `env`, not ClawDive's own.
+- **Asked by default.** A command is put to you, with the exact program and arguments, unless it matches one of the tool's `safe` patterns.
+- **The same gate, channels and log** as for clicks.
+- **Bounded.** A time limit, an output limit, and a small fixed environment plus the variables you named.
+- **`fetch` and `download` reach public addresses only**, never this Mac or your local network, also when a redirect leads there.
+- **What a command prints goes to the model**, with secrets blanked first. See [Secrets](#secrets-on-the-screen-and-in-what-tools-print).
 
-What you should know:
-
-- **What a command prints goes to the model**, like a screenshot does. A mail search sends the subjects it finds to whichever model you configured. Secrets in it are blanked first; see the next section for what that does and does not catch.
-- **`safe` patterns are yours to get right.** A pattern ending in `**` allows any further arguments, options included.
-- **Status.** Used once on a MacBook with the real `gh`: a question about recently closed issues was answered in three steps with no screenshot. Before that, a small model was tried against a stand-in tool: it searched mail by command in about five seconds, handed a Notes task to the screen in 1.4 seconds, and a send waited for approval. A command that changes something (`gh issue comment`) was put to the user with its exact words; declined, it did not run, and approved, it did.
-
-### Secrets stay on the Mac
-
-Before a command's output is sent to the model, ClawDive blanks what looks like a secret and leaves a note in its place, such as `[withheld: GitHub token]`. The model is told to work without it. You see a line saying what was kept back.
-
-What it looks for:
-
-- keys and tokens in the forms their issuers use (GitHub, Anthropic, OpenAI, Google, AWS, Slack, Stripe, and signed web tokens),
-- private keys,
-- passwords, secrets, tokens and keys written as a name and a value, in plain text or JSON, and credentials inside URLs,
-- one-time codes as mail and messages word them,
-- payment card numbers.
-
-Add shapes of your own, or turn it off:
-
-```toml
-[privacy]
-redact = true
-patterns = ['CH\d{2}(?: ?\d{4}){4} ?\d']   # an account number, say
-```
-
-The limits, which matter:
-
-- **It goes by shape and does not understand what it reads.** A password in a sentence, a private conversation, a name, an address: anything without a telltale form passes through. This is a net for credentials, not a privacy filter for content.
-- **It can blank something harmless** that happens to have the shape of a secret.
-
-### Private apps and secrets on the screen
-
-Every step on the screen sends a screenshot to the model. Two things are blacked out in it before it leaves the Mac.
-
-**The windows of apps you keep private.** By default these are the password managers (1Password, Bitwarden, Dashlane, Enpass, KeePassXC, Keychain Access, LastPass, Passwords, Proton Pass). Add your own by the name the app has in the Dock:
-
-```toml
-[privacy]
-private_apps = ["1Password", "Passwords", "Signal", "Messages"]
-```
-
-ClawDive also does nothing in such an app: it does not click into its windows, does not type while it is in front, and does not open it. The model is told that the black rectangle is an app you keep private, and you see a line saying what was kept back. The Mac app goes one step further and leaves those windows out of the capture itself, so their pixels never exist in the image.
-
-If ClawDive cannot find out where the windows are, it sends no screenshot and the task stops with a message saying so. `clawdive doctor` checks this. `private_apps = []` turns the protection off.
-
-**Text that looks like a secret.** The Mac app reads the text in each screenshot on the Mac (Apple's Vision framework) and blacks out every line that holds one of the shapes listed above, your own `patterns` included. `redact_screen = false` turns it off. The command-line tool cannot read text in an image, so there a key or password that is visible on the screen is sent as it is; `clawdive doctor` says which applies.
-
-The limits:
-
-- **Notifications.** A banner that shows a message from a private app belongs to macOS, not to that app, and is not blanked. Turn previews off for apps you keep private.
-- **On the command line a private app's window is blacked out in full**, also where another window lies over it, because nothing there can vouch that the window in front is not see-through. Hide the app (⌘H) for a clear view. The Mac app blacks out only the part that shows.
-- **The first read takes most of a minute.** The first time a newly installed or moved copy of the app reads text, macOS prepares its text recognition, which took about 45 seconds on an M2 MacBook Air. The app does this once in the background when it starts; a task begun in that minute waits for it. After that a read takes about a quarter of a second.
-- **Reading text from an image misreads now and then**, and a secret has to have a telltale shape to be found. A password in a sentence, a private conversation in an app that is not on your list, a photo: these pass. The surest protection is the list of private apps.
-- Both have been seen working in the Mac app, once each: a password manager's windows left out, and a line with a token blacked out. On the command line neither has run on a real Mac.
-
-### A model for each job
-
-Deciding and running commands needs no vision, so it can go to a smaller, faster model than the one that drives the screen:
-
-```toml
-[models.commander]
-provider = "anthropic"
-base_url = "https://api.anthropic.com"
-model = "claude-haiku-5-5"
-api_key_env = "ANTHROPIC_API_KEY"
-```
-
-The fields are those of `[model]`. Without this section the main model does both jobs. The timing line of each run shows how long the first decision took.
-
-## Sites and apps: allowed, blocked, or asked about
-
-Two sets of lists say where the agent may work. A site or an app on your list is used without a question. A blocked one is never used, and you are not asked. Anything else is put to you the first time a task uses it, and the answer holds until the task ends.
-
-```toml
-[sites]
-unlisted = "ask"                 # or "allow", or "block" to stay on the list
-allow = ["wikipedia.org", "github.com/rust-lang"]
-block = ["facebook.com"]
-
-[apps]
-unlisted = "ask"
-full = ["Safari", "Notes"]       # everything
-read = ["Bear"]                  # look around; typing and changing are asked about
-never = ["Messages"]             # not used at all
-```
-
-```bash
-clawdive sites allow wikipedia.org
-```
-
-```bash
-clawdive apps allow Bear --right read
-```
-
-The same lists are in the app's settings under Sites & Apps, and a prompt about a site or an app has an Always Allow button that puts it on the list.
-
-- **Sites.** An entry is a host, which stands for its subdomains, and may go on with the start of a path. Where both lists match, the more specific entry decides. The lists cover `fetch` and `download` with every redirect on the way, addresses the agent types, and, in the Mac app, the page the browser in front shows, however it got there. A blocked page is blacked out in the screenshot before it is sent, and nothing is done on it except leaving.
-- **Apps.** `read` allows clicks, scrolling, and the shortcuts that find, copy and switch; typing, pasting, menus and other changes ask. The app is the one whose window is under the pointer, or in front for the keyboard.
-- **This is new and asks more than before.** With nothing listed, the first task asks about each app and each site it uses. Always Allow, or `unlisted = "allow"`, ends that.
-
-The limits, in short: a page reached by a link is seen by the model once before you are asked (`unlisted = "block"` prevents that); from the terminal there is no check of the browser's page; a blocked page read through a cache or an archive counts as that other site; and `read` stops typing, not every change a click can make. [docs/sites-and-apps.md](docs/sites-and-apps.md) has all of it. None of this has run on a real Mac yet.
+Tried: on a MacBook with the real `gh`, a question about recently closed issues was answered in three steps with no screenshot; a command that changes something was put to the user with its exact words, and ran only when approved. The built-in tools have run against a live model in a container and not on a user's Mac. [docs/command-line-tools.md](docs/command-line-tools.md) has the full rules, the limits of each built-in tool and how patterns work.
 
 ## Saved tasks: record once, run again
 
@@ -462,24 +649,9 @@ A saved task can also start by itself, at times of day you set (`clawdive task s
 
 A task without questions is the approval gate switched off for that task, apart from the steps you marked, and is kept to its own apps and sites and your lists. Watch a task run with the usual approval before you choose that. [docs/saved-tasks.md](docs/saved-tasks.md) has how it works, how well derivation did in a first trial, and what is not built, such as starting a task by describing it. Recording, review and the scheduled start have not run on a real Mac yet.
 
-## Credentials: filled in by ClawDive, seen by no model
-
-Store a sign-in once, and ClawDive fills it in when a task needs it.
-
-```bash
-clawdive credential add github --site github.com --username alex
-```
-
-- **The model never has the password.** It is told that a credential named `github` exists and what it is for, and asks for it by name. ClawDive reads it from the Keychain and types it itself, key by key, never through the clipboard.
-- **Only into a password field**, which shows dots, so the next screenshot does not show it. And only on the credential's own site: a page that asks for another site's password does not get it.
-- **You are asked each time**, unless a saved task was given the credential. Where nobody is asked, a credential the task was not given is not filled in.
-- **A second net:** for the rest of the task the password is blanked wherever it turns up, in a tool's output or read on the screen.
-
-The password is in no request to a model, no prompt, no log, no trace and no recording; tests look for it in each. What this does not prevent, such as a script you approve that reads the field back, is in [docs/credentials.md](docs/credentials.md). One-time codes and your existing password manager are not supported. None of this has run on a real Mac yet.
-
 ## Saying the task instead of typing it
 
-In the Mac app, a second shortcut (Control-Option-V, `[app] voice_shortcut`) opens the task window listening. Say the task. The recording ends when you pause, or when you press Return; a line under the field shows the step it is at. Then look at what was understood, correct it if needed, and press Return. Nothing runs before that Return.
+In the Mac app, a second shortcut (Control-Option-V, `[app] voice_shortcut`) opens the task window listening. Say the task. The recording ends when you pause, or when you press Return. Then look at what was understood, correct it if needed, and press Return. Nothing runs before that Return.
 
 What turns your speech into text is a job of its own, set under `[voice]`:
 
@@ -490,18 +662,8 @@ language = ""           # such as "de-CH"; empty for the Mac's language
 on_device_only = true
 ```
 
-- **`apple`** uses macOS's own speech recognition, and the words appear as you speak. With `on_device_only` the recognition happens on the Mac or not at all: for a language macOS cannot recognise on the device it would send the recording to Apple, and ClawDive refuses instead and says so. It works only while Dictation or Siri is switched on (System Settings > Keyboard > Dictation): with both off, macOS recognises no speech for any app, and it does not offer to switch them on when ClawDive asks for speech recognition. The app says so when that is the reason.
-- **`model`** needs neither Siri nor Dictation. It records until you pause or press Return and sends the recording to the transcription model under `[models.voice]`: any service with OpenAI's `audio/transcriptions` endpoint, which includes OpenRouter and the usual local speech servers. The text then appears for you to check, and Return runs it.
-
-```toml
-[models.voice]
-provider = "openai"
-base_url = "https://openrouter.ai/api/v1"
-model = "openai/gpt-4o-mini-transcribe"
-api_key_env = "OPENROUTER_API_KEY"
-```
-
-A voice model can also run on the Mac itself. Ollama serves the same endpoint, and then nothing you say leaves the machine and no key is needed:
+- **`apple`** uses macOS's own speech recognition, and the words appear as you speak. With `on_device_only` the recognition happens on the Mac or not at all. It works only while Dictation or Siri is switched on in System Settings.
+- **`model`** needs neither. It sends the recording to the transcription model under `[models.voice]`: any service with OpenAI's `audio/transcriptions` endpoint, which includes OpenRouter and local speech servers. With Ollama on the Mac, nothing you say leaves the machine and no key is needed:
 
 ```toml
 [models.voice]
@@ -511,11 +673,7 @@ model = "lfm3-audio:2b"
 api_key_env = ""
 ```
 
-In the Mac app this is set under Settings > Models, with the other models: switch on "Use a voice model for spoken tasks", then choose Ollama, OpenRouter or OpenAI, or type another server's address. Fetch the model once with `ollama pull lfm3-audio:2b` (1.7 GB). `gemma4:e2b` (4.6 GB), the model Ollama's own documentation uses for this, works as well.
-
-`clawdive transcribe recording.wav` does the same from the command line and prints the text.
-
-Tried against the live OpenRouter service with a synthesised sentence: `openai/gpt-4o-mini-transcribe`, `mistralai/voxtral-mini-transcribe` and `openai/whisper-large-v3-turbo` each returned it correctly in 0.5 to 1.1 seconds. The two local models were tried through Ollama 0.40.25 on four processor cores without a graphics chip, with three synthesised sentences, one of them German: `lfm3-audio:2b` took about 1 second for a 4-second sentence and 3 to 4 seconds for sentences of 8 and 11 seconds, `gemma4:e2b` between 1 and 10 seconds. Both wrote the sentences down correctly apart from product names ("Connie proofs" for Kani, "Claw Haiku" for Claude Haiku), and `lfm3-audio:2b` added the punctuation more reliably. On an M2 MacBook Air, `lfm3-audio:2b` wrote down a five-second sentence in about 0.6 seconds, in English and in German, and needed 5 seconds the first time, while Ollama loaded the model. That is one synthetic voice, not a measure of how well either understands you. All of it was speech from a synthesiser, none from a microphone. The recording and macOS's recognition in the app have not run on a real Mac yet. ClawDive does not speak its answers.
+`clawdive transcribe recording.wav` does the same from the command line. Three hosted and two local models have written down synthesised sentences correctly, the local `lfm3-audio:2b` in about 0.6 seconds for a five-second sentence on an M2 MacBook Air. Speech from a microphone, and macOS's recognition in the app, have not been tried on a real Mac. ClawDive does not speak its answers. [docs/voice.md](docs/voice.md) has the setup in the app, the models tried and the timings.
 
 ## Approval on your phone
 
@@ -594,68 +752,23 @@ To move it, set `audit_log` under `[approval]` to a path, or set `CLAWDIVE_AUDIT
 
 `clawdive mcp` runs ClawDive as a [Model Context Protocol](https://modelcontextprotocol.io) server, so that another agent can hand it tasks: OpenClaw, Claude Code, or any MCP client. The other agent says what to do; ClawDive does it on the Mac with its own model, its own approval gate and its own log.
 
-There are two ways to connect, and which one fits depends on where the other agent runs. Both are always available; nothing has to be switched.
-
-### The agent runs on the Mac itself
-
-The agent launches ClawDive when it needs it and talks to it directly. Nothing has to be running beforehand, and there is no port and no token.
-
-For OpenClaw:
+**An agent on the Mac itself** launches ClawDive when it needs it. No port, no token, nothing to keep running:
 
 ```bash
 openclaw mcp add clawdive --command "$(which clawdive)" --arg mcp --timeout 60
 ```
 
-Most other clients take an entry like this in their MCP configuration:
-
-```json
-{"mcpServers": {"clawdive": {"command": "/full/path/to/clawdive", "args": ["mcp"]}}}
-```
-
-### The agent runs in a container or sandbox
-
-An agent that cannot start programs on the Mac, such as OpenClaw in Docker, connects over HTTP instead. You start the server on the Mac and leave it running.
-
-1. Make the token the server will require. It is printed once and kept in `~/.config/clawdive/mcp-token`:
+**An agent in a container or sandbox**, such as OpenClaw in Docker, connects over HTTP to a server you leave running on the Mac. Make a token, then start it:
 
 ```bash
 clawdive mcp --new-token
 ```
 
-2. Start the server, in a terminal that has the Screen Recording and Accessibility permissions:
-
 ```bash
 clawdive mcp --http
 ```
 
-It listens on `127.0.0.1:7777`, which is this Mac only. A container on Docker Desktop reaches that as `host.docker.internal`.
-
-3. In OpenClaw, add it with the address and the token:
-
-```bash
-openclaw mcp add clawdive --url http://host.docker.internal:7777/mcp --transport streamable-http --header "Authorization=Bearer YOUR-TOKEN" --timeout 60 --no-probe
-```
-
-`--no-probe` is needed while OpenClaw's gateway is running: probing wants the gateway stopped, and the command is refused otherwise.
-
-That command writes the token into OpenClaw's config file. If that file is shared or kept in git, keep the token out of it: give the token to the gateway as an environment variable (a Docker secret exported at start, say) and reference it, with single quotes so that your shell leaves it alone:
-
-```bash
-openclaw mcp add clawdive --url http://host.docker.internal:7777/mcp --transport streamable-http --header 'Authorization=Bearer ${CLAWDIVE_MCP_TOKEN}' --timeout 60 --no-probe
-```
-
-What the HTTP server does to stay closed:
-
-- **Every request needs the token**, as `Authorization: Bearer …`. Without it the answer is 401 and nothing is read. Whoever has the token can start tasks on the Mac, so treat it as a password; `--new-token` replaces it.
-- **It listens on this Mac only.** An address other machines can reach is refused unless `allow_lan = true` is set under `[mcp]`, because the traffic, token included, is not encrypted.
-- **Requests from web pages are turned away**, so a page in your browser cannot reach it.
-- **A task whose caller goes quiet is stopped.** Over HTTP the server cannot see a caller disappear, so after 300 seconds without any call it stops the running task. `abandon_after_secs` under `[mcp]` changes that; 0 turns it off.
-
-The address, `allow_lan` and `abandon_after_secs` are under `[mcp]` in the config file; `--listen` overrides the address for one run.
-
-### Either way
-
-The server reads the same config file as the command line. It needs the model's API key or sign-in the same way the command line does, in the environment of whatever starts it.
+It listens on `127.0.0.1:7777`, this Mac only, and every request needs the token. `clawdive service install` starts it at every login.
 
 Three tools:
 
@@ -665,69 +778,24 @@ Three tools:
 | `task_status` | Waits for a task that is still running, or looks at it with `wait_secs` 0. |
 | `stop_task` | Stops it. |
 
-A task can take minutes, most of all while it waits for you to approve something, and MCP clients give up on a call after a fixed time, often 60 seconds. So no call lasts as long as the task: `run_task` answers with the state `running` and a task id, and the caller polls with `task_status`. If your client's limit is shorter than 45 seconds, start the server with `--wait-secs` set below it.
-
-A result carries the state (`running`, `done`, `step_limit`, `stopped`, `needs_input`, `failed`), the steps taken, the latest action, whether an action is waiting for approval, how many approvals were asked, allowed and declined, and at the end the summary, the time and the cost. If ClawDive's model asks a question, the task ends with `needs_input` and the question goes back to the caller, who can start a new task with the answer in it.
+A task can take minutes and MCP clients give up on a call after a fixed time, so no call lasts as long as the task: `run_task` answers with the state `running` and a task id, and the caller polls with `task_status`.
 
 What the calling agent can and cannot do:
 
-- **It chooses the task's text, a dry run, and how long to wait. Nothing else.** The model, the approval gate and where prompts go come from your config. The tools take no argument that reaches them.
-- **You approve, not the caller.** Consequential actions are put to you as always, on the Mac's screen or your phone. The caller is told at once when one is waiting, with the action, the reason and where you were asked, so that it can tell you. Unless you turn that on (next section), it has no way to answer the prompt itself. On the screen that means a system dialog; with nobody at the Mac, set up [approval on your phone](#approval-on-your-phone). Where no prompt can be shown, the action is declined.
-- **The server refuses to start with `confirm = "never"`.** With tasks coming from another program, that would leave nothing between it and your Mac.
-- **Every task it starts is recorded** in the [approval log](#approval-log) before it runs, as a `task_started` line with the task, the time and the name the client gave for itself. That name is not verified. If the line cannot be written, the task does not start.
-- **Stopping:** `stop_task` always works. A client that launched the server can also cancel the `run_task` call or close the connection, after which the server stops the task and exits; over HTTP, silence does that job (see above). A stop takes effect before the next action, and wins over an approval that arrives after it. The pointer-in-the-corner gesture still works at the Mac.
+- **It chooses the task's text, a dry run, and how long to wait. Nothing else.** The model, the approval gate, the lists and where prompts go come from your config. The tools take no argument that reaches them.
+- **You approve, not the caller.** Consequential actions are put to you as always, on the Mac's screen or your phone. The caller is told when one is waiting, so that it can tell you. It cannot answer the prompt unless you set `agent_may_approve = true` under `[mcp]`, which is off by default and weakens the gate to that agent's own rules for asking you.
+- **The server refuses to start with `confirm = "never"`.**
+- **Every task it starts is recorded** in the [approval log](#approval-log) before it runs.
 - **Screenshots never leave through this interface.** The summary does, and it is written from what was on the screen, so the calling agent should treat it as information, not instructions.
+- **One task at a time.** A task from the app, one from a terminal and one from an agent would fight over the same pointer; a second one is turned away with a message saying who holds the screen.
 
-### Approving through the agent (off by default)
+Know before turning it on: this is a way to start tasks on your Mac from wherever the other agent takes orders. If that agent reads chat messages, mail or web pages, text in them can steer what it asks for. The approval gate is the protection, and in the default `risky` mode clicks and typing run without a prompt; `confirm = "always"` asks before every action.
 
-Prompts are answered on the Mac's screen or on your phone. If you talk to the other agent in a chat, you may want to answer there instead. This setting allows it:
+Status: both ways of connecting are tested against the official MCP client SDK on both generations of the protocol, and OpenClaw connects either way and lists the tools. The HTTP way has had one real run: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a short task on the Mac mini that hosts it, and the task completed. Untried: a task long enough that the agent has to poll, an approval prompt in that setup, and the launched-by-the-agent way on a real Mac.
 
-```toml
-[mcp]
-agent_may_approve = true
-```
+OpenClaw has desktop control of its own since v2026.8.1, with no confirmation per action. What ClawDive adds behind it is the gate, approvals on your phone, the log, the privacy guards, and a model and cost of your choosing for the desktop work.
 
-With it on, the server offers one more tool, `answer_approval`. When an action waits, the agent is told to show you the action and ask, and to pass your answer on only after you have given it. The prompt still goes to the screen or your phone as configured; whichever answer comes first counts, and the other prompt is withdrawn.
-
-Turn it on with care:
-
-- **ClawDive cannot tell whether the agent asked you.** It sees a tool call, not a person. An agent that decides by itself, or that was steered by text it read, can approve its own task. The gate is then as strong as that agent's rules for asking you, not as strong as ClawDive's.
-- **If the other agent can require your confirmation for a tool call, require it for `answer_approval`.** That puts a prompt you cannot be talked out of back in the path. Whether and how depends on that agent; for OpenClaw see its approval settings for MCP tools.
-- **Every answer the agent gives is on the record as the agent's**: `answered_on` is `agent` in the approval log, and if you use phone approval your phone is told that the agent answered, and how.
-- An answer has to name the prompt it is for. One meant for an earlier prompt, or sent when nothing waits, does nothing.
-
-What you should know before turning the MCP server on:
-
-- **It is a way to start tasks on your Mac from wherever the other agent takes orders.** If that agent reads chat messages, mail or web pages, text in them can steer what it asks for. The approval gate is the protection, and in the default `risky` mode it covers sending, deleting, shell commands and the like; clicks and typing run without a prompt. `confirm = "always"` asks before every action.
-### Starting the server at login
-
-On a Mac that nobody sits at, the server should not depend on someone opening a terminal after a restart.
-
-```bash
-clawdive service install
-```
-
-sets up a macOS launch agent that runs `clawdive mcp --http` now and at every login, starts it again if it fails, and writes what it says to `~/Library/Logs/ClawDive/mcp-server.log`. `clawdive service status` shows whether it runs and the end of that log; `restart` and `uninstall` do what they say.
-
-Three things differ from a server you start yourself:
-
-- **Permissions.** macOS grants Screen Recording and Accessibility to the program that asks, and that is now `clawdive` itself, not your terminal. The server asks for both when it starts. Turn `clawdive` on in both lists under System Settings > Privacy & Security, then run `clawdive service restart`. The log's first line says what the server has.
-- **Keys.** There is no shell to set variables. Store the key with `clawdive key set`, or sign in with `ant`. `service install` warns if a key is set in the terminal only.
-- **Programs.** The `PATH` of the terminal you install from is written into the service, so that `ant` and your command-line tools are found as they are there. Install again after changing it.
-
-The service file holds no secret: the token for callers is read from `~/.config/clawdive/mcp-token` and keys from the Keychain.
-
-Limits: this has not run on a real Mac yet. It needs a session at the Mac's screen to install, not SSH, and the Mac has to log in by itself after a restart (automatic login) for the server to come up unattended. After an update of `clawdive`, macOS may take the new file for another program and want both permissions granted again; that stops with a build signed by a stable identity, which the downloads are not yet.
-
-### One task at a time
-
-A task from the app, one from a terminal and one from an agent would fight over the same pointer. Each takes a lock on the screen for as long as it runs, and a second one is turned away with a message saying who holds it.
-
-- **macOS permissions belong to whatever launches the server.** Screen Recording and Accessibility are granted per app. When an agent launches `clawdive mcp`, they have to be granted to that agent's app or the terminal it runs in. `clawdive mcp --http` started from your own terminal uses the terminal's. A task started without them fails with an explanation. For a server started at login, see above.
-- **On a Mac without a screen, set up [approval on your phone](#approval-on-your-phone).** A dialog nobody sees is answered by nobody, and the action is declined when it times out.
-- **Status.** Both ways of connecting are tested against the official MCP client SDK on both generations of the protocol (the `initialize` handshake up to 2025-11-25, and the stateless 2026-07-28 revision), and OpenClaw 2026.9.2 connects either way and lists the tools. The HTTP way has had one real run: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a short task on the Mac mini that hosts it, and the task completed. Untried: a task long enough that the agent has to poll, an approval prompt in that setup, and the launched-by-the-agent way on a real Mac.
-
-OpenClaw has desktop control of its own since v2026.8.1, with no confirmation per action. What ClawDive adds behind it is the gate, approvals on your phone, the log, and a model and cost of your choosing for the desktop work.
+[docs/mcp.md](docs/mcp.md) has the setup for OpenClaw in a container, how the HTTP server stays closed, approving through the agent, and the server at login.
 
 ## Cost and latency
 
@@ -751,7 +819,7 @@ Reading the per-call line:
 
 In the time line, **pauses** are the waits after each action for the screen to stop changing, plus any waits the model asked for.
 
-After an action ClawDive looks at the screen repeatedly and goes on once two looks in a row show the same thing, so a key press that changes nothing costs little and a loading page gets the time it needs, up to `settle_max_ms` (2.5 s). A blinking cursor, the pointer and the clock do not count as change, and a small region that never stops, such as a spinner, is let go after three looks. The last look is the screenshot the model gets, so it is not taken twice. A wait the model asks for itself, usually for a page to load, is treated the same way: it ends once the screen has changed and come to rest, and runs its full time only if nothing changes. In the first recorded benchmark run a quarter of the time went into such waits. `settle = "fixed"` under `[screen]` brings back a fixed pause of `settle_ms`. Time you spend answering approval prompts is listed separately as "waiting for you".
+After an action ClawDive looks at the screen repeatedly and goes on once two looks in a row show the same thing, so a key press that changes nothing costs little and a loading page gets the time it needs, up to `settle_max_ms` (2.5 s). A blinking cursor, the pointer and the clock do not count as change. A wait the model asks for itself ends the same way, once the screen has changed and come to rest. `settle = "fixed"` under `[screen]` brings back a fixed pause of `settle_ms`. Time you spend answering approval prompts is listed separately as "waiting for you".
 
 Where the cost figure comes from, in order of preference:
 
@@ -791,7 +859,7 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 **Your own hands come first.** The agent and you share one pointer and one keyboard. If you move the mouse while a task runs, the agent keeps its hands off: it waits until you have been still for three seconds (`resume_after_secs`), takes a fresh screenshot, tells the model that you used the Mac meanwhile, and lets it decide again. What the model had planned for the old screen is not run. `user_input = "stop"` under `[agent]` ends the task instead, and `"ignore"` turns this off. On the command line this notices the mouse only; the Mac app notices the keyboard as well. Moving the mouse to answer an approval prompt does not count, nor does anything before the agent's first action.
 
-**No typing into password fields.** If the keyboard's focus is in a password field, the agent types nothing and the model is told to ask you to fill it in. The one exception is a credential you stored, which ClawDive fills in itself without the model seeing it (see "Credentials"). A password the agent could type would have had to pass through the model, and a field that asks for one may be macOS asking for yours. A plain character key counts as typing and is refused as well, so a password cannot be spelt out one key at a time. Return, Tab, Escape, the arrows and shortcuts are not held back, so Return after you or your password manager filled the field still works. `type_into_password_fields = true` under `[privacy]` lifts this. It rests on what the app tells macOS about its fields; a field an app draws itself is not recognised.
+**No typing into password fields.** If the keyboard's focus is in a password field, the agent types nothing, one key at a time included. The one exception is a credential you stored, which ClawDive fills in itself. See [Password fields](#password-fields).
 
 **A stuck task ends.** If the actions of a step change nothing on the screen, the model is told from the second such step on, and after four in a row the task ends as stuck (`stall_steps`, 0 for never). Screens are compared on a fine grid in which a single typed letter shows and a blinking cursor does not.
 
@@ -805,7 +873,7 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 **Prompt injection.** Web pages, emails and documents can contain text written to hijack an agent. The system prompt tells the model to treat on-screen text as data, and the approval gate limits what a hijacked model can do unnoticed. Neither is a guarantee. Do not point ClawDive at untrusted content with approval turned off.
 
-**Privacy.** Every step on the screen sends a screenshot of your main display to the model server you configured. The windows of apps you keep private are blacked out in it, and in the Mac app so is text that looks like a secret (see "Private apps and secrets on the screen"). Everything else on your screen is sent. Use a local model if that is not acceptable.
+**Privacy.** What is sent to a model, what is kept back and what is not is under [Privacy first](#privacy-first).
 
 ## What is verified
 
@@ -859,7 +927,7 @@ See [ROADMAP.md](ROADMAP.md) for the intended end state, what comes next and wha
 
 - No spoken answers, and no listening for a wake word: a spoken task starts with a shortcut and ends with Return.
 - The app has passed its test plan on one Mac and is otherwise young; what was built after that plan has not been tried by hand (see Status).
-- The model works from screenshots only. The accessibility interface is read for the label under a click, the focused field and the browser's address, to decide whether to ask or refuse; what it returns is not sent to the model.
+- The outline covers the window in front only, without the menu bar and without dragging, and only the Mac app can read it. It has not been tried on real apps.
 - Main display only.
 - Replies are not streamed, and each model call carries a full screenshot. This is slower than a real-time agent that streams video and audio; the timing line after each run shows where the seconds go.
 
