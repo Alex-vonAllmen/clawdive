@@ -4,7 +4,128 @@ An open-source desktop agent for macOS. You give it a task in plain language; it
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests it on macOS and Linux (334 tests, 14 machine-checked proofs). It has had one hands-on run on a MacBook, where launching an app, shortcuts, typing, clicks and the approval dialog all worked. Multiple displays, non-US keyboard layouts, drag and scroll are untried. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests every change on macOS and Linux: about 440 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler and the check of the approval log. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+
+## What it does
+
+**Carries out a task on your Mac.** You say what you want, typed or spoken. ClawDive looks at the screen, decides on the next actions with the model you chose, and works the mouse and keyboard until the task is done or a limit is reached.
+
+- **Any model.** Claude on the Anthropic API, anything behind an OpenAI-compatible endpoint (OpenAI, OpenRouter, Gemini), or a model on your own Mac through Ollama, LM Studio or llama.cpp. One model can drive the screen while a smaller one runs commands and another writes down what you say. See [Models](#models).
+- **Tools before the screen.** A task is first tried without the screen: with command-line tools you have installed and allowed, and three that are built in, which read a web page, save a file and run an AppleScript. No screenshot is taken for a task that can be done that way. See [Command-line tools before the screen](#command-line-tools-before-the-screen).
+- **A Mac app and a command line.** A menu-bar app with a task window on a shortcut, or `clawdive run` in a terminal. Both drive the same engine. See [The Mac app](#the-mac-app).
+
+**Asks before anything consequential.** An approval gate stands between every action and your Mac.
+
+- **What is asked about:** actions the model marks as sending, deleting or paying; shortcuts that do; a click on a button labelled Send, Delete or Pay, whatever the model said; commands you have not marked safe. See [Safety](#safety).
+- **Where you are asked:** a dialog on the Mac, a notification on your phone, or both. See [Approval on your phone](#approval-on-your-phone).
+- **A record of it:** every prompt and its answer is logged, and a change to that log shows. See [Approval log](#approval-log).
+
+**Keeps what is yours on the Mac.**
+
+- **Private apps** are left out of screenshots, and text that looks like a secret is blacked out, before anything is sent. See [Private apps and secrets on the screen](#private-apps-and-secrets-on-the-screen).
+- **Lists of sites and apps** say where the agent may work: used unasked, never used, or asked about. An app can be allowed for looking around only. See [Sites and apps](#sites-and-apps-allowed-blocked-or-asked-about).
+- **Credentials** you store are typed by ClawDive itself, into a password field on the right site. The model is told a credential's name, never its contents. See [Credentials](#credentials-filled-in-by-clawdive-seen-by-no-model).
+- **Nothing is typed into a password field** otherwise, and the agent stops when you take the mouse.
+
+**Does a task again.**
+
+- **Record once.** Do a task while ClawDive records, check the steps it works out, save them under a name. See [Saved tasks](#saved-tasks-record-once-run-again).
+- **Run by name or on a schedule.** A saved task starts from the menu, by its name, or at times of day you set, with the approval you chose for it.
+
+**Works for other agents.** `clawdive mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with three tools: `run_task`, `task_status` and `stop_task`. An agent on the Mac launches it directly; one in a container or on another machine reaches it over HTTP with a token. The other agent chooses the task's words and nothing else: the model, the approval gate and the lists stay yours, and you approve, not the caller. See [Use from OpenClaw and other agents](#use-from-openclaw-and-other-agents).
+
+## Architecture
+
+Three parts, each with one job.
+
+```
+        you                     you                    another agent
+         │                       │                    (OpenClaw, Claude Code, …)
+ ┌───────┴────────┐       ┌──────┴───────┐                   │
+ │  Mac app       │       │  terminal    │                   │ MCP: stdio or HTTP
+ │  (Swift)       │       │              │                   │
+ └───────┬────────┘       └──────┬───────┘                   │
+         │ JSON lines            │                           │
+         │ clawdive engine       │ clawdive run              │ clawdive mcp
+ ┌───────┴───────────────────────┴───────────────────────────┴────────┐
+ │  clawdive: the engine (Rust)                                       │
+ │  agent loop · model adapters · tools · lists · saved tasks ·       │
+ │  credentials · approval and its log · MCP server                   │
+ │  ┌──────────────────────────────────────────────────────────────┐  │
+ │  │  clawdive-core (Rust, no I/O, no unsafe)                     │  │
+ │  │  actions · approval gate · batching · coordinates · proofs   │  │
+ │  └──────────────────────────────────────────────────────────────┘  │
+ └────────────────────────────────┬───────────────────────────────────┘
+                                  │ HTTPS
+                     model server, hosted or on this Mac
+```
+
+### The core: `crates/clawdive-core`
+
+The rules that must not be wrong, in a crate that does nothing else. It has no I/O and forbids `unsafe`, so it can be checked mechanically.
+
+- **Actions.** The one place a model's reply becomes a typed action: click, type, key, run a command, fill in a credential, and the rest. What does not parse is rejected whole.
+- **The approval gate.** Given the mode, what the model declared and what the Mac says about the action, it decides: run, ask, or decline. The layer that moves the mouse accepts only an `Approved` token, and only the gate can make one. The compiler enforces that no input event skips the gate.
+- **Batching.** How many of the actions in one reply may run on one screenshot: nothing aimed at a position runs after something that may have changed the screen.
+- **Coordinates.** From the model's picture to the screen, in pixels or on a 0 to 1000 grid, never off the screen.
+- **Lists.** Whether a web address or an app is covered by your lists.
+
+Sixteen properties of these are **proved** with [Kani](https://model-checking.github.io/kani/), a model checker that examines every input, not samples: a consequential action runs only after a yes; a no is never overridden; the gate asks at most once; a credential is filled in unasked only for the task it was given to; a mapped point is always on the screen; a run never exceeds its step budget. [What is verified](#what-is-verified) has the full table and, as important, what the proofs do not cover.
+
+### The engine: `crates/clawdive`
+
+One program, `clawdive`, with three ways in: the command line, the Mac app, and other agents. All three run the same loop behind the same gate.
+
+A task goes through two stages:
+
+1. **Commands.** A small model tries the task with command-line and built-in tools. It sees no screenshot. If the tools cannot do it, it hands over with what it tried.
+2. **The screen.** Each turn:
+
+   ```
+   screenshot ──► guard ──► model ──► actions ──► checks ──► gate ──► mouse / keyboard
+        ▲                                                               │
+        └───────────────────────────────────────────────────────────────┘
+   ```
+
+   - The **guard** blanks private apps, blocked pages and secrets in the picture before it leaves the Mac.
+   - The **model** answers with one action or a short sequence.
+   - The **checks** refuse what your lists forbid, a click on a spot that changed meanwhile, typing into a password field.
+   - The **gate** asks you where it must. What passes becomes input events; the screen is watched until it is still, and the next screenshot goes back to the model.
+
+What else lives in the engine:
+
+| Part | Modules |
+|---|---|
+| Talking to models | `llm`: an adapter for OpenAI-compatible servers and one for the Anthropic API, with pricing |
+| The loop | `agent`, `prompt`, `settle` (when the screen has stopped changing) |
+| Tools in place of the screen | `commands`, `web`, `catalogue` |
+| What stays on the Mac | `privacy`, `screenguard`, `lists`, `credentials`, `secrets` |
+| Approval | `approval` (screen, phone, the log), `auditchain` (the log's hash chain) |
+| Doing a task again | `keyframes`, `derive`, `saved`, `schedule` |
+| Ways in | `main` (command line), `engine` (the app's protocol), `mcp` (other agents), `service` (start at login) |
+| The Mac from a terminal | `desktop`: screen capture and Quartz input events, and a recording stand-in for tests |
+
+It is tested on Linux and macOS against a scripted model, a recording desktop and a local stand-in for a model server, which is how the whole of it runs in CI without a Mac's screen.
+
+### The Mac app: `app/`
+
+A menu-bar app in Swift. It is the engine's hands, eyes and voice on the Mac, and deliberately nothing more: **it makes no decisions.** It starts `clawdive engine` as a child process and exchanges JSON lines with it ([docs/engine-protocol.md](docs/engine-protocol.md)).
+
+| The engine asks | The app answers with |
+|---|---|
+| `capture` | A screenshot, taken in-process with ScreenCaptureKit, without its own windows and without those of your private apps |
+| `perform` | The mouse or keyboard event, for an action the gate has approved |
+| `windows`, `inspect`, `focus`, `page` | What macOS says: where the windows are, the label of the button under the pointer, whether the focus is in a password field, the address of the page in the browser |
+| `read_text` | The text in the last screenshot, read on the Mac with Apple's Vision framework |
+| `confirm`, `ask` | A native dialog, and your answer |
+
+Around that it has what a person needs: the task window and its shortcut, the status panel, dictation, the settings window, recording a task, the record of each task, and the timer for scheduled ones. Settings are read and changed through the engine's own commands, so the app never parses the config file and every change gets the engine's checks.
+
+### Why it is split this way
+
+- **The rules are proved, so they stay in Rust.** Kani checks Rust; there is no counterpart for Swift. Everything that decides is in the engine, and what must not be wrong is in the core.
+- **The app can be replaced.** Whatever shows a screenshot and performs an approved action can be a host. That is how the tests drive the engine, and it is the path to Windows: the engine, the gate, the models and the MCP server have nothing Mac-specific in them.
+- **A declined action never reaches the app.** The engine sends `perform` only after the gate. A bug in the app's interface cannot click on something you said no to.
 
 ## Quick start
 
@@ -737,35 +858,20 @@ cargo kani -p clawdive-core
 See [ROADMAP.md](ROADMAP.md) for the intended end state, what comes next and what is open.
 
 - No spoken answers, and no listening for a wake word: a spoken task starts with a shortcut and ends with Return.
-- The graphical app is a first preview with one hands-on session behind it (see above). The command-line tool is the better-tested path.
-- The model works from screenshots only. The accessibility interface is used for one thing, the label under a click, and what it returns is not sent to the model.
+- The app has passed its test plan on one Mac and is otherwise young; what was built after that plan has not been tried by hand (see Status).
+- The model works from screenshots only. The accessibility interface is read for the label under a click, the focused field and the browser's address, to decide whether to ask or refuse; what it returns is not sent to the model.
 - Main display only.
 - Replies are not streamed, and each model call carries a full screenshot. This is slower than a real-time agent that streams video and audio; the timing line after each run shows where the seconds go.
 
-## How it works
+## How a sequence of actions is kept safe
 
-```
-task ──► screenshot ──► model ──► action ──► gate ──► mouse / keyboard
-              ▲                                │
-              └────────────────────────────────┘
-```
-
-Each step, ClawDive captures the main display, scales it down, and sends it with the conversation so far. The model answers with one action or a short sequence of them. `clawdive-core` parses them, decides how many may run on that one screenshot, classifies each, and asks you where needed. Approved actions become Quartz input events; one new screenshot goes back to the model.
-
-A sequence saves model calls, which is where most of the time goes. The rules that keep it safe:
+A model may answer with several actions at once, which saves model calls, and model calls are where most of the time goes. The rules, which are among the proved ones:
 
 - Every action passes the approval gate on its own.
 - An action aimed at a screen position (a click, for instance) only runs if nothing before it in the same sequence could have changed the screen.
 - `done` and `ask` only run on their own, so the model sees the result of its actions before it reports.
 - A failed or declined action stops the rest of the sequence.
 - At most eight actions run per model call.
-
-| Crate | Contents |
-|---|---|
-| `crates/clawdive-core` | Actions, the approval gate, coordinate mapping, key parsing, proofs. Pure. |
-| `crates/clawdive` | Model adapters, macOS desktop layer, agent loop, command line. |
-
-A host application can drive the agent in place of the command line: `clawdive engine` exchanges JSON lines with it, leaving the screen, input and dialogs to the host while the decisions and the approval gate stay here. See [docs/engine-protocol.md](docs/engine-protocol.md).
 
 ## Development
 
