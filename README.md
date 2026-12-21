@@ -320,6 +320,25 @@ The same lists are in the app's settings under Sites & Apps, and a prompt about 
 
 The limits, in short: a page reached by a link is seen by the model once before you are asked (`unlisted = "block"` prevents that); from the terminal there is no check of the browser's page; a blocked page read through a cache or an archive counts as that other site; and `read` stops typing, not every change a click can make. [docs/sites-and-apps.md](docs/sites-and-apps.md) has all of it. None of this has run on a real Mac yet.
 
+## Saved tasks: record once, run again
+
+Do a task once while ClawDive records, check the steps it works out, and save them under a name. After that the name starts it: from the menu, or given as the task.
+
+- **Recording** keeps a picture of the screen every second, where you click, which shortcuts you press, and how many characters you type, never which.
+- **The steps** are worked out from the moments at which you did something. Windows you only went through on the way, and a screen that changed by itself, are left out.
+- **You check them** before anything is saved. Per step you can have every action asked about on every run; per task you choose the usual approval or none.
+- **A run** is the agent carrying out the steps on the screen as it is that day, not a replay of clicks.
+
+```bash
+clawdive task list
+```
+
+```bash
+clawdive task run "Weekly report"
+```
+
+A task without questions is the approval gate switched off for that task, apart from the steps you marked, and is kept to its own apps and sites and your lists. Watch a task run with the usual approval before you choose that. [docs/saved-tasks.md](docs/saved-tasks.md) has how it works, how well derivation did in a first trial, and what is not built: a schedule, starting a task by describing it, and credentials. Recording and review have not run on a real Mac yet.
+
 ## Saying the task instead of typing it
 
 In the Mac app, a second shortcut (Control-Option-V, `[app] voice_shortcut`) opens the task window listening. Say the task. The recording ends when you pause, or when you press Return; a line under the field shows the step it is at. Then look at what was understood, correct it if needed, and press Return. Nothing runs before that Return.

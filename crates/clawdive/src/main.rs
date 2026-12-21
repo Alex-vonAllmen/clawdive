@@ -1405,7 +1405,10 @@ fn command_task(command: &TaskCommand) -> Result<ExitCode> {
         TaskCommand::List { json } => {
             let (tasks, broken) = store.list()?;
             if *json {
-                println!("{}", serde_json::json!({"tasks": tasks, "unreadable": broken}));
+                println!(
+                    "{}",
+                    serde_json::json!({"tasks": tasks, "unreadable": broken, "folder": store.dir().display().to_string()})
+                );
                 return Ok(ExitCode::SUCCESS);
             }
             if tasks.is_empty() {

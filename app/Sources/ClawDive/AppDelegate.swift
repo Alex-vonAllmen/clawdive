@@ -15,6 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let spokenTaskItem = NSMenuItem(
         title: "New Spoken Task…", action: #selector(showVoiceComposer), keyEquivalent: "")
     private let stopItem = NSMenuItem(title: "Stop Task", action: #selector(stopTask), keyEquivalent: "")
+    private let recordItem = NSMenuItem(title: "Record a Task…", action: #selector(toggleRecording), keyEquivalent: "")
+    private let savedTasksItem = NSMenuItem(title: "Saved Tasks", action: nil, keyEquivalent: "")
     /// Shown once a newer build of the app is on disk.
     private let updateItem = NSMenuItem(
         title: "Restart to Update", action: #selector(restartToUpdate), keyEquivalent: "")
@@ -66,6 +68,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var updateTimer: Timer?
 
     private let settingsWindow = SettingsWindowController()
+    /// The recording of a task that is being made, if one is.
+    private var recorder: TaskRecorder?
+    /// Set from the moment a recording stops until its steps are shown.
+    private var derivingSteps = false
+    private let reviewModel = TaskReviewModel()
+    private let reviewWindow = TaskReviewWindowController()
+    /// The saved tasks as last listed by the engine, and their folder.
+    private var savedTasks: [SavedTaskDraft] = []
+    private var savedTasksFolder = ""
     private lazy var settings: SettingsModel = {
         let model = SettingsModel(
             cli: { [weak self] in self?.engineCLI() }, envFile: envFileURL, layout: KeyMap.currentLayout())
@@ -118,6 +129,209 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         checkPermissions()
         startEngine()
         watchForNewBuild()
+        reviewModel.onSave = { [weak self] task, replace in self?.saveReviewed(task, replace: replace) }
+        reviewModel.onDiscard = { [weak self] in self?.reviewWindow.close() }
+        refreshSavedTasks()
+    }
+
+    // MARK: Recording a task and saved tasks
+
+    /// Fills the Saved Tasks menu from what the engine last listed.
+    private func showSavedTasks() {
+        guard let menu = savedTasksItem.submenu else { return }
+        menu.removeAllItems()
+        if savedTasks.isEmpty {
+            let none = NSMenuItem(title: "None yet. Record one, or see `clawdive task`.", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            menu.addItem(none)
+        }
+        for task in savedTasks {
+            let item = NSMenuItem(title: task.name, action: #selector(runSavedTask(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = task.name
+            var tip = task.about
+            if task.approval == "none" {
+                tip += tip.isEmpty ? "" : " "
+                tip += "Runs without questions."
+            }
+            item.toolTip = tip
+            menu.addItem(item)
+        }
+        if !savedTasksFolder.isEmpty {
+            menu.addItem(.separator())
+            let folder = NSMenuItem(title: "Show Their Files", action: #selector(showSavedTasksFolder), keyEquivalent: "")
+            folder.target = self
+            menu.addItem(folder)
+        }
+    }
+
+    /// Asks the engine for the saved tasks, off the main thread.
+    private func refreshSavedTasks() {
+        guard let cli = engineCLI() else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let listed = cli.run(["task", "list", "--json"])
+            guard listed.succeeded, let list = SavedTaskList(output: listed.stdout) else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.savedTasks = list.tasks
+                self.savedTasksFolder = list.folder
+                self.showSavedTasks()
+            }
+        }
+    }
+
+    @objc private func runSavedTask(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        // A saved task is started by its name, here as anywhere.
+        start(name)
+    }
+
+    @objc private func showSavedTasksFolder() {
+        guard !savedTasksFolder.isEmpty else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: savedTasksFolder, isDirectory: true))
+    }
+
+    @objc private func toggleRecording() {
+        if recorder != nil {
+            endRecording()
+            return
+        }
+        guard !taskRunning, !derivingSteps else {
+            overlay.show("Not now", detail: "A task is running, or the last recording is still being worked on.", for: 5)
+            return
+        }
+        guard let cli = engineCLI() else {
+            overlay.show("The engine was not found", for: 5)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Record a task?"
+        alert.informativeText = """
+            Do the task once, as you normally would, and choose Stop Recording from the menu when you are done. \
+            ClawDive then works out the steps for you to check.
+
+            While it records, ClawDive takes a picture of your main screen every second and notes where you click, \
+            which shortcuts you press and how many characters you type. It does not note which characters. \
+            The windows of the apps you keep private are left out of the pictures.
+
+            When you stop, the pictures in which you did something are sent to \(modelName) to work out the steps. \
+            Whatever else was on the screen in them is sent too, so keep passwords and private things out of view. \
+            The recording is deleted from this Mac afterwards. It stops by itself after ten minutes.
+            """
+        alert.addButton(withTitle: "Record")
+        alert.addButton(withTitle: "Cancel")
+        guard runModal(alert) == .alertFirstButtonReturn else { return }
+
+        // The apps to leave out are in the configuration, which the engine reads.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let described = cli.run(["config", "--json"])
+            let json = (try? JSONSerialization.jsonObject(with: Data(described.stdout.utf8))) as? JSONObject
+            let privateApps = json.flatMap(SettingsSnapshot.init(json:))?.privateApps
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let privateApps else {
+                    // Without the list, private windows could end up in the pictures.
+                    self.overlay.show(
+                        "Not recording", detail: "The settings could not be read: \(described.problem)", kind: .problem,
+                        for: 8)
+                    return
+                }
+                self.beginRecording(privateApps: privateApps)
+            }
+        }
+    }
+
+    private func beginRecording(privateApps: [String]) {
+        guard recorder == nil, !taskRunning else { return }
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clawdive-recording-\(UUID().uuidString)", isDirectory: true)
+        let recorder = TaskRecorder(folder: folder, privateApps: privateApps)
+        do {
+            try recorder.start(onLimit: { [weak self] in self?.endRecording() })
+        } catch {
+            overlay.show("Recording could not start", detail: error.localizedDescription, kind: .problem, for: 8)
+            return
+        }
+        self.recorder = recorder
+        recordItem.title = "Stop Recording"
+        newTaskItem.isEnabled = false
+        spokenTaskItem.isEnabled = false
+        setState("Recording a task…")
+        overlay.show(
+            "Recording", detail: "Do the task once. When you are done: Stop Recording, in the menu.", kind: .notice,
+            for: 6)
+    }
+
+    /// Stops the recording and has the engine work out its steps.
+    private func endRecording() {
+        guard let recorder else { return }
+        self.recorder = nil
+        recorder.stop()
+        recordItem.title = "Record a Task…"
+        newTaskItem.isEnabled = true
+        spokenTaskItem.isEnabled = true
+        setState("Ready · \(modelName)")
+        deriveSteps(from: recorder.folder)
+    }
+
+    private func deriveSteps(from folder: URL) {
+        guard let cli = engineCLI() else {
+            try? FileManager.default.removeItem(at: folder)
+            return
+        }
+        derivingSteps = true
+        overlay.show("Working out the steps…", detail: "From what you just did.", kind: .working)
+        let model = modelName
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let output = cli.run(["task", "derive", folder.path, "--json"], timeout: 240)
+            let derived = output.succeeded ? DerivedTask(output: output.stdout) : nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.derivingSteps = false
+                self.overlay.hide()
+                if let derived {
+                    try? FileManager.default.removeItem(at: folder)
+                    self.reviewModel.show(derived, model: model)
+                    self.reviewWindow.show(self.reviewModel)
+                    return
+                }
+                // It did not work. The recording is kept only if the user
+                // wants another try.
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "The steps could not be worked out"
+                alert.informativeText = output.succeeded ? "The engine's answer was not a task." : output.problem
+                alert.addButton(withTitle: "Try Again")
+                alert.addButton(withTitle: "Discard the Recording")
+                if self.runModal(alert) == .alertFirstButtonReturn {
+                    self.deriveSteps(from: folder)
+                } else {
+                    try? FileManager.default.removeItem(at: folder)
+                }
+            }
+        }
+    }
+
+    /// Hands the reviewed task to the engine to keep.
+    private func saveReviewed(_ task: SavedTaskDraft, replace: Bool) {
+        guard let cli = engineCLI(), let encoded = task.encoded else {
+            reviewModel.note("The engine was not found, so nothing was saved.", failed: true)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let saved = cli.run(replace ? ["task", "save", "--replace"] : ["task", "save"], input: encoded)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard saved.succeeded else {
+                    self.reviewModel.note(saved.problem, failed: true)
+                    return
+                }
+                self.reviewWindow.close()
+                self.refreshSavedTasks()
+                self.overlay.show(
+                    "Saved", detail: "\"\(task.name)\" is under Saved Tasks in the menu.", kind: .done, for: 6)
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -165,6 +379,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if taskRunning { return "a task is running" }
         if modalOpen { return "a question is open" }
         if dictation != nil { return "it is listening" }
+        if recorder != nil || derivingSteps { return "a task is being recorded" }
+        if reviewWindow.isVisible { return "a recorded task is open for review" }
         if composer.isVisible { return "the task window is open" }
         if settingsWindow.isVisible { return "the Settings window is open" }
         return nil
@@ -293,6 +509,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopItem.target = self
         stopItem.isEnabled = false
         menu.addItem(stopItem)
+        menu.addItem(.separator())
+        recordItem.target = self
+        menu.addItem(recordItem)
+        savedTasksItem.submenu = NSMenu()
+        menu.addItem(savedTasksItem)
+        showSavedTasks()
         updateItem.target = self
         updateItem.isHidden = true
         menu.addItem(updateItem)
@@ -898,6 +1120,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard !taskRunning else {
             overlay.show("A task is already running. Press Esc twice to stop it.", for: 5)
+            return
+        }
+        guard recorder == nil else {
+            overlay.show("A task is being recorded. Stop the recording first.", for: 5)
             return
         }
         taskRunning = true

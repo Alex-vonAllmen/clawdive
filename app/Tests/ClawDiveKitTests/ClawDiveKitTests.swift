@@ -1003,3 +1003,80 @@ final class ListsTests: XCTestCase {
         XCTAssertNil(set["apps.full"])
     }
 }
+
+final class RecordingTests: XCTestCase {
+    func testACharacterIsCountedAndAShortcutOrSpecialKeyIsNamed() {
+        // Typing, with or without Shift or Option: counted, never kept.
+        XCTAssertEqual(RecordedKey.of(held: [], keyCode: 0, characters: "a"), .typed)
+        XCTAssertEqual(RecordedKey.of(held: [.shift], keyCode: 0, characters: "A"), .typed)
+        XCTAssertEqual(RecordedKey.of(held: [.option], keyCode: 0, characters: "å"), .typed)
+        XCTAssertEqual(RecordedKey.of(held: [], keyCode: 49, characters: " "), .typed)
+        XCTAssertEqual(RecordedKey.of(held: [], keyCode: 18, characters: "1"), .typed)
+        // Shortcuts and the keys that are not characters: named.
+        XCTAssertEqual(RecordedKey.of(held: [.command], keyCode: 8, characters: "c"), .named("cmd+c"))
+        XCTAssertEqual(RecordedKey.of(held: [.command, .shift], keyCode: 17, characters: "t"), .named("shift+cmd+t"))
+        XCTAssertEqual(RecordedKey.of(held: [.command], keyCode: 48, characters: "\t"), .named("cmd+tab"))
+        XCTAssertEqual(RecordedKey.of(held: [], keyCode: 36, characters: "\r"), .named("return"))
+        XCTAssertEqual(RecordedKey.of(held: [.shift], keyCode: 48, characters: "\t"), .named("shift+tab"))
+        XCTAssertEqual(RecordedKey.of(held: [], keyCode: 51, characters: nil), .named("delete"))
+        XCTAssertEqual(RecordedKey.of(held: [], keyCode: 125, characters: nil), .named("down"))
+        // A shortcut whose key has no name is still not kept as a character.
+        XCTAssertEqual(RecordedKey.of(held: [.command], keyCode: 200, characters: nil), .typed)
+    }
+
+    func testEntriesOfTheListAreOneLineOfJSONAndPositionsCountFromTheTopLeft() {
+        XCTAssertEqual(
+            TaskRecorder.line(["t": 1.5, "click": ["x": 10, "y": 20, "button": "left"]]),
+            #"{"click":{"button":"left","x":10,"y":20},"t":1.5}"#)
+        XCTAssertEqual(TaskRecorder.line(["t": 2, "typed": 7]), #"{"t":2,"typed":7}"#)
+        let at = TaskRecorder.fromTopLeft(CGPoint(x: 100.4, y: 900), screenHeight: 982)
+        XCTAssertEqual(at.x, 100)
+        XCTAssertEqual(at.y, 82)
+    }
+
+    func testASavedTaskIsReadFromTheEngineAndHandedBackAsEdited() throws {
+        let described: JSONObject = [
+            "name": "Weekly report", "about": "Sends the numbers.", "approval": "none",
+            "apps": ["Safari"], "sites": ["dashboard.example"], "source": "recording", "made": "2026-12-21T09:00:00Z",
+            "steps": [["text": "Open the dashboard"], ["text": "Send the mail", "ask": true]],
+        ]
+        var task = try XCTUnwrap(SavedTaskDraft(json: described))
+        XCTAssertEqual(task.name, "Weekly report")
+        XCTAssertEqual(task.approval, "none")
+        XCTAssertEqual(task.steps, [SavedTaskStep(text: "Open the dashboard"), SavedTaskStep(text: "Send the mail", ask: true)])
+        XCTAssertNil(SavedTaskDraft(json: ["name": "x"]))
+        // An approval the app does not know is the careful one.
+        XCTAssertEqual(SavedTaskDraft(json: ["name": "x", "steps": [JSONObject](), "approval": "whatever"])?.approval, "usual")
+
+        task.name = "  Weekly numbers "
+        task.steps.append(SavedTaskStep(text: "   "))
+        task.apps.append(" ")
+        let encoded = try XCTUnwrap(task.encoded)
+        let back = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? JSONObject)
+        XCTAssertEqual(back["name"] as? String, "Weekly numbers")
+        XCTAssertEqual(back["apps"] as? [String], ["Safari"])
+        let steps = try XCTUnwrap(back["steps"] as? [JSONObject])
+        XCTAssertEqual(steps.count, 2)
+        XCTAssertNil(steps[0]["ask"])
+        XCTAssertEqual(steps[1]["ask"] as? Bool, true)
+        XCTAssertEqual(back["source"] as? String, "recording")
+    }
+
+    func testWhatTheEngineMadeOfARecordingAndItsListOfTasksAreRead() throws {
+        let output = #"{"task": {"name": "Tidy up", "steps": [{"text": "Open the note"}]}, "frames": 26, "pictures": 9, "passed": ["Photos", "Notes"]}"#
+        let derived = try XCTUnwrap(DerivedTask(output: output))
+        XCTAssertEqual(derived.task.steps.count, 1)
+        XCTAssertEqual(
+            derived.summary(model: "the model"),
+            "9 of the recording's 26 pictures were sent to the model to work out these steps. Left out, because you "
+                + "only looked there: Photos, Notes.")
+        XCTAssertNil(DerivedTask(output: "error: no pictures"))
+        XCTAssertNil(DerivedTask(output: #"{"task": {"name": "x"}}"#))
+
+        let list = try XCTUnwrap(SavedTaskList(output: #"{"tasks": [{"name": "A", "steps": [{"text": "x"}]}, {"name": "broken"}], "unreadable": ["bad.toml: no steps"], "folder": "/tmp/tasks"}"#))
+        XCTAssertEqual(list.tasks.map(\.name), ["A"])
+        XCTAssertEqual(list.folder, "/tmp/tasks")
+        XCTAssertEqual(list.unreadable.count, 1)
+        XCTAssertNil(SavedTaskList(output: "nothing"))
+    }
+}

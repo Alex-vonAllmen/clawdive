@@ -417,6 +417,24 @@ The hard part, and the place for an early trial, is deriving steps from frame di
 
 Where it meets what exists: comparing frames is built, for settling and for the stall guard. The trace of a run (each screenshot and what was done) is a second source for steps, and a far easier one than a recording of a person. A task that runs unattended with its approvals decided beforehand changes what the approval gate promises, and has to be designed with it, not around it.
 
+**Status: steps 1 to 6 are built, 7 is not. The engine is tested; the app's part has not run on a real Mac.** See [docs/saved-tasks.md](docs/saved-tasks.md).
+
+1. Record: in the Mac app. A picture a second, plus where the person clicks, which shortcuts they press and how many characters they type, never which.
+2. Frame analysis: the frames at which the screen has changed and come to rest.
+3. Step derivation: only the moments the person did something on are shown to a model, each with the screen before it and a ring on the click. Windows the person went through without doing anything are left out, as is a screen that changed by itself. In a first trial on a drawn recording two models wrote the right steps; with pictures alone they missed a copy and paste.
+4. Confirmation: a review window. Nothing is saved before it.
+5. Execution policy: per task the usual approval or none, per step "ask on every run". The gate was designed in: a marked step runs as a stretch of its own in the gate's strictest mode, so the question is the gate's, not the model's. A task without questions is confined to its own apps and sites and the user's lists.
+6. Invocation: from a list in the menu, or by the task's exact name. Not by describing it: that would cost a model call before every task or be a guess, and a task that may run without questions should not start on a guess.
+7. Scheduler: not built.
+
+Still open:
+
+- The scheduler.
+- Derivation on a recording of a real screen. The trial was on a drawn one.
+- What the person read without touching anything is not seen.
+- Secrets in the pictures of a recording are not blacked out.
+- Saving a task from a run the agent just did, from its own record.
+
 ### 5. Credentials: the macOS Keychain, or a manager of ClawDive's own
 
 Tasks on the screen often need credentials. Two paths, macOS first:
