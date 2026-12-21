@@ -11,7 +11,8 @@ use crate::batch::{plan, Held, Kind, MAX_BATCH};
 use crate::budget::Budget;
 use crate::geometry::{in_stop_corner, map_point, CoordSpace, Size};
 use crate::policy::{
-    authorize_in, command_risk, decide, Authorization, ConfirmMode, Decision, Facts, Reason, Risk,
+    authorize_in, command_risk, decide, listed_risk, Authorization, ConfirmMode, Decision, Facts, Reason,
+    Risk,
 };
 
 fn any_mode() -> ConfirmMode {
@@ -23,7 +24,7 @@ fn any_mode() -> ConfirmMode {
 }
 
 fn any_reason() -> Reason {
-    match kani::any::<u8>() % 9 {
+    match kani::any::<u8>() % 11 {
         0 => Reason::DeclaredByModel,
         1 => Reason::DeleteShortcut,
         2 => Reason::SendShortcut,
@@ -32,6 +33,8 @@ fn any_reason() -> Reason {
         5 => Reason::LineBreak,
         6 => Reason::Command,
         7 => Reason::Control,
+        8 => Reason::Site,
+        9 => Reason::App,
         _ => Reason::EveryAction,
     }
 }
@@ -114,8 +117,10 @@ fn gate_is_well_formed() {
 ///
 /// The facts from outside the model are arbitrary. So this also shows that
 /// a click on a control the desktop calls consequential is never performed
-/// unasked while confirmation is on, whatever the model declared, and that
-/// neither fact changes anything for an action it is not about.
+/// unasked while confirmation is on, whatever the model declared; that the
+/// same holds for every action on a site or in an app that the user's
+/// lists do not cover; and that the facts about commands and controls
+/// change nothing for an action they are not about.
 ///
 /// The action's variant is fixed by the caller, so the model checker does
 /// not explore the string-parsing code that only key and text actions reach.
@@ -123,9 +128,22 @@ fn check_token(action: Action) {
     let mode = any_mode();
     let declared: bool = kani::any();
     let reply: bool = kani::any();
-    let facts = Facts { marked_safe: kani::any(), on_consequential_control: kani::any() };
+    let facts = Facts {
+        marked_safe: kani::any(),
+        on_consequential_control: kani::any(),
+        unlisted_site: kani::any(),
+        unlisted_app: kani::any(),
+    };
+    let off_list = facts.unlisted_site || facts.unlisted_app;
     let on_control = matches!(action, Action::Click { .. }) && facts.on_consequential_control;
-    let step = Step { action, declared_consequential: declared, note: None, lands_on: None };
+    let step = Step {
+        action,
+        declared_consequential: declared,
+        note: None,
+        lands_on: None,
+        off_site: None,
+        off_app: None,
+    };
 
     let mut asked: u8 = 0;
     let result = authorize_in(mode, step, facts, |_, _| {
@@ -136,13 +154,43 @@ fn check_token(action: Action) {
     assert!(asked <= 1);
     let must_ask = match mode {
         ConfirmMode::Always => true,
-        ConfirmMode::Risky => declared || on_control,
+        ConfirmMode::Risky => declared || on_control || off_list,
         ConfirmMode::Never => false,
     };
     assert!((asked == 1) == must_ask);
     match result {
         Authorization::Approved(_) => assert!(!must_ask || reply),
         Authorization::Declined(_) => assert!(must_ask && !reply),
+    }
+}
+
+/// The rule for the user's lists of sites and apps, for every mode, every
+/// risk the action has by itself, and every answer.
+///
+/// An action on a site or in an app that the lists do not cover is asked
+/// about unless confirmation is off. It runs after a yes and never after a
+/// no. And the lists only ever add a question: an action that would be
+/// asked about anyway still is, with the reason it had.
+#[kani::proof]
+fn what_the_lists_do_not_cover_is_asked_about() {
+    let mode = any_mode();
+    let before = any_risk();
+    let unlisted_site: bool = kani::any();
+    let unlisted_app: bool = kani::any();
+    let risk = listed_risk(before, unlisted_site, unlisted_app);
+
+    if unlisted_site || unlisted_app {
+        assert!(matches!(risk, Risk::Consequential(_)));
+        if mode != ConfirmMode::Never {
+            assert!(matches!(decide(mode, risk, true, None), Decision::Ask(_)));
+            assert!(decide(mode, risk, true, Some(true)) == Decision::Execute);
+            assert!(decide(mode, risk, true, Some(false)) == Decision::Decline);
+        }
+    } else {
+        assert!(risk == before);
+    }
+    if let Risk::Consequential(_) = before {
+        assert!(risk == before);
     }
 }
 

@@ -5,7 +5,8 @@
 
 use crate::commands::CommandRunner;
 use crate::config::{Config, Settle, ToolMode, UserInput};
-use crate::desktop::{prepare_look, Desktop, Frame, Shot};
+use crate::desktop::{prepare_look, Area, Desktop, Frame, Shot, Window};
+use crate::lists::{is_browser, Lists, Ruling};
 use crate::llm::pricing::{CallUsage, Totals};
 use crate::llm::{images_to_skip, AssistantTurn, Model, Part, Request, ToolResult, Turn};
 use crate::prompt;
@@ -13,12 +14,14 @@ use crate::screenguard::{Guarded, ScreenGuard};
 use crate::settle::{Look, Print, Verdict, Watch};
 use crate::ui::{Report, Ui};
 use anyhow::{anyhow, Result};
-use clawdive_core::action::{Action, Step};
+use clawdive_core::action::{Action, OffApp, Step};
+use clawdive_core::apps::{self, Right};
 use clawdive_core::batch::{self, Held, Kind};
 use clawdive_core::budget::Budget;
 use clawdive_core::extract;
 use clawdive_core::geometry::{in_stop_corner, CoordSpace, ScreenPoint};
-use clawdive_core::policy::{authorize_in, Authorization, ConfirmMode, Facts};
+use clawdive_core::policy::{authorize_in, Authorization, ConfirmMode, Facts, Reason};
+use clawdive_core::sites;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -168,6 +171,11 @@ pub struct Agent<'a> {
     seen_before: Option<Print>,
     /// How many steps in a row acted on the screen and changed nothing.
     idle_steps: u32,
+    /// The user's lists of sites and apps, and this task's answers.
+    lists: Lists,
+    /// Whether the user has been told that the desktop cannot say which
+    /// app an action goes to.
+    told_no_apps: bool,
 }
 
 /// How far the pointer has to be from where it was last known to be for
@@ -228,6 +236,57 @@ fn image_bytes(turns: &[Turn], keep_images: Option<usize>) -> u64 {
         .sum()
 }
 
+/// What an action would use that the user's lists do not cover, and that
+/// the user is asked about before it runs.
+#[derive(Debug, Default)]
+struct Beyond {
+    /// A web site that is on neither list.
+    site: Option<String>,
+    /// An app, and a use of it that its place on the list does not cover.
+    app: Option<OffApp>,
+}
+
+/// Whether a window with this owner belongs to macOS itself or to ClawDive:
+/// the Dock, the menu bar, the notification centre, ClawDive's own panels.
+/// The list of apps is about apps, and these are not asked about.
+fn is_part_of_the_system(owner: &str) -> bool {
+    const SYSTEM: &[&str] = &[
+        "dock",
+        "window server",
+        "windowserver",
+        "systemuiserver",
+        "control center",
+        "control centre",
+        "kontrollzentrum",
+        "notification center",
+        "notification centre",
+        "notificationcenter",
+        "mitteilungszentrale",
+        "spotlight",
+        "loginwindow",
+        "textinputmenuagent",
+        "clawdive",
+    ];
+    SYSTEM.contains(&apps::plain(owner).as_str())
+}
+
+/// Whether a key press takes a browser away from the page it shows: back,
+/// close the tab, a new tab or window, the address bar, another tab.
+fn leaves_the_page(action: &Action) -> bool {
+    use clawdive_core::keys::{Key, KeyCombo, NamedKey};
+    let Action::Key { keys } = action else { return false };
+    let Ok(combo) = KeyCombo::parse(keys) else { return false };
+    let m = combo.modifiers;
+    if m.alt || m.function {
+        return false;
+    }
+    match combo.key {
+        Key::Char('[' | 'w' | 't' | 'l' | 'n' | '1'..='9') => m.cmd && !m.ctrl,
+        Key::Named(NamedKey::Tab) => m.ctrl && !m.cmd,
+        _ => false,
+    }
+}
+
 impl<'a> Agent<'a> {
     /// An agent ready to run a task.
     pub fn new(
@@ -247,6 +306,13 @@ impl<'a> Agent<'a> {
             })
             .expect("the built-in patterns are valid");
         desktop.keep_out(guard.private_apps());
+        // Lists that cannot be read keep the agent to nothing at all. They
+        // were checked with the rest of the configuration, so this is for
+        // a caller that skipped that.
+        let mut lists = Lists::from_config(config).unwrap_or_else(|_| Lists::closed());
+        if ConfirmMode::from(config.agent.confirm) == ConfirmMode::Never {
+            lists.nobody_is_asked();
+        }
         Agent {
             model,
             desktop,
@@ -264,6 +330,8 @@ impl<'a> Agent<'a> {
             seen: None,
             seen_before: None,
             idle_steps: 0,
+            lists,
+            told_no_apps: false,
         }
     }
 
@@ -303,15 +371,31 @@ impl<'a> Agent<'a> {
         // What must not leave this machine is found before the image is
         // prepared for the model, and painted over in it.
         let mut guarded = Guarded::default();
+        let mut windows: Option<Vec<Window>> = None;
         if self.guard.wants_windows() {
-            let windows = self.desktop.windows().ok_or_else(|| {
+            let list = self.desktop.windows().ok_or_else(|| {
                 anyhow!(
                     "this desktop cannot say where the windows of your private apps are, so no \
                      screenshot is sent. Set private_apps = [] under [privacy] to do without that \
                      protection"
                 )
             })?;
-            self.guard.windows(&windows, look.raw.screen, &mut guarded);
+            self.guard.windows(&list, look.raw.screen, &mut guarded);
+            windows = Some(list);
+        }
+        // A page of a site the user's lists keep the agent off does not
+        // leave this machine either, however the browser got there: its
+        // window is blanked, or the whole screen where the desktop cannot
+        // say where that window is.
+        if self.lists.sites_matter() {
+            let place = self.desktop.page_address().and_then(|address| sites::place(&address));
+            if let Some(place) = place.filter(|place| matches!(self.lists.site(place), Ruling::Refuse(_))) {
+                let whole = Area { x: 0, y: 0, w: look.raw.screen.w, h: look.raw.screen.h };
+                let windows = windows.or_else(|| self.desktop.windows());
+                let front = windows.as_ref().and_then(|list| list.iter().find(|window| window.ordinary));
+                guarded.blank.push(front.and_then(|window| window.area.within(whole)).unwrap_or(whole));
+                guarded.page = Some(place.site());
+            }
         }
         if self.guard.wants_text() {
             // A desktop that cannot read text sends the screenshot unread.
@@ -363,6 +447,163 @@ impl<'a> Agent<'a> {
         match self.guarded.note_for_model() {
             Some(note) => format!("{lead} {note}"),
             None => lead.to_string(),
+        }
+    }
+
+    /// Checks an action of the screen stage against the user's lists of
+    /// apps and sites.
+    ///
+    /// `Err` is the objection, in words for the model: the lists keep the
+    /// agent out, and the user is not asked. `Ok` carries what the user is
+    /// to be asked about before the action runs, if anything.
+    ///
+    /// An app is found from the window an action goes to: the one under
+    /// the pointer, or the one in front for the keyboard. A site is found
+    /// from an address the action types, and from the page the browser in
+    /// front shows, where the desktop can read that.
+    fn listed(&mut self, action: &Action, frame: &Frame) -> Result<Beyond, String> {
+        let mut beyond = Beyond::default();
+        let Some(needs) = apps::needed(action) else { return Ok(beyond) };
+        let (apps_matter, sites_matter) = (self.lists.apps_matter(), self.lists.sites_matter());
+        if !apps_matter && !sites_matter {
+            return Ok(beyond);
+        }
+        let windows = self.desktop.windows();
+        let front = windows.as_ref().and_then(|list| list.iter().find(|window| window.ordinary)).cloned();
+        let points: Vec<ScreenPoint> = match action {
+            Action::Click { at, .. } | Action::Move { at } | Action::Scroll { at, .. } => {
+                vec![frame.to_screen(*at)]
+            }
+            Action::Drag { from, to } => vec![frame.to_screen(*from), frame.to_screen(*to)],
+            _ => Vec::new(),
+        };
+
+        if apps_matter {
+            // Each app the action goes to, with the right it needs there.
+            let mut targets: Vec<Option<(String, Right)>> = Vec::new();
+            match (action, &windows) {
+                (Action::OpenApp { app }, _) => targets.push(Some((app.clone(), needs))),
+                (_, None) => targets.push(None),
+                (_, Some(list)) if points.is_empty() => {
+                    if let Some(front) = &front {
+                        targets.push(Some((front.app.clone(), needs)));
+                    }
+                }
+                (_, Some(list)) => {
+                    // The window a point belongs to is the frontmost
+                    // ordinary one there, or a menu or pop-up of the app in
+                    // front. Other windows that are not ordinary ones are
+                    // looked through: the Dock, the menu bar, and overlays
+                    // that cover the screen without showing anything.
+                    let front_app = front.as_ref().map(|window| apps::plain(&window.app));
+                    for point in &points {
+                        let belongs = |window: &&Window| {
+                            window.area.contains(*point)
+                                && (window.ordinary
+                                    || front_app.as_deref() == Some(apps::plain(&window.app).as_str()))
+                        };
+                        if let Some(window) = list.iter().find(belongs) {
+                            // A menu or a pop-up holds commands: choosing
+                            // one is more than looking.
+                            let needs = if window.ordinary { needs } else { Right::Full };
+                            targets.push(Some((window.app.clone(), needs)));
+                        }
+                    }
+                }
+            }
+            for target in targets {
+                let Some((app, needs)) = target else {
+                    if self.lists.apps_restrict() {
+                        return Err("ClawDive could not check which app this goes to, so it was not done: \
+                                    the user's list of apps cannot be applied on this desktop."
+                            .to_string());
+                    }
+                    if !self.told_no_apps {
+                        self.told_no_apps = true;
+                        self.ui.report(&Report::Info(
+                            "this desktop cannot say which app an action goes to, so apps are not asked about"
+                                .into(),
+                        ));
+                    }
+                    continue;
+                };
+                if is_part_of_the_system(&app) {
+                    continue;
+                }
+                match self.lists.app(&app, needs) {
+                    Ruling::Free => {}
+                    Ruling::Refuse(why) => return Err(why),
+                    Ruling::Ask(asked) => {
+                        // The greater need is the one put to the user.
+                        if beyond.app.as_ref().is_none_or(|known| asked.needs > known.needs) {
+                            beyond.app = Some(asked);
+                        }
+                    }
+                }
+            }
+        }
+
+        if sites_matter {
+            let front_app =
+                front.as_ref().map(|window| window.app.clone()).or_else(|| self.desktop.frontmost());
+            let in_browser = front_app.as_deref().is_some_and(is_browser);
+            // What takes the browser somewhere else is not an action on
+            // the page it shows now.
+            let mut leaving = matches!(action, Action::OpenApp { .. }) || leaves_the_page(action);
+            if let Action::Type { text } = action {
+                if let Some(place) = sites::typed_place(text, in_browser) {
+                    leaving = true;
+                    match self.lists.site(&place) {
+                        Ruling::Free => {}
+                        Ruling::Refuse(why) => return Err(why),
+                        Ruling::Ask(site) => beyond.site = Some(site),
+                    }
+                }
+            }
+            // The pointer somewhere else than in the front window is not
+            // on the page either.
+            let on_page = match (&front, points.is_empty()) {
+                (Some(front), false) => points.iter().any(|point| front.area.contains(*point)),
+                _ => true,
+            };
+            if !leaving && on_page {
+                let place = self.desktop.page_address().and_then(|address| sites::place(&address));
+                if let Some(place) = place {
+                    match self.lists.site(&place) {
+                        Ruling::Free => {}
+                        Ruling::Refuse(why) => {
+                            return Err(format!(
+                                "The browser in front shows a page of {}, and nothing is done on it. {why} \
+                                 Leave the page with the keyboard: cmd+[ goes back, cmd+w closes the tab, \
+                                 and cmd+l followed by an address and Return loads another page.",
+                                place.site()
+                            ))
+                        }
+                        Ruling::Ask(site) => beyond.site = Some(site),
+                    }
+                }
+            }
+        }
+        Ok(beyond)
+    }
+
+    /// Keeps the user's answer to a prompt that named a site or an app, for
+    /// the rest of the task. A yes covers what the prompt named. A no is
+    /// kept only where the lists were the reason for asking: a no to an
+    /// action that was asked about for what it does says nothing about
+    /// where it was to be done.
+    fn remember(&mut self, beyond: &Beyond, reason: Reason, yes: bool) {
+        if !yes && !matches!(reason, Reason::Site | Reason::App) {
+            return;
+        }
+        if let Some(app) = &beyond.app {
+            self.lists.answered_app(app, yes);
+        }
+        // A no that was about the app says nothing about the site.
+        if let Some(site) = &beyond.site {
+            if yes || reason == Reason::Site {
+                self.lists.answered_site(site, yes);
+            }
         }
     }
 
@@ -911,22 +1152,57 @@ impl<'a> Agent<'a> {
                             stopped = Some("an earlier action in this call failed");
                             break;
                         }
+                        // A tool that loads a web address is held to the
+                        // user's list of sites: a blocked site is refused
+                        // unasked, one on neither list is put to the user.
+                        let mut beyond = Beyond::default();
+                        let place =
+                            runner.web_address(program, args).and_then(|address| sites::place(&address));
+                        match place.map(|place| self.lists.site(&place)) {
+                            None | Some(Ruling::Free) => {}
+                            Some(Ruling::Ask(site)) => beyond.site = Some(site),
+                            Some(Ruling::Refuse(why)) => {
+                                self.ui.report(&Report::Result {
+                                    ok: false,
+                                    text: "not done: your list of sites does not allow it".into(),
+                                });
+                                self.trace(&format!("{number}\tnot allowed: {}", step.action.describe()));
+                                tried.push(format!(
+                                    "{}: the user's list of sites forbids it",
+                                    step.action.describe()
+                                ));
+                                results.push(ActionResult::failed(why));
+                                stopped = Some("an earlier action in this call failed");
+                                break;
+                            }
+                        }
                         // The gate, as for every action. The user's own mark
                         // on this command is the only thing that spares it
                         // the question.
                         let marked_safe = runner.is_safe(program, args);
+                        let facts =
+                            Facts { unlisted_site: beyond.site.is_some(), ..Facts::command(marked_safe) };
+                        let mut asked_step = step.clone();
+                        asked_step.off_site = beyond.site.clone();
                         let ui = &mut *self.ui;
                         let mut asked = false;
+                        let mut answered: Option<(Reason, bool)> = None;
                         let mut user_time = Duration::ZERO;
-                        let authorization =
-                            authorize_in(mode, step.clone(), Facts::command(marked_safe), |step, reason| {
-                                asked = true;
-                                let prompted = Instant::now();
-                                let answer = ui.confirm(step, reason);
-                                user_time += prompted.elapsed();
-                                answer
-                            });
+                        let authorization = authorize_in(mode, asked_step, facts, |step, reason| {
+                            asked = true;
+                            let prompted = Instant::now();
+                            let answer = ui.confirm(step, reason);
+                            user_time += prompted.elapsed();
+                            answered = Some((reason, answer));
+                            answer
+                        });
                         self.timings.user += user_time;
+                        if let Some((reason, yes)) = answered {
+                            self.remember(&beyond, reason, yes);
+                        }
+                        // The answers so far decide which redirects the
+                        // request may follow.
+                        runner.use_lists(&self.lists);
                         let approved = match authorization {
                             Authorization::Declined(_) => {
                                 self.ui.report(&Report::Result {
@@ -1382,12 +1658,32 @@ impl<'a> Agent<'a> {
                             break;
                         }
 
+                        // The user's lists of apps and sites. What they
+                        // keep the agent out of is refused here, and the
+                        // user is not asked; what they do not cover goes to
+                        // the gate with the question.
+                        let beyond = match self.listed(&step.action, &frame) {
+                            Ok(beyond) => beyond,
+                            Err(objection) => {
+                                self.ui.report(&Report::Result {
+                                    ok: false,
+                                    text: "not done: your lists of sites and apps do not allow it".into(),
+                                });
+                                self.trace(&format!("{number}\tnot allowed: {}", step.action.describe()));
+                                results.push(ActionResult::failed(objection));
+                                stopped = Some("an earlier action in this call failed");
+                                break;
+                            }
+                        };
+
                         // What the desktop says a click lands on. A button
                         // or link whose label says that it sends, pays,
                         // deletes or publishes is asked about, whatever the
                         // model said. With confirmation off nobody is asked,
                         // so nothing is looked up.
                         let mut asked_step = step.clone();
+                        asked_step.off_site = beyond.site.clone();
+                        asked_step.off_app = beyond.app.clone();
                         let mut facts = Facts::default();
                         if let Action::Click { at, .. } = &step.action {
                             if mode != ConfirmMode::Never && self.config.agent.label_check {
@@ -1405,11 +1701,15 @@ impl<'a> Agent<'a> {
                             }
                         }
 
+                        facts.unlisted_site = beyond.site.is_some();
+                        facts.unlisted_app = beyond.app.is_some();
+
                         // Every action of a batch passes the gate on its own.
                         let desktop = &mut *self.desktop;
                         let ui = &mut *self.ui;
                         let mut front: Option<String> = None;
                         let mut asked = false;
+                        let mut answered: Option<(Reason, bool)> = None;
                         let mut user_time = Duration::ZERO;
                         let authorization = authorize_in(mode, asked_step, facts, |step, reason| {
                             asked = true;
@@ -1417,6 +1717,7 @@ impl<'a> Agent<'a> {
                             let prompted = Instant::now();
                             let answer = ui.confirm(step, reason);
                             user_time += prompted.elapsed();
+                            answered = Some((reason, answer));
                             answer
                         });
                         self.timings.user += user_time;
@@ -1425,6 +1726,9 @@ impl<'a> Agent<'a> {
                             // keyboard. That is not a takeover.
                             last_pointer = None;
                             self.desktop.user_input_seen();
+                        }
+                        if let Some((reason, yes)) = answered {
+                            self.remember(&beyond, reason, yes);
                         }
 
                         match authorization {

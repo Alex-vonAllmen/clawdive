@@ -1,7 +1,7 @@
 //! Configuration: defaults, presets, the config file and overrides.
 
 use crate::llm::pricing::Pricing;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clawdive_core::geometry::CoordSpace;
 use clawdive_core::policy::ConfirmMode;
 use serde::{Deserialize, Serialize};
@@ -627,6 +627,77 @@ impl Default for PrivacyConfig {
     }
 }
 
+/// What happens with a web site or an app that is on none of the user's
+/// lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unlisted {
+    /// The user is asked, once per task.
+    #[default]
+    Ask,
+    /// It is used like a listed one.
+    Allow,
+    /// It is not used, and the user is not asked.
+    Block,
+}
+
+/// Which web sites the agent may use.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SitesConfig {
+    /// What happens with a site that is on neither list.
+    pub unlisted: Unlisted,
+    /// Sites used without a question. An entry is a host, which stands for
+    /// its subdomains too, optionally followed by the start of a path.
+    pub allow: Vec<String>,
+    /// Sites never used. Written like `allow`.
+    pub block: Vec<String>,
+}
+
+impl SitesConfig {
+    /// The two lists, ready for matching.
+    pub fn rules(&self) -> Result<clawdive_core::sites::Rules> {
+        clawdive_core::sites::Rules::new(&self.allow, &self.block)
+            .map_err(|problem| anyhow!("[sites]: {problem}"))
+    }
+}
+
+/// Which apps the agent may use, and for what.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AppsConfig {
+    /// What happens with an app that is on none of the lists.
+    pub unlisted: Unlisted,
+    /// Apps the agent may use for everything, typing and changing included.
+    /// By name, as the app is called in the Dock.
+    pub full: Vec<String>,
+    /// Apps the agent may look around in: click, scroll, find and copy,
+    /// but not type or change. Anything more is asked about.
+    pub read: Vec<String>,
+    /// Apps the agent never uses. Unlike a private app, such an app stays
+    /// visible in screenshots.
+    pub never: Vec<String>,
+}
+
+impl AppsConfig {
+    /// The lists, ready for matching. An app named under both `full` and
+    /// `read` has the lesser right.
+    pub fn rules(&self) -> clawdive_core::apps::Rules {
+        use clawdive_core::apps::Right;
+        let mut allow: Vec<(String, Right)> =
+            self.read.iter().map(|app| (app.clone(), Right::Read)).collect();
+        allow.extend(self.full.iter().map(|app| (app.clone(), Right::Full)));
+        clawdive_core::apps::Rules::new(&allow, &self.never)
+    }
+
+    /// Whether the user has named an app the agent must keep out of or
+    /// only look at, or confined it to the listed ones. An action is then
+    /// not performed where the desktop cannot say which app it goes to.
+    pub fn restricts(&self) -> bool {
+        !self.never.is_empty() || !self.read.is_empty() || self.unlisted == Unlisted::Block
+    }
+}
+
 /// A list of strings as it is written in a TOML file.
 fn toml_list(items: &[String]) -> String {
     let quoted: Vec<String> = items.iter().map(|item| format!("{item:?}")).collect();
@@ -657,6 +728,10 @@ pub struct Config {
     pub builtins: BuiltinsConfig,
     /// What is kept on the Mac.
     pub privacy: PrivacyConfig,
+    /// Which web sites the agent may use.
+    pub sites: SitesConfig,
+    /// Which apps the agent may use, and for what.
+    pub apps: AppsConfig,
     /// Dictating a task.
     pub voice: VoiceConfig,
 }
@@ -900,6 +975,14 @@ impl Config {
                 bail!("approval.timeout_secs must be at least 1");
             }
         }
+        self.sites.rules()?;
+        for (list, apps) in
+            [("full", &self.apps.full), ("read", &self.apps.read), ("never", &self.apps.never)]
+        {
+            if apps.iter().any(|app| app.trim().is_empty()) {
+                bail!("[apps]: an entry of `{list}` is empty");
+            }
+        }
         Ok(())
     }
 
@@ -1107,11 +1190,42 @@ abandon_after_secs = 300
 # phone approval.
 agent_may_approve = false
 
+# Which web sites ClawDive may use. A site on `allow` is used without a
+# question, a site on `block` never, and you are not asked about it. An
+# entry is a host, which stands for its subdomains too, and may go on with
+# the start of a path: "wikipedia.org", "github.com/rust-lang". Where both
+# lists match, the more specific entry decides.
+#
+# `unlisted` says what happens with every other site: "ask" asks you once
+# per task (in the Mac app the prompt has a button that puts the site on the
+# list for good), "allow" uses it, "block" keeps ClawDive to the listed
+# sites. With confirm = "never" nobody is asked, so "ask" then allows.
+#
+# This covers the fetch and download tools, addresses ClawDive types, and,
+# in the Mac app, the page a browser shows: on a blocked page ClawDive does
+# nothing, and the page is blanked in the screenshot. See
+# docs/sites-and-apps.md for what it cannot see.
+[sites]
+unlisted = "ask"
+allow = []
+block = []
+
+# Which apps ClawDive may use, by name as in the Dock. `full`: everything.
+# `read`: look around (click, scroll, find, copy), but typing and changing
+# are asked about. `never`: not used at all, and you are not asked.
+# `unlisted` is for every other app, as under [sites].
+[apps]
+unlisted = "ask"
+full = []
+read = []
+never = []
+
 # Tools that are built in, for the same purpose as the command-line tools
 # below: to do a task without the screen where that is possible.
 #   fetch        reads a public web page or file as text. It only reads, as
-#                loading an address in a browser does, and never asks. It
-#                does not reach this Mac or your local network.
+#                loading an address in a browser does, and asks only for a
+#                site that [sites] says to ask about. It does not reach
+#                this Mac or your local network.
 #   download     saves a web address as a file in your Downloads folder,
 #                never over an existing file. Asks unless download_asks = false.
 #   applescript  runs a script through macOS's osascript. Always asks: a

@@ -25,6 +25,7 @@
 //! is asked about unless the user said otherwise; a script always is.
 
 use crate::config::{BuiltinsConfig, ToolConfig};
+use crate::lists::{Lists, Ruling};
 use crate::web;
 use anyhow::{anyhow, bail, Context, Result};
 use clawdive_core::action::Action;
@@ -146,6 +147,31 @@ pub trait CommandRunner {
     fn is_safe(&self, program: &str, args: &[String]) -> bool;
     /// Runs an approved command. An error means it could not be started.
     fn run(&mut self, approved: &Approved) -> Result<CommandOutput>;
+    /// The web address a command would load, if it is one of the tools
+    /// that load one. The agent checks it against the user's list of sites
+    /// before the command is put to the gate.
+    fn web_address(&self, _program: &str, _args: &[String]) -> Option<String> {
+        None
+    }
+    /// Hands the runner the user's lists of sites with this task's answers,
+    /// for the redirects a request meets on its way.
+    fn use_lists(&mut self, _lists: &Lists) {}
+}
+
+/// The address among the arguments of `fetch` or `download`: the first
+/// argument that is neither an option nor an option's value.
+fn address_arg(args: &[String]) -> Option<&String> {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--find" | "--from" | "--name" | "--as" => {
+                rest.next();
+            }
+            option if option.starts_with("--") => {}
+            _ => return Some(arg),
+        }
+    }
+    None
 }
 
 /// Whether a command only asks a tool for its own help or version: at most
@@ -227,6 +253,9 @@ pub struct ToolBox {
     /// Lets the web tools reach this machine. For tests, which serve their
     /// pages from it; never set from the configuration.
     pub web_reaches_this_machine: bool,
+    /// The user's lists of sites, with the answers of the task that is
+    /// running. A redirect is followed only to a site they leave free.
+    lists: Lists,
 }
 
 impl ToolBox {
@@ -291,7 +320,8 @@ impl ToolBox {
                 "fetch",
                 Builtin::Fetch,
                 "Built in. Reads a public web page or file and prints it as text, with no browser and no \
-                 screenshot. It only reads, and the user is never asked.",
+                 screenshot. It only reads. The user is asked only about a site that is not on their list \
+                 of sites, once per task.",
                 "fetch URL                the page as text, each link with its address\n\
                  fetch URL --find WORDS   only the lines that contain WORDS, with their neighbours\n\
                  fetch URL --from N       the next part of a long page, starting at character N\n\
@@ -357,12 +387,26 @@ impl ToolBox {
         }
     }
 
+    /// Fetches an address the gate has let through. Where it redirects, the
+    /// user's lists decide again: a redirect is followed to a site they
+    /// leave free. To one that is blocked it is not, and to one the user
+    /// would be asked about neither, since nobody can be asked in the
+    /// middle of a request; the model is told the address and can fetch it
+    /// itself, which puts the question.
     fn get(&self, address: &str, limit: usize) -> Result<web::Fetched> {
-        if self.web_reaches_this_machine {
-            web::get_unchecked(address, limit, WEB_TIMEOUT)
-        } else {
-            web::get(address, limit, WEB_TIMEOUT)
-        }
+        let may_follow = |to: &web::Address| -> Result<()> {
+            let Some(place) = clawdive_core::sites::place(&to.text()) else { return Ok(()) };
+            match self.lists.site(&place) {
+                Ruling::Free => Ok(()),
+                Ruling::Refuse(why) => bail!("the address redirects to {}. {why}", to.text()),
+                Ruling::Ask(site) => bail!(
+                    "the address redirects to {site}, which is not on the user's list of sites, so the \
+                     redirect was not followed. If the task needs it, fetch that address itself: {}",
+                    to.text()
+                ),
+            }
+        };
+        web::get_where(address, limit, WEB_TIMEOUT, !self.web_reaches_this_machine, &may_follow)
     }
 
     fn fetch(&self, args: &[String]) -> Result<String> {
@@ -696,6 +740,17 @@ impl CommandRunner for ToolBox {
         }
     }
 
+    fn web_address(&self, program: &str, args: &[String]) -> Option<String> {
+        match self.tool(program)?.builtin? {
+            Builtin::Fetch | Builtin::Download => address_arg(args).cloned(),
+            Builtin::AppleScript => None,
+        }
+    }
+
+    fn use_lists(&mut self, lists: &Lists) {
+        self.lists = lists.clone();
+    }
+
     fn run(&mut self, approved: &Approved) -> Result<CommandOutput> {
         let Action::Run { program, args } = approved.action() else {
             bail!("not a command");
@@ -733,7 +788,14 @@ mod tests {
     fn approved(program: &str, args: &[&str]) -> Approved {
         let action =
             Action::Run { program: program.into(), args: args.iter().map(|s| s.to_string()).collect() };
-        let step = Step { action, declared_consequential: false, note: None, lands_on: None };
+        let step = Step {
+            action,
+            declared_consequential: false,
+            note: None,
+            lands_on: None,
+            off_site: None,
+            off_app: None,
+        };
         match authorize_in(ConfirmMode::Risky, step, Facts::command(false), |_, _| true) {
             Authorization::Approved(approved) => approved,
             Authorization::Declined(_) => panic!("the test said yes"),

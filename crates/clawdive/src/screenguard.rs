@@ -44,6 +44,9 @@ pub struct Guarded {
     pub front: Option<String>,
     /// What kind of secret was found in text on the screen, and how often.
     pub secrets: BTreeMap<String, usize>,
+    /// The site of the web page in the front window, if the user's lists
+    /// keep the agent off it. Its window is part of `blank`.
+    pub page: Option<String>,
 }
 
 /// The parts of `area` that `cover` leaves visible: up to four rectangles.
@@ -179,6 +182,9 @@ impl Guarded {
         if !apps.is_empty() {
             parts.push(format!("the windows of {}", apps.join(", ")));
         }
+        if let Some(site) = &self.page {
+            parts.push(format!("the page of {site}"));
+        }
         for (label, count) in &self.secrets {
             parts.push(if *count == 1 { format!("1 {label}") } else { format!("{count} × {label}") });
         }
@@ -194,6 +200,13 @@ impl Guarded {
                 "the windows of {}, which the user keeps private (you cannot click into them, type into \
                  them or open them; work in another app)",
                 apps.join(", ")
+            ));
+        }
+        if let Some(site) = &self.page {
+            parts.push(format!(
+                "the browser window in front, which shows a page of {site}, a site you may not use (leave \
+                 it with the keyboard: cmd+[ goes back, cmd+w closes the tab, and cmd+l followed by an \
+                 address and Return loads another page)"
             ));
         }
         if !self.secrets.is_empty() {

@@ -43,6 +43,12 @@ pub struct MockDesktop {
     /// Frontmost applications to report first, one per query, before
     /// falling back to `front`. Lets a test move focus mid-run.
     pub front_script: VecDeque<Option<String>>,
+    /// The address of the web page in the front window. `None` makes this
+    /// a desktop that cannot tell, or one with no browser in front.
+    pub page: Option<String>,
+    /// Addresses to report first, one per query, before falling back to
+    /// `page`. Lets a test load another page mid-run.
+    pub page_script: VecDeque<Option<String>>,
     /// The controls on the screen: left, top, width and height in screen
     /// points, and what the desktop says is there.
     pub controls: Vec<(Block, Control)>,
@@ -124,6 +130,8 @@ impl MockDesktop {
             missing_apps: Vec::new(),
             front: None,
             front_script: VecDeque::new(),
+            page: None,
+            page_script: VecDeque::new(),
             controls: Vec::new(),
             inspected: Vec::new(),
             windows: Some(Vec::new()),
@@ -287,6 +295,10 @@ impl Desktop for MockDesktop {
 
     fn frontmost(&mut self) -> Option<String> {
         self.front_script.pop_front().unwrap_or_else(|| self.front.clone())
+    }
+
+    fn page_address(&mut self) -> Option<String> {
+        self.page_script.pop_front().unwrap_or_else(|| self.page.clone())
     }
 
     fn activate(&mut self, id: &str) {

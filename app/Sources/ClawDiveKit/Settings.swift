@@ -179,6 +179,18 @@ public struct SettingsSnapshot: Equatable {
     /// Black out text on the screen that looks like a secret.
     public var redactScreen = true
 
+    /// Web sites used without a question, sites never used, and what
+    /// happens with every other site: "ask", "allow" or "block".
+    public var sitesAllow: [String] = []
+    public var sitesBlock: [String] = []
+    public var sitesUnlisted = "ask"
+    /// Apps used for everything, apps only looked around in, apps never
+    /// used, and what happens with every other app.
+    public var appsFull: [String] = []
+    public var appsRead: [String] = []
+    public var appsNever: [String] = []
+    public var appsUnlisted = "ask"
+
     /// What turns a spoken task into text: "apple" or "model".
     public var voiceEngine = "apple"
     /// The language spoken, as a locale; empty for the Mac's own.
@@ -267,6 +279,16 @@ public struct SettingsSnapshot: Equatable {
         privateApps = privacy["private_apps"] as? [String] ?? []
         redactScreen = (privacy["redact_screen"] as? NSNumber)?.boolValue ?? redactScreen
 
+        let sites = section("sites")
+        sitesAllow = sites["allow"] as? [String] ?? []
+        sitesBlock = sites["block"] as? [String] ?? []
+        sitesUnlisted = text(sites, "unlisted", sitesUnlisted)
+        let apps = section("apps")
+        appsFull = apps["full"] as? [String] ?? []
+        appsRead = apps["read"] as? [String] ?? []
+        appsNever = apps["never"] as? [String] ?? []
+        appsUnlisted = text(apps, "unlisted", appsUnlisted)
+
         let voice = section("voice")
         voiceEngine = text(voice, "engine", voiceEngine)
         voiceLanguage = text(voice, "language")
@@ -331,6 +353,13 @@ public struct SettingsSnapshot: Equatable {
         if patterns != old.patterns { set["privacy.patterns"] = patterns }
         if privateApps != old.privateApps { set["privacy.private_apps"] = privateApps }
         if redactScreen != old.redactScreen { set["privacy.redact_screen"] = redactScreen }
+        if sitesAllow != old.sitesAllow { set["sites.allow"] = sitesAllow }
+        if sitesBlock != old.sitesBlock { set["sites.block"] = sitesBlock }
+        if sitesUnlisted != old.sitesUnlisted { set["sites.unlisted"] = sitesUnlisted }
+        if appsFull != old.appsFull { set["apps.full"] = appsFull }
+        if appsRead != old.appsRead { set["apps.read"] = appsRead }
+        if appsNever != old.appsNever { set["apps.never"] = appsNever }
+        if appsUnlisted != old.appsUnlisted { set["apps.unlisted"] = appsUnlisted }
         // The voice model before the choice to use it, which needs it. A
         // half-filled one is left out, and the engine then says what is missing.
         let voiceModelChanged = voiceServer != old.voiceServer || voiceModel != old.voiceModel

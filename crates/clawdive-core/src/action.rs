@@ -6,6 +6,7 @@
 //! stay in the model's own coordinate space here; [`crate::geometry`] maps
 //! them to the screen.
 
+use crate::apps::Right;
 use serde_json::Value;
 use std::fmt;
 
@@ -246,6 +247,23 @@ pub struct Step {
     /// for the approval prompt. Filled in by the agent from the desktop's
     /// answer, never from the model's reply.
     pub lands_on: Option<String>,
+    /// The web site the step would use, if the user's lists of sites do not
+    /// cover it, for the approval prompt. Filled in by the agent.
+    pub off_site: Option<String>,
+    /// The app the step would be done in, if the user's list of apps does
+    /// not cover that use, for the approval prompt. Filled in by the agent.
+    pub off_app: Option<OffApp>,
+}
+
+/// An app, and a use of it that the user's list does not cover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffApp {
+    /// The app's name.
+    pub name: String,
+    /// The right the step needs there.
+    pub needs: Right,
+    /// The right the user's list gives the app. `None` if it is not listed.
+    pub listed: Option<Right>,
 }
 
 /// Splits typed text that ends in a line break into the text before it.
@@ -299,10 +317,27 @@ impl Step {
     }
 
     fn with_target(&self, action: String) -> String {
-        match &self.lands_on {
+        let mut text = match &self.lands_on {
             Some(target) => format!("{action}, on {target}"),
             None => action,
+        };
+        if let Some(app) = &self.off_app {
+            // An action that opens the app has named it already.
+            if !matches!(self.action, Action::OpenApp { .. }) {
+                text.push_str(&format!(", in {}", app.name));
+            }
+            text.push_str(match app.listed {
+                Some(Right::Read) => ", which your list of apps allows for reading only",
+                // Listed for everything, nothing goes beyond it; said for
+                // completeness.
+                Some(Right::Full) => ", which is on your list of apps",
+                None => ", which is not on your list of apps",
+            });
         }
+        if let Some(site) = &self.off_site {
+            text.push_str(&format!(", at {site}, which is not on your list of sites"));
+        }
+        text
     }
 
     /// Parses what a model sends in one call: either `{"actions": [...]}`
@@ -437,7 +472,7 @@ impl Step {
             _ => None,
         };
 
-        Ok(Step { action, declared_consequential, note, lands_on: None })
+        Ok(Step { action, declared_consequential, note, lands_on: None, off_site: None, off_app: None })
     }
 }
 

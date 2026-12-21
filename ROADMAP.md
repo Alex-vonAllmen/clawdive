@@ -352,6 +352,15 @@ An allowlist and a blocklist for URLs and browsers.
 
 Where it meets what exists: today nothing knows which address a page has. A single web address typed with Return is let through unasked (see Safety), which this policy would replace with a decision per address. It needs a dependable way to read the browser's current address and to see a navigation before it happens, which a click on a link is not.
 
+**Status: built, not yet run on a real Mac.** `[sites]` has an allow list, a block list and a setting for the rest, which asks by default. It is applied to `fetch` and `download` with their redirects, to addresses the agent types, and, in the Mac app, to the page the browser in front shows: the app reads its address through the accessibility interface. A blocked page is blacked out in the screenshot and nothing is done on it; a page on neither list is asked about at the first action on it. Prompts have an Always Allow button. [docs/sites-and-apps.md](docs/sites-and-apps.md) has the details.
+
+Still open from the idea:
+
+- A navigation is not seen before it happens. A link is clicked, and the page is judged once it is there. For a blocked site that means the page loads in the browser though the model never sees it; for an unlisted one the model sees it once before the question. Seeing it earlier needs the link's target, which the label check could read where the browser gives it.
+- Browsers on the list. Which browser may be used is a matter of the list of apps; a list of sites per browser is not built.
+- Reading the address is untried on every browser. Safari and the Chromium browsers are expected to give it as the window's document, Firefox through its web area.
+- The terminal has no check of the browser's page.
+
 ### 2. Application allowlist and prohibition list, with rights per use
 
 An allowlist and a prohibition list for applications, with separate rights per app, not only yes or no.
@@ -364,6 +373,14 @@ An allowlist and a prohibition list for applications, with separate rights per a
 Open, to refine later: how rights are modelled (per verb, per class of capability), and what a use means for an app such as Bear (opening a note is allowed; deleting one is not).
 
 Where it meets what exists: `private_apps` is a prohibition list already, enforced on clicks, typing and opening. The command-line tools have the other half in small: a list of tools, and per tool the commands that run unasked. The label check gives a first handle on "use" for a click (a button labelled Delete). Nothing yet knows which app an action is in for the purpose of allowing it.
+
+**Status: a first version is built, not yet run on a real Mac.** `[apps]` lists apps for everything (`full`), for looking around (`read`) and not at all (`never`), with a setting for the rest that asks by default. The app is found from the window under the pointer, or in front for the keyboard. Rights are modelled by class of action, two classes for now: looking (clicks, scrolling, keys that move about, find, copy, switching) and everything else (typing, pasting, saving, dragging, menus). A use beyond an app's right is asked about, once per task.
+
+Still open from the idea:
+
+- Rights finer than two classes. "Opening a note is allowed, deleting one is not" needs to know what a click does, and a click is counted as looking. The label check catches a button that says Delete; a per-app list of words, or of menu commands, would be the next step.
+- `read` is not read-only: a click on a checkbox changes something.
+- Rights per use from the task itself ("for this task Bear may be edited") are answers to the prompt, not something the task can carry.
 
 ### 3. A tamper-evident approval log
 

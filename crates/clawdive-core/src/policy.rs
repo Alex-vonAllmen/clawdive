@@ -49,6 +49,11 @@ pub enum Reason {
     /// A click on a button or link whose label says that it sends, pays,
     /// deletes or publishes.
     Control,
+    /// The action uses a web site that is on neither of the user's lists.
+    Site,
+    /// The action uses an app in a way the user's list of apps does not
+    /// cover.
+    App,
 }
 
 impl fmt::Display for Reason {
@@ -63,6 +68,8 @@ impl fmt::Display for Reason {
             Reason::EveryAction => "confirmation is required for every action",
             Reason::Command => "commands are asked about unless you marked them as safe",
             Reason::Control => "the button or link under the pointer sends, pays, deletes or publishes",
+            Reason::Site => "this web site is not on your list of sites",
+            Reason::App => "your list of apps does not cover this use of the app",
         })
     }
 }
@@ -120,6 +127,12 @@ pub struct Facts {
     /// For a click: the desktop says the control under the pointer is one
     /// that sends, pays, deletes or publishes (see [`crate::control`]).
     pub on_consequential_control: bool,
+    /// For any action: it would use a web site that is on neither of the
+    /// user's lists, and the user wants to be asked about those.
+    pub unlisted_site: bool,
+    /// For any action: it would use an app in a way the user's list of apps
+    /// does not cover, and the user wants to be asked about that.
+    pub unlisted_app: bool,
 }
 
 impl Facts {
@@ -168,14 +181,31 @@ pub fn command_risk(declared: bool, marked_safe: bool) -> Risk {
     }
 }
 
+/// What the user's lists add to a risk: an action that is otherwise
+/// routine is consequential when it would use an app or a site that the
+/// lists do not cover. One that is consequential already keeps its reason;
+/// it is asked about either way.
+pub fn listed_risk(risk: Risk, unlisted_site: bool, unlisted_app: bool) -> Risk {
+    match risk {
+        Risk::Routine if unlisted_app => Risk::Consequential(Reason::App),
+        Risk::Routine if unlisted_site => Risk::Consequential(Reason::Site),
+        risk => risk,
+    }
+}
+
 /// Classifies a step, given what is known about it from outside the
 /// model. `marked_safe` matters only for commands, and
-/// `on_consequential_control` only for clicks.
+/// `on_consequential_control` only for clicks; `unlisted_site` and
+/// `unlisted_app` count for every action.
 ///
 /// A command is consequential unless the user said otherwise: it can do
 /// anything the program can, and nothing in its words tells a harmless one
 /// from a harmful one. The model's own declaration still counts on top.
 pub fn classify_in(step: &Step, facts: Facts) -> Risk {
+    listed_risk(classify_by_action(step, facts), facts.unlisted_site, facts.unlisted_app)
+}
+
+fn classify_by_action(step: &Step, facts: Facts) -> Risk {
     if let Action::Run { .. } = step.action {
         return command_risk(step.declared_consequential, facts.marked_safe);
     }
@@ -343,7 +373,14 @@ mod tests {
     use std::cell::Cell;
 
     fn step(action: Action, declared: bool) -> Step {
-        Step { action, declared_consequential: declared, note: None, lands_on: None }
+        Step {
+            action,
+            declared_consequential: declared,
+            note: None,
+            lands_on: None,
+            off_site: None,
+            off_app: None,
+        }
     }
 
     fn click() -> Action {
@@ -560,5 +597,66 @@ mod tests {
             panic!("must not ask")
         });
         assert!(matches!(result, Authorization::Approved(_)));
+    }
+
+    #[test]
+    fn what_the_users_lists_do_not_cover_is_asked_about() {
+        let site = Facts { unlisted_site: true, ..Facts::default() };
+        let app = Facts { unlisted_app: true, ..Facts::default() };
+        let both = Facts { unlisted_site: true, unlisted_app: true, ..Facts::default() };
+        // Whatever the action is: a click, a key, typed text, a command
+        // the user marked as safe.
+        assert_eq!(classify_in(&step(click(), false), site), Risk::Consequential(Reason::Site));
+        assert_eq!(classify_in(&step(key("down"), false), app), Risk::Consequential(Reason::App));
+        assert_eq!(classify_in(&step(typed("hello"), false), both), Risk::Consequential(Reason::App));
+        let safe = Facts { marked_safe: true, unlisted_site: true, ..Facts::default() };
+        let fetch = Action::Run { program: "fetch".into(), args: vec!["https://example.com".into()] };
+        assert_eq!(classify_in(&step(fetch.clone(), false), safe), Risk::Consequential(Reason::Site));
+        // An action asked about anyway keeps its reason.
+        assert_eq!(classify_in(&step(fetch, false), site), Risk::Consequential(Reason::Command));
+        assert_eq!(
+            classify_in(&step(key("cmd+delete"), false), site),
+            Risk::Consequential(Reason::DeleteShortcut)
+        );
+        // An address typed with Return is free only on a site the lists cover.
+        assert_eq!(
+            classify_in(&step(typed("https://example.com\n"), false), Facts::default()),
+            Risk::Routine
+        );
+        assert_eq!(
+            classify_in(&step(typed("https://example.com\n"), false), site),
+            Risk::Consequential(Reason::Site)
+        );
+
+        let asked = Cell::new(0);
+        let result = authorize_in(ConfirmMode::Risky, step(click(), false), site, |_, reason| {
+            asked.set(asked.get() + 1);
+            assert_eq!(reason, Reason::Site);
+            false
+        });
+        assert!(matches!(result, Authorization::Declined(Reason::Site)));
+        assert_eq!(asked.get(), 1);
+        // With confirmation off nobody is asked. Keeping the agent to the
+        // lists then is a matter of the setting for what is unlisted.
+        let result =
+            authorize_in(ConfirmMode::Never, step(click(), false), both, |_, _| panic!("must not ask"));
+        assert!(matches!(result, Authorization::Approved(_)));
+    }
+
+    #[test]
+    fn the_prompt_names_the_site_and_the_app() {
+        use crate::action::OffApp;
+        use crate::apps::Right;
+        let mut asked = step(typed("hello"), false);
+        asked.off_site = Some("example.com".into());
+        asked.off_app = Some(OffApp { name: "Bear".into(), needs: Right::Full, listed: Some(Right::Read) });
+        assert_eq!(
+            asked.describe(),
+            "type \"hello\", in Bear, which your list of apps allows for reading only, at example.com, \
+             which is not on your list of sites"
+        );
+        asked.off_site = None;
+        asked.off_app = Some(OffApp { name: "Notes".into(), needs: Right::Read, listed: None });
+        assert_eq!(asked.describe(), "type \"hello\", in Notes, which is not on your list of apps");
     }
 }

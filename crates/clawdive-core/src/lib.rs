@@ -9,6 +9,8 @@
 //! * [`policy`]: which actions need a human's approval, and the only way to
 //!   obtain an [`policy::Approved`] token that the platform layer will execute.
 //! * [`control`]: which buttons and links are asked about by their label.
+//! * [`apps`]: which apps the user's list covers, and what an action needs there.
+//! * [`sites`]: which web sites the user's allow and block lists cover.
 //! * [`geometry`]: screenshot sizing and model-to-screen coordinate mapping.
 //! * [`keys`]: key-combination parsing.
 //! * [`extract`]: pulling a JSON object out of free-form model text.
@@ -21,6 +23,7 @@
 #![warn(missing_docs)]
 
 pub mod action;
+pub mod apps;
 pub mod batch;
 pub mod budget;
 pub mod control;
@@ -28,6 +31,7 @@ pub mod extract;
 pub mod geometry;
 pub mod keys;
 pub mod policy;
+pub mod sites;
 
 #[cfg(kani)]
 mod proofs;

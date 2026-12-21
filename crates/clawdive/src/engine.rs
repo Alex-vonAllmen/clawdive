@@ -432,6 +432,19 @@ impl Desktop for RemoteDesktop {
         std::mem::take(&mut host.user_input)
     }
 
+    fn page_address(&mut self) -> Option<String> {
+        let mut host = self.host.borrow_mut();
+        host.drain();
+        if !host.can.iter().any(|name| name == "page") {
+            return None;
+        }
+        let reply = host.request(json!({"type": "page"}), INSPECT_TIMEOUT).ok()?;
+        if reply_error(&reply).is_some() {
+            return None;
+        }
+        reply.get("address").and_then(Value::as_str).filter(|address| !address.is_empty()).map(str::to_string)
+    }
+
     fn windows(&mut self) -> Option<Vec<Window>> {
         // A window the host describes badly makes the whole list unusable:
         // leaving it out could leave a private window unblanked.
@@ -509,12 +522,21 @@ struct RemoteUi {
 
 /// The `confirm` request sent to the host.
 fn confirm_request(step: &Step, reason: Reason) -> Value {
-    json!({
+    let mut request = json!({
         "type": "confirm",
         "action": step.describe_for_approval(crate::ui::PROMPT_TEXT_CHARS),
         "reason": reason.to_string(),
         "note": step.note,
-    })
+    });
+    // What the user's lists do not cover, so that the host can offer to
+    // put it on the list for good.
+    if let Some(site) = &step.off_site {
+        request["site"] = json!(site);
+    }
+    if let Some(app) = &step.off_app {
+        request["app"] = json!({"name": app.name, "right": app.needs.name()});
+    }
+    request
 }
 
 /// A `confirm` request the host has not answered yet.

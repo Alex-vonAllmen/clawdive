@@ -1,0 +1,513 @@
+//! The user's lists of web sites and apps, and what the user has answered
+//! about the rest during this task.
+//!
+//! The lists themselves and the matching are in [`clawdive_core::sites`]
+//! and [`clawdive_core::apps`]. This module adds what one task needs on
+//! top: the setting for what is on no list, and a memory of the user's
+//! answers, so that a site or an app is asked about once per task. A yes
+//! holds until the task ends. So does a no: what the user declined is then
+//! refused without a further question.
+
+use crate::config::{Config, Unlisted};
+use anyhow::Result;
+use clawdive_core::action::OffApp;
+use clawdive_core::apps::{self, Right};
+use clawdive_core::sites::{self, Place};
+
+/// What the lists say about one use of a site or an app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ruling<Asked> {
+    /// It may go ahead without a question.
+    Free,
+    /// The user is to be asked, about this.
+    Ask(Asked),
+    /// It must not happen. The text says why, in words for the model.
+    Refuse(String),
+}
+
+/// Browsers, by the name macOS shows for them and by bundle identifier,
+/// lower case. Text without `https://` in front is taken for an address
+/// only when it is typed into one of these.
+const BROWSERS: &[&str] = &[
+    "safari",
+    "safari technology preview",
+    "google chrome",
+    "chrome",
+    "chromium",
+    "firefox",
+    "arc",
+    "dia",
+    "microsoft edge",
+    "brave browser",
+    "opera",
+    "vivaldi",
+    "orion",
+    "duckduckgo",
+    "zen",
+    "zen browser",
+    "comet",
+    "chatgpt atlas",
+    "com.apple.safari",
+    "com.apple.safaritechnologypreview",
+    "com.google.chrome",
+    "org.chromium.chromium",
+    "org.mozilla.firefox",
+    "company.thebrowser.browser",
+    "company.thebrowser.dia",
+    "com.microsoft.edgemac",
+    "com.brave.browser",
+    "com.operasoftware.opera",
+    "com.vivaldi.vivaldi",
+    "com.kagi.kagimacos",
+    "com.duckduckgo.macos.browser",
+    "app.zen-browser.zen",
+];
+
+/// Whether `app`, a name or a bundle identifier, is a web browser.
+pub fn is_browser(app: &str) -> bool {
+    BROWSERS.contains(&apps::plain(app).as_str())
+}
+
+/// Whether `host` is `site` or one of its subdomains.
+fn within(host: &str, site: &str) -> bool {
+    host == site || host.strip_suffix(site).is_some_and(|front| front.ends_with('.'))
+}
+
+/// The lists and this task's answers.
+#[derive(Debug, Clone)]
+pub struct Lists {
+    sites: sites::Rules,
+    sites_unlisted: Unlisted,
+    apps: apps::Rules,
+    apps_unlisted: Unlisted,
+    apps_restrict: bool,
+    /// Sites the user said yes to during this task.
+    sites_yes: Vec<String>,
+    /// Sites the user said no to during this task.
+    sites_no: Vec<String>,
+    /// Apps the user said yes to during this task, with the right asked for.
+    apps_yes: Vec<(String, Right)>,
+    /// Apps the user said no to during this task, with the right asked for.
+    apps_no: Vec<(String, Right)>,
+}
+
+impl Default for Lists {
+    /// Lists that leave everything free: for callers without a
+    /// configuration.
+    fn default() -> Self {
+        Lists {
+            sites: sites::Rules::default(),
+            sites_unlisted: Unlisted::Allow,
+            apps: apps::Rules::default(),
+            apps_unlisted: Unlisted::Allow,
+            apps_restrict: false,
+            sites_yes: Vec::new(),
+            sites_no: Vec::new(),
+            apps_yes: Vec::new(),
+            apps_no: Vec::new(),
+        }
+    }
+}
+
+impl Lists {
+    /// The lists as the configuration has them, with no answers yet.
+    pub fn from_config(config: &Config) -> Result<Lists> {
+        Ok(Lists {
+            sites: config.sites.rules()?,
+            sites_unlisted: config.sites.unlisted,
+            apps: config.apps.rules(),
+            apps_unlisted: config.apps.unlisted,
+            apps_restrict: config.apps.restricts(),
+            ..Lists::default()
+        })
+    }
+
+    /// Lists that keep the agent off every site and out of every app: for
+    /// a configuration whose lists cannot be read.
+    pub fn closed() -> Lists {
+        Lists {
+            sites_unlisted: Unlisted::Block,
+            apps_unlisted: Unlisted::Block,
+            apps_restrict: true,
+            ..Lists::default()
+        }
+    }
+
+    /// For a run in which nobody is asked about anything: what would be
+    /// asked about is used. The lists themselves still hold.
+    pub fn nobody_is_asked(&mut self) {
+        if self.sites_unlisted == Unlisted::Ask {
+            self.sites_unlisted = Unlisted::Allow;
+        }
+        if self.apps_unlisted == Unlisted::Ask {
+            self.apps_unlisted = Unlisted::Allow;
+        }
+    }
+
+    /// Whether any site could be asked about or refused. When not, the
+    /// desktop is not asked which page a browser shows.
+    pub fn sites_matter(&self) -> bool {
+        !self.sites.is_empty() || self.sites_unlisted != Unlisted::Allow
+    }
+
+    /// Whether any app could be asked about or refused.
+    pub fn apps_matter(&self) -> bool {
+        !self.apps.is_empty() || self.apps_unlisted != Unlisted::Allow
+    }
+
+    /// Whether an action is to be refused where the desktop cannot say
+    /// which app it goes to: the user has named apps to keep out of or to
+    /// only look at, or confined the agent to the listed ones.
+    pub fn apps_restrict(&self) -> bool {
+        self.apps_restrict
+    }
+
+    /// What the lists say about using the site at `place`.
+    pub fn site(&self, place: &Place) -> Ruling<String> {
+        let site = place.site();
+        match self.sites.standing(place) {
+            sites::Standing::Allowed => Ruling::Free,
+            sites::Standing::Blocked => Ruling::Refuse(format!(
+                "{site} is on the user's list of blocked sites. ClawDive does not use it, and the user is \
+                 not asked. Do not try to reach its content another way, through a cache, an archive, a \
+                 proxy or a translation service. Do the task without it, or say that it cannot be done \
+                 without it."
+            )),
+            sites::Standing::Unlisted => {
+                if self.sites_no.iter().any(|no| within(&place.host, no)) {
+                    return Ruling::Refuse(format!(
+                        "The user declined the use of {site} for this task. Do not try to reach its \
+                         content another way. Go on without it."
+                    ));
+                }
+                if self.sites_yes.iter().any(|yes| within(&place.host, yes)) {
+                    return Ruling::Free;
+                }
+                match self.sites_unlisted {
+                    Unlisted::Allow => Ruling::Free,
+                    Unlisted::Ask => Ruling::Ask(site),
+                    Unlisted::Block => Ruling::Refuse(format!(
+                        "{site} is not on the user's list of sites, and only listed sites may be used. \
+                         The user is not asked. Do the task with the sites that are allowed, or say that \
+                         it needs {site}."
+                    )),
+                }
+            }
+        }
+    }
+
+    /// What the lists say about an action in `app` that needs `needs`.
+    pub fn app(&self, app: &str, needs: Right) -> Ruling<OffApp> {
+        let name = app.trim().to_string();
+        let plain = apps::plain(app);
+        let said = |answers: &[(String, Right)], fits: &dyn Fn(Right) -> bool| {
+            answers.iter().any(|(answered, right)| *answered == plain && fits(*right))
+        };
+        let listed = match self.apps.standing(app) {
+            apps::Standing::Prohibited => {
+                return Ruling::Refuse(format!(
+                    "{name} is on the user's list of apps that ClawDive never uses. The user is not asked. \
+                     Do the task without it, or say that it cannot be done without it."
+                ))
+            }
+            apps::Standing::Allowed(right) if right.covers(needs) => return Ruling::Free,
+            apps::Standing::Allowed(right) => Some(right),
+            apps::Standing::Unlisted => None,
+        };
+        // A no to looking covers changing too; a yes to changing covers looking.
+        if said(&self.apps_no, &|declined| needs.covers(declined)) {
+            return Ruling::Refuse(format!(
+                "The user declined this use of {name} for this task. Go on without it."
+            ));
+        }
+        if said(&self.apps_yes, &|granted| granted.covers(needs)) {
+            return Ruling::Free;
+        }
+        let asked = OffApp { name: name.clone(), needs, listed };
+        match (listed, self.apps_unlisted) {
+            // The user gave this app a right, and this goes beyond it:
+            // that is always theirs to decide.
+            (Some(_), _) | (None, Unlisted::Ask) => Ruling::Ask(asked),
+            (None, Unlisted::Allow) => Ruling::Free,
+            (None, Unlisted::Block) => Ruling::Refuse(format!(
+                "{name} is not on the user's list of apps, and only listed apps may be used. The user is \
+                 not asked. Do the task with the apps that are allowed, or say that it needs {name}."
+            )),
+        }
+    }
+
+    /// Records the user's answer about a site, for the rest of the task.
+    pub fn answered_site(&mut self, site: &str, yes: bool) {
+        let list = if yes { &mut self.sites_yes } else { &mut self.sites_no };
+        if !list.iter().any(|known| known == site) {
+            list.push(site.to_string());
+        }
+    }
+
+    /// Records the user's answer about a use of an app, for the rest of
+    /// the task.
+    pub fn answered_app(&mut self, asked: &OffApp, yes: bool) {
+        let list = if yes { &mut self.apps_yes } else { &mut self.apps_no };
+        list.push((apps::plain(&asked.name), asked.needs));
+    }
+}
+
+/// One of the user's lists, as a place to put an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum List {
+    /// `[sites] allow`.
+    SitesAllow,
+    /// `[sites] block`.
+    SitesBlock,
+    /// `[apps] full`.
+    AppsFull,
+    /// `[apps] read`.
+    AppsRead,
+    /// `[apps] never`.
+    AppsNever,
+}
+
+impl List {
+    fn is_of_sites(self) -> bool {
+        matches!(self, List::SitesAllow | List::SitesBlock)
+    }
+}
+
+/// An entry as it is compared with the ones on a list: a site in the form
+/// the lists are matched in, an app without regard to case.
+fn entry_key(entry: &str, site: bool) -> Result<String> {
+    if site {
+        sites::Pattern::parse(entry).map(|pattern| pattern.text()).map_err(|problem| anyhow::anyhow!(problem))
+    } else if entry.trim().is_empty() {
+        anyhow::bail!("an app needs a name")
+    } else {
+        Ok(apps::plain(entry))
+    }
+}
+
+/// Changes the lists in the config file `file`: each of `entries` is taken
+/// off the lists of its kind, sites or apps, and put on `onto`, if one is
+/// given. So an entry is on one list at most, and `None` removes it.
+///
+/// The rest of the file stays as it is, comments included. Returns the
+/// entries as they are now written. A file that is not there yet is
+/// started from the standard one.
+pub fn change(
+    file: &std::path::Path,
+    entries: &[String],
+    sites: bool,
+    onto: Option<List>,
+) -> Result<Vec<String>> {
+    use serde_json::json;
+    if onto.is_some_and(|list| list.is_of_sites() != sites) {
+        anyhow::bail!("a site goes on a list of sites, and an app on a list of apps");
+    }
+    let config = if file.exists() { Config::load(file)? } else { Config::default() };
+    let mut written = Vec::new();
+    let mut keys = Vec::new();
+    for entry in entries {
+        let key = entry_key(entry, sites)?;
+        // A site is written in its matched form; an app as the user spelt it.
+        written.push(if sites { key.clone() } else { entry.trim().to_string() });
+        keys.push(key);
+    }
+    let without = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .filter(|known| entry_key(known, sites).map_or(true, |key| !keys.contains(&key)))
+            .cloned()
+            .collect()
+    };
+    let with = |list: &[String], this: List| -> Vec<String> {
+        let mut list = without(list);
+        if onto == Some(this) {
+            list.extend(written.iter().cloned());
+        }
+        list
+    };
+    let set = if sites {
+        vec![
+            ("sites.allow".to_string(), json!(with(&config.sites.allow, List::SitesAllow))),
+            ("sites.block".to_string(), json!(with(&config.sites.block, List::SitesBlock))),
+        ]
+    } else {
+        vec![
+            ("apps.full".to_string(), json!(with(&config.apps.full, List::AppsFull))),
+            ("apps.read".to_string(), json!(with(&config.apps.read, List::AppsRead))),
+            ("apps.never".to_string(), json!(with(&config.apps.never, List::AppsNever))),
+        ]
+    };
+    crate::settings::apply(file, &crate::settings::Changes { set, ..Default::default() })?;
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn place(address: &str) -> Place {
+        sites::place(address).expect("an address")
+    }
+
+    fn lists(change: impl FnOnce(&mut Config)) -> Lists {
+        let mut config = Config::default();
+        change(&mut config);
+        Lists::from_config(&config).expect("usable lists")
+    }
+
+    #[test]
+    fn an_unlisted_site_is_asked_about_once_and_the_answer_holds_for_the_task() {
+        let mut lists = lists(|_| {});
+        assert!(lists.sites_matter());
+        assert_eq!(lists.site(&place("https://www.example.com/a")), Ruling::Ask("example.com".into()));
+        lists.answered_site("example.com", true);
+        assert_eq!(lists.site(&place("https://www.example.com/b")), Ruling::Free);
+        assert_eq!(lists.site(&place("https://shop.example.com/")), Ruling::Free);
+        assert_eq!(lists.site(&place("https://example.org/")), Ruling::Ask("example.org".into()));
+        lists.answered_site("example.org", false);
+        assert!(matches!(lists.site(&place("https://example.org/again")), Ruling::Refuse(_)));
+        // A yes to a subdomain is not a yes to the whole site.
+        lists.answered_site("docs.example.net", true);
+        assert_eq!(lists.site(&place("https://docs.example.net/")), Ruling::Free);
+        assert_eq!(lists.site(&place("https://example.net/")), Ruling::Ask("example.net".into()));
+    }
+
+    #[test]
+    fn the_lists_decide_before_any_answer_and_the_setting_decides_the_rest() {
+        let mut listed = lists(|config| {
+            config.sites.allow = vec!["wikipedia.org".into()];
+            config.sites.block = vec!["facebook.com".into()];
+        });
+        assert_eq!(listed.site(&place("https://en.wikipedia.org/wiki/Rust")), Ruling::Free);
+        assert!(matches!(listed.site(&place("https://m.facebook.com/")), Ruling::Refuse(_)));
+        // A yes during the task does not lift a block.
+        listed.answered_site("facebook.com", true);
+        assert!(matches!(listed.site(&place("https://m.facebook.com/")), Ruling::Refuse(_)));
+
+        let open = lists(|config| config.sites.unlisted = Unlisted::Allow);
+        assert!(!open.sites_matter());
+        assert_eq!(open.site(&place("https://anything.example/")), Ruling::Free);
+        let closed = lists(|config| {
+            config.sites.unlisted = Unlisted::Block;
+            config.sites.allow = vec!["intranet.example".into()];
+        });
+        assert_eq!(closed.site(&place("https://intranet.example/")), Ruling::Free);
+        assert!(matches!(closed.site(&place("https://anything.example/")), Ruling::Refuse(_)));
+        assert!(Lists::from_config(&{
+            let mut config = Config::default();
+            config.sites.allow = vec!["two words".into()];
+            config
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn an_app_is_free_within_its_right_and_asked_about_beyond_it() {
+        let mut lists = lists(|config| {
+            config.apps.full = vec!["Safari".into()];
+            config.apps.read = vec!["Bear".into()];
+            config.apps.never = vec!["Messages".into()];
+        });
+        assert!(lists.apps_matter() && lists.apps_restrict());
+        assert_eq!(lists.app("Safari", Right::Full), Ruling::Free);
+        assert_eq!(lists.app("bear.app", Right::Read), Ruling::Free);
+        let beyond = OffApp { name: "Bear".into(), needs: Right::Full, listed: Some(Right::Read) };
+        assert_eq!(lists.app("Bear", Right::Full), Ruling::Ask(beyond.clone()));
+        assert!(matches!(lists.app("Messages", Right::Read), Ruling::Refuse(_)));
+        let unlisted = OffApp { name: "Notes".into(), needs: Right::Read, listed: None };
+        assert_eq!(lists.app("Notes", Right::Read), Ruling::Ask(unlisted.clone()));
+
+        // A yes to looking is not a yes to changing; a yes to changing covers both.
+        lists.answered_app(&unlisted, true);
+        assert_eq!(lists.app("Notes", Right::Read), Ruling::Free);
+        assert!(matches!(lists.app("Notes", Right::Full), Ruling::Ask(_)));
+        lists.answered_app(&beyond, true);
+        assert_eq!(lists.app("Bear", Right::Full), Ruling::Free);
+        // A no to changing leaves looking as it was; a no to looking ends both.
+        let typing = OffApp { name: "Mail".into(), needs: Right::Full, listed: None };
+        lists.answered_app(&typing, false);
+        assert!(matches!(lists.app("Mail", Right::Full), Ruling::Refuse(_)));
+        assert!(matches!(lists.app("Mail", Right::Read), Ruling::Ask(_)));
+        let looking = OffApp { name: "Photos".into(), needs: Right::Read, listed: None };
+        lists.answered_app(&looking, false);
+        assert!(matches!(lists.app("Photos", Right::Read), Ruling::Refuse(_)));
+        assert!(matches!(lists.app("Photos", Right::Full), Ruling::Refuse(_)));
+    }
+
+    #[test]
+    fn the_setting_for_unlisted_apps_does_not_touch_a_listed_one() {
+        let open = lists(|config| {
+            config.apps.unlisted = Unlisted::Allow;
+            config.apps.read = vec!["Bear".into()];
+        });
+        assert_eq!(open.app("Notes", Right::Full), Ruling::Free);
+        // Bear was given reading only: more is asked about all the same.
+        assert!(matches!(open.app("Bear", Right::Full), Ruling::Ask(_)));
+        let closed = lists(|config| {
+            config.apps.unlisted = Unlisted::Block;
+            config.apps.full = vec!["Safari".into()];
+        });
+        assert_eq!(closed.app("Safari", Right::Full), Ruling::Free);
+        assert!(matches!(closed.app("Notes", Right::Read), Ruling::Refuse(_)));
+        assert!(closed.apps_restrict());
+        let plain = lists(|_| {});
+        assert!(plain.apps_matter() && !plain.apps_restrict());
+        let free = Lists::default();
+        assert!(!free.apps_matter() && !free.sites_matter());
+    }
+
+    #[test]
+    fn browsers_are_known_by_name_and_by_identifier() {
+        for browser in ["Safari", "Google Chrome", "google chrome.app", "com.apple.Safari", "Arc", "Firefox"]
+        {
+            assert!(is_browser(browser), "{browser}");
+        }
+        for other in ["Bear", "Finder", "Terminal", "com.apple.finder", ""] {
+            assert!(!is_browser(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn an_entry_is_put_on_one_list_and_taken_off_the_others() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("config.toml");
+        let entries = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+
+        // A file that is not there yet is started, and a site is written
+        // in the form it is matched in.
+        let written = change(
+            &file,
+            &entries(&["https://www.Example.com/", "news.example/World"]),
+            true,
+            Some(List::SitesAllow),
+        )
+        .unwrap();
+        assert_eq!(written, ["www.example.com", "news.example/world"]);
+        let config = Config::load(&file).unwrap();
+        assert_eq!(config.sites.allow, ["www.example.com", "news.example/world"]);
+        // The comments of the standard file are kept.
+        assert!(std::fs::read_to_string(&file).unwrap().contains("# Which web sites ClawDive may use."));
+
+        // Blocking a listed site moves it; it is not on both lists.
+        change(&file, &entries(&["WWW.example.com"]), true, Some(List::SitesBlock)).unwrap();
+        let config = Config::load(&file).unwrap();
+        assert_eq!(config.sites.allow, ["news.example/world"]);
+        assert_eq!(config.sites.block, ["www.example.com"]);
+        change(&file, &entries(&["www.example.com", "not.listed.example"]), true, None).unwrap();
+        assert!(Config::load(&file).unwrap().sites.block.is_empty());
+
+        // Apps keep the spelling they were given and are matched without it.
+        change(&file, &entries(&["Bear", "Google Chrome"]), false, Some(List::AppsFull)).unwrap();
+        change(&file, &entries(&["bear.app"]), false, Some(List::AppsRead)).unwrap();
+        change(&file, &entries(&["Messages"]), false, Some(List::AppsNever)).unwrap();
+        let config = Config::load(&file).unwrap();
+        assert_eq!(config.apps.full, ["Google Chrome"]);
+        assert_eq!(config.apps.read, ["bear.app"]);
+        assert_eq!(config.apps.never, ["Messages"]);
+
+        // What cannot be an entry changes nothing.
+        assert!(change(&file, &entries(&["two words"]), true, Some(List::SitesAllow)).is_err());
+        assert!(change(&file, &entries(&["x.example"]), true, Some(List::AppsFull)).is_err());
+        assert!(change(&file, &entries(&[" "]), false, Some(List::AppsFull)).is_err());
+        assert_eq!(Config::load(&file).unwrap().sites.allow, ["news.example/world"]);
+    }
+}

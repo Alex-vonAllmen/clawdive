@@ -922,7 +922,14 @@ mod tests {
     use clawdive_core::action::{Button, ModelPoint};
 
     fn step(action: Action, note: Option<&str>) -> Step {
-        Step { action, declared_consequential: false, note: note.map(str::to_string), lands_on: None }
+        Step {
+            action,
+            declared_consequential: false,
+            note: note.map(str::to_string),
+            lands_on: None,
+            off_site: None,
+            off_app: None,
+        }
     }
 
     #[test]

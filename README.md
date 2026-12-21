@@ -186,7 +186,7 @@ They need no installing and are on unless you switch them off under `[builtins]`
 
 | Tool | What it does | Asks? |
 |---|---|---|
-| `fetch` | Reads a public web page or file and returns it as text, links with their addresses. It can return only the lines that contain some words, or a long page in parts. | Never: it only reads, as loading an address in a browser does. |
+| `fetch` | Reads a public web page or file and returns it as text, links with their addresses. It can return only the lines that contain some words, or a long page in parts. | Only about a site that is not on your list of sites, once per task (see "Sites and apps"). It only reads, as loading an address in a browser does. |
 | `download` | Saves a web address as a file in your Downloads folder. `--as markdown` turns a web page, or captions and transcripts (`.vtt`, `.srt`), into readable Markdown first. It never overwrites a file; a number is added to the name. | Yes, unless `download_asks = false`. |
 | `applescript` | Runs an AppleScript, or JavaScript for Automation, through macOS's `osascript`: the direct way to ask an app for something or have it do something it supports. | Always: a script can do whatever you can. |
 
@@ -286,6 +286,39 @@ api_key_env = "ANTHROPIC_API_KEY"
 ```
 
 The fields are those of `[model]`. Without this section the main model does both jobs. The timing line of each run shows how long the first decision took.
+
+## Sites and apps: allowed, blocked, or asked about
+
+Two sets of lists say where the agent may work. A site or an app on your list is used without a question. A blocked one is never used, and you are not asked. Anything else is put to you the first time a task uses it, and the answer holds until the task ends.
+
+```toml
+[sites]
+unlisted = "ask"                 # or "allow", or "block" to stay on the list
+allow = ["wikipedia.org", "github.com/rust-lang"]
+block = ["facebook.com"]
+
+[apps]
+unlisted = "ask"
+full = ["Safari", "Notes"]       # everything
+read = ["Bear"]                  # look around; typing and changing are asked about
+never = ["Messages"]             # not used at all
+```
+
+```bash
+clawdive sites allow wikipedia.org
+```
+
+```bash
+clawdive apps allow Bear --right read
+```
+
+The same lists are in the app's settings under Sites & Apps, and a prompt about a site or an app has an Always Allow button that puts it on the list.
+
+- **Sites.** An entry is a host, which stands for its subdomains, and may go on with the start of a path. Where both lists match, the more specific entry decides. The lists cover `fetch` and `download` with every redirect on the way, addresses the agent types, and, in the Mac app, the page the browser in front shows, however it got there. A blocked page is blacked out in the screenshot before it is sent, and nothing is done on it except leaving.
+- **Apps.** `read` allows clicks, scrolling, and the shortcuts that find, copy and switch; typing, pasting, menus and other changes ask. The app is the one whose window is under the pointer, or in front for the keyboard.
+- **This is new and asks more than before.** With nothing listed, the first task asks about each app and each site it uses. Always Allow, or `unlisted = "allow"`, ends that.
+
+The limits, in short: a page reached by a link is seen by the model once before you are asked (`unlisted = "block"` prevents that); from the terminal there is no check of the browser's page; a blocked page read through a cache or an archive counts as that other site; and `read` stops typing, not every change a click can make. [docs/sites-and-apps.md](docs/sites-and-apps.md) has all of it. None of this has run on a real Mac yet.
 
 ## Saying the task instead of typing it
 
@@ -585,10 +618,11 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 - the model marked as consequential (the prompt tells it to mark anything that sends, deletes, pays, changes settings or runs a command),
 - is a shortcut that deletes, sends or logs out (⌘⌫, ⌘↩, ⇧⌘Q and similar),
-- types text containing a line break, which submits in many apps (a single web address followed by Return is let through: that is how a page is loaded from the address bar). A line break at the end of the text is entered as the Return key, whether the text is pasted or typed key by key,
+- types text containing a line break, which submits in many apps (a single web address followed by Return is let through: that is how a page is loaded from the address bar; whether the site may be used is a separate question, see "Sites and apps"). A line break at the end of the text is entered as the Return key, whether the text is pasted or typed key by key,
 - types text that looks like a destructive or privileged shell command,
 - clicks a button, link or menu item whose label says that it sends, pays, deletes or publishes, whatever the model said about the click (see below),
-- runs a command-line tool, unless the command matches a pattern you marked as safe for that tool.
+- runs a command-line tool, unless the command matches a pattern you marked as safe for that tool,
+- uses a web site or an app that your lists do not cover (see "Sites and apps"). What the lists block is not asked about: it is refused.
 
 `confirm = "always"` asks before every action. `confirm = "never"` turns approval off.
 
@@ -631,6 +665,7 @@ The safety-critical logic lives in `clawdive-core`, a crate with no I/O and no `
 | Coordinate mapping cannot overflow or panic | All inputs |
 | A run never takes more steps than its budget | All budgets |
 | A command runs unasked only where the user marked it safe, the model did not flag it, and the mode is not `always`; otherwise only after a yes, and never after a no | All modes, flags and answers |
+| An action on a site or in an app that the user's lists do not cover is asked about and runs only after a yes (outside `never` mode); the lists only ever add a question | All modes, risks and answers; for the token, all clicks, moves, drags and scrolls |
 | In a sequence of actions, nothing is aimed at a screen that an earlier action may have changed; `done` and `ask` run only alone; at most eight run | Every sequence of up to nine actions |
 
 Kani found one real bug during development: an integer overflow in coordinate mapping at extreme sizes. It is fixed and has a regression test.
@@ -639,6 +674,7 @@ The desktop layer can only execute an `Approved` token, and only the gate can co
 
 What the proofs do **not** cover:
 
+- Which site or app an action goes to. The proof starts from "the lists do not cover this"; reading the browser's address and the window under the pointer, and matching against the lists, are tested, not proved. Nor is the refusal of what the lists block: that happens before the gate.
 - Whether an action is *classified* as consequential. That is a heuristic (see Safety). For a click the proof starts from "the desktop says this control is consequential"; reading the label from macOS and matching it against the word list are tested, not proved.
 - String handling: JSON extraction, key names, shell patterns and the matching of a command against the patterns you marked safe are covered by unit and property tests, not proofs.
 - That the gate applies its rule to an action carrying text (typing, key presses, commands) is tested, not proved; the token proofs cover the pointer actions.

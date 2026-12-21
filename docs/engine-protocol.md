@@ -70,7 +70,7 @@ Optional. Says which of the engine's optional requests the host answers. A host 
 {"type": "hello", "can": ["inspect", "windows", "read_text"]}
 ```
 
-Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows`, `read_text` and `focus`. With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
+Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows`, `read_text`, `focus` and `page`. With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
 
 ### `user_input`
 
@@ -228,6 +228,26 @@ Reply:
 
 `secure` is `true` for a field that hides what is typed into it. `role` is for the record only. Reply `{"ok": false}` when the focused element cannot be read; the text is then typed, as it was before this check existed. With `secure` the engine sends no `perform` for the text and tells the model to ask the user to fill the field in.
 
+### `page` (optional)
+
+Sent with each screenshot and before each action on the screen, to a host whose `hello` lists `page`, while the user's list of sites could ask about or refuse a site. Asks for the address of the web page in the front window.
+
+```json
+{"type": "page", "id": 9}
+```
+
+Reply:
+
+```json
+{"type": "reply", "id": 9, "ok": true, "address": "https://www.example.com/cart"}
+```
+
+Leave `address` out when no browser is in front or the browser does not say where it is. Give `http` and `https` addresses only, and only for browsers: other apps show web content too, and their addresses are not sites the user went to.
+
+The engine compares the address with `[sites]` in the config file. On a page of a blocked site it blanks the front window in the screenshot, tells the model so, and performs nothing there except what leaves the page. On a page of a site that is on neither list it puts the next action to the user in a `confirm` that names the site. The address is not sent to the model. Without an answer the page is not checked: a host that cannot tell leaves the user's list of sites to cover only what the agent fetches and types.
+
+The engine also uses the `windows` list for the user's list of apps: the app an action goes to is the one whose window is under the pointer, or in front for the keyboard.
+
 ### `confirm`
 
 Ask the user whether an action may run.
@@ -237,6 +257,14 @@ Ask the user whether an action may run.
 ```
 
 Reply `{"type": "reply", "id": 3, "approved": true}`. Anything other than `"approved": true`, including no reply before the timeout, declines the action. `note` is the model's own description of the step and may be `null`.
+
+A request about an action on a web site or in an app that the user's lists do not cover carries what it is about, and `action` says the same in words:
+
+```json
+{"type": "confirm", "id": 4, "action": "click at (320, 200), in Safari, which is not on your list of apps, at shop.example, which is not on your list of sites", "reason": "your list of apps does not cover this use of the app", "site": "shop.example", "app": {"name": "Safari", "right": "read"}}
+```
+
+`site` and `app` are each there only when they apply. A yes holds for the rest of the task; the engine remembers it. A host can offer the user to put the site or the app on the list for good, by running the engine's own commands, `clawdive sites allow -- SITE` and `clawdive apps allow --right RIGHT -- NAME`. Pass the name after `--`: an app's name can be text the model chose, and must not be read as an option.
 
 When the user has set up approval on their phone as well, the engine asks there at the same time and takes the first answer. If the phone answers first, the engine sends a `cancel` event for this request.
 

@@ -4,7 +4,7 @@ import SwiftUI
 
 /// The tabs of the settings window.
 enum SettingsTab: Hashable {
-    case general, models, tools, approval, privacy
+    case general, models, tools, approval, lists, privacy
 }
 
 /// What the settings window shows and edits.
@@ -378,6 +378,7 @@ struct SettingsView: View {
                 models.tabItem { Label("Models", systemImage: "cpu") }.tag(SettingsTab.models)
                 toolList.tabItem { Label("Tools", systemImage: "terminal") }.tag(SettingsTab.tools)
                 approval.tabItem { Label("Approval", systemImage: "hand.raised") }.tag(SettingsTab.approval)
+                lists.tabItem { Label("Sites & Apps", systemImage: "checklist") }.tag(SettingsTab.lists)
                 privacy.tabItem { Label("Privacy", systemImage: "lock") }.tag(SettingsTab.privacy)
             }
             .padding(12)
@@ -617,6 +618,57 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
+    /// The three answers to "what about one that is on no list".
+    private func unlistedPicker(_ title: String, selection: Binding<String>) -> some View {
+        Picker(title, selection: selection) {
+            Text("Ask me, once per task").tag("ask")
+            Text("Use it").tag("allow")
+            Text("Do not use it").tag("block")
+        }
+    }
+
+    private var lists: some View {
+        Form {
+            Section("Web sites") {
+                unlistedPicker("A site that is on neither list", selection: $model.draft.sitesUnlisted)
+                LabeledContent("Used without asking") {
+                    LinesEditor(lines: $model.draft.sitesAllow).frame(height: 70)
+                }
+                LabeledContent("Never used") {
+                    LinesEditor(lines: $model.draft.sitesBlock).frame(height: 54)
+                }
+                hint("One site per line. A site stands for its subdomains too, and may go on with the start of a "
+                    + "path: wikipedia.org, github.com/rust-lang. Where both lists match, the more specific entry "
+                    + "decides. This covers the fetch and download tools, addresses ClawDive types, and the page "
+                    + "a browser shows: on a blocked page ClawDive does nothing, and the page is blanked in the "
+                    + "screenshot. A prompt about a site has a button that puts it on the first list.")
+            }
+            Section("Apps") {
+                unlistedPicker("An app that is on none of the lists", selection: $model.draft.appsUnlisted)
+                LabeledContent("Used for everything") {
+                    LinesEditor(lines: $model.draft.appsFull).frame(height: 54)
+                }
+                LabeledContent("Only looked around in") {
+                    LinesEditor(lines: $model.draft.appsRead).frame(height: 54)
+                }
+                LabeledContent("Never used") {
+                    LinesEditor(lines: $model.draft.appsNever).frame(height: 54)
+                }
+                hint("One app per line, by the name it has in the Dock. Looking around is clicking, scrolling, "
+                    + "finding and copying; typing, pasting, menus and other changes are then asked about. A "
+                    + "click can still change something, on a checkbox for instance. Apps kept out of "
+                    + "screenshots are under Privacy.")
+            }
+            if model.draft.confirm == "never" {
+                Section {
+                    hint("\"Ask before acting\" is set to never, so nobody is asked: where a list says to ask, "
+                        + "the site or app is used. The lists of what is never used still hold.")
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
     private var privacy: some View {
         Form {
             Section {
@@ -646,6 +698,32 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+/// A list edited as text, one entry per line.
+struct LinesEditor: View {
+    @Binding var lines: [String]
+    @State private var text = ""
+
+    private static func entries(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    var body: some View {
+        TextEditor(text: $text)
+            .font(.system(.body, design: .monospaced))
+            .onAppear { text = lines.joined(separator: "\n") }
+            .onChange(of: text) {
+                let typed = Self.entries(text)
+                if typed != lines { lines = typed }
+            }
+            // The list changed from outside: reverted, or read afresh.
+            .onChange(of: lines) {
+                if Self.entries(text) != lines { text = lines.joined(separator: "\n") }
+            }
     }
 }
 

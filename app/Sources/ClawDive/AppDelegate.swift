@@ -555,7 +555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // What this app can answer beyond the basic requests: what
             // control is at a screen position, which windows are on the
             // screen, and what text its last capture holds.
-            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text", "focus"]])
+            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text", "focus", "page"]])
             setMood(.idle)
             modelName = message["model"] as? String ?? "model unknown"
             setState("Ready · \(modelName)")
@@ -622,6 +622,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     engine.reply(to: message, ["ok": true, "secure": field.secure, "role": field.role])
                 } else {
                     engine.reply(to: message, ["ok": false, "error": "the focused element could not be read"])
+                }
+            }
+
+        case "page":
+            // Read only: the address of the page the browser in front
+            // shows, which the engine holds to the user's list of sites.
+            // No address is an answer too: no browser is in front, or it
+            // does not say.
+            inputQueue.async {
+                if let address = PageAddress.inFront() {
+                    engine.reply(to: message, ["ok": true, "address": address])
+                } else {
+                    engine.reply(to: message, ["ok": true])
                 }
             }
 
@@ -975,10 +988,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let note = request["note"] as? String, !note.isEmpty {
             text += "\n\nThe model says: \(note)"
         }
+        // A site or an app that is on none of the user's lists can be put
+        // on the list from here, so that it is not asked about again.
+        let listing = Listing(request: request)
+        if let listing {
+            text += "\n\nAllow lets it through for this task. \(listing.explanation)"
+        }
         alert.informativeText = text
         alert.addButton(withTitle: "Deny")
         alert.addButton(withTitle: "Allow")
-        return runModal(alert) == .alertSecondButtonReturn
+        if listing != nil {
+            alert.addButton(withTitle: "Always Allow")
+        }
+        switch runModal(alert) {
+        case .alertSecondButtonReturn:
+            return true
+        case .alertThirdButtonReturn:
+            if let listing { remember(listing) }
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Puts what the user chose to always allow on their lists, through the
+    /// engine's own commands, and has the engine read the lists again once
+    /// the task is over. The task that is running has the user's yes already.
+    private func remember(_ listing: Listing) {
+        guard let cli = engineCLI() else {
+            taskLog.note("    could not be put on the list: the engine was not found")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var problems: [String] = []
+            for command in listing.commands {
+                let output = cli.run(command)
+                if !output.succeeded { problems.append(output.problem) }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if problems.isEmpty {
+                    self.taskLog.note("    put on the list for good: \(listing.names)")
+                    self.restartEngine()
+                } else {
+                    self.taskLog.note("    could not be put on the list: \(problems.joined(separator: "; "))")
+                    self.overlay.show(
+                        "Not saved", detail: "\(listing.names) could not be put on your list: "
+                            + problems.joined(separator: "; "), kind: .problem, for: 8)
+                }
+            }
+        }
     }
 
     private func ask(_ question: String) -> String? {

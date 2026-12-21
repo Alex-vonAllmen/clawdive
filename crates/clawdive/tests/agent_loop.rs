@@ -2,7 +2,7 @@
 //! scripted user. No network, no real screen.
 
 use clawdive::agent::{Agent, Outcome, RunOptions};
-use clawdive::config::{Config, Confirm, Coordinates, Preset, Settle, ToolMode, UserInput};
+use clawdive::config::{Config, Confirm, Coordinates, Preset, Settle, ToolMode, Unlisted, UserInput};
 use clawdive::desktop::mock::{Event, MockDesktop};
 use clawdive::llm::pricing::{CallUsage, Cost, Tokens};
 use clawdive::llm::{AssistantTurn, LlmError, Model, Part, Request, ToolCall, Turn};
@@ -125,6 +125,10 @@ fn config() -> Config {
     // The look before a click, to see whether its target has changed, has
     // tests of its own; without it a test counts only the loop's captures.
     config.agent.stale_check = false;
+    // The user's lists of sites and apps have tests of their own; here
+    // what is on no list is used unasked.
+    config.sites.unlisted = Unlisted::Allow;
+    config.apps.unlisted = Unlisted::Allow;
     config
 }
 
@@ -2282,4 +2286,554 @@ fn the_user_can_have_their_input_end_the_task_and_can_stop_it_while_it_waits() {
     let outcome = run(&yielding(), &model, &mut desktop, &mut ui, options);
     assert!(matches!(outcome, Outcome::Done { .. }));
     assert!(infos(&ui).is_empty());
+}
+
+// --- The user's lists of web sites and apps -------------------------------
+
+use clawdive::config::BuiltinsConfig;
+
+/// The configuration of these tests with what is on no list asked about,
+/// as it is by default, and no app kept private.
+fn asking() -> Config {
+    let mut config = config();
+    config.sites.unlisted = Unlisted::Ask;
+    config.apps.unlisted = Unlisted::Ask;
+    config
+}
+
+/// A web server on this machine. `/moved` redirects to `/page` under the
+/// name `localhost`, which the lists take for another site than 127.0.0.1;
+/// every other path answers with a line that names it.
+fn local_site() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0u8; 2048];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let head = String::from_utf8_lossy(&request[..read]).to_string();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let reply = if path == "/moved" {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/page\r\nContent-Length: 0\r\n\
+                     Connection: close\r\n\r\n"
+                )
+            } else {
+                let body = format!("This is {path}.");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    port
+}
+
+/// The built-in web tools, allowed to reach the server on this machine.
+fn web_tools() -> ToolBox {
+    let mut tools = ToolBox::default().with_builtins(&BuiltinsConfig::default());
+    tools.web_reaches_this_machine = true;
+    tools
+}
+
+/// Runs a task whose commander uses `tools`, under `config`.
+fn run_commands(
+    config: &Config,
+    commander: &ScriptedModel,
+    ui: &mut ScriptedUi,
+    tools: &mut ToolBox,
+) -> Outcome {
+    let operator = ScriptedModel::new(vec![]);
+    let mut desktop = MockDesktop::new();
+    Agent::new(&operator, &mut desktop, ui, config, RunOptions::default())
+        .with_commands(commander, ToolMode::Native, tools)
+        .run("do the thing")
+}
+
+/// A point of the mock's 1512x982 screen as the model writes it in its
+/// 1372x891 image.
+fn seen_at(x: i64, y: i64) -> (i64, i64) {
+    (x * 1372 / 1512, y * 891 / 982)
+}
+
+fn click_at(x: i64, y: i64) -> Result<AssistantTurn, LlmError> {
+    let (x, y) = seen_at(x, y);
+    call(json!({"action": "click", "x": x, "y": y}))
+}
+
+fn done() -> Result<AssistantTurn, LlmError> {
+    call(json!({"action": "done", "summary": "ok"}))
+}
+
+/// What the model was told about its action in call `request - 1`.
+fn told(model: &ScriptedModel, request: usize) -> String {
+    result_text(model, request)
+}
+
+#[test]
+fn a_fetch_asks_about_a_site_once_per_task_and_a_blocked_site_is_refused_unasked() {
+    let port = local_site();
+    let mut config = asking();
+    config.sites.block = vec!["localhost".into()];
+    let commander = ScriptedModel::new(vec![
+        call(run_command(&["fetch", &format!("http://127.0.0.1:{port}/a")])),
+        call(run_command(&["fetch", &format!("http://127.0.0.1:{port}/b"), "--find", "This"])),
+        call(run_command(&["fetch", &format!("http://localhost:{port}/a")])),
+        done(),
+    ]);
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    let outcome = run_commands(&config, &commander, &mut ui, &mut web_tools());
+    assert!(matches!(outcome, Outcome::Done { .. }));
+
+    // One question, for the first use of the site, and it names the site.
+    assert_eq!(ui.confirmations.len(), 1, "{:?}", ui.confirmations);
+    assert_eq!(ui.confirmations[0].1, Reason::Site);
+    assert!(ui.prompts[0].ends_with("at 127.0.0.1, which is not on your list of sites"), "{}", ui.prompts[0]);
+    assert!(told(&commander, 1).contains("This is /a."), "{}", told(&commander, 1));
+    assert!(told(&commander, 2).contains("This is /b."), "{}", told(&commander, 2));
+    // The blocked site was not fetched, and nobody was asked.
+    let refused = told(&commander, 3);
+    assert!(refused.contains("localhost is on the user's list of blocked sites"), "{refused}");
+    assert!(!refused.contains("This is"), "{refused}");
+}
+
+#[test]
+fn a_site_the_user_declined_is_not_asked_about_again() {
+    let port = local_site();
+    let commander = ScriptedModel::new(vec![
+        call(run_command(&["fetch", &format!("http://127.0.0.1:{port}/a")])),
+        call(run_command(&["fetch", &format!("http://127.0.0.1:{port}/b")])),
+        done(),
+    ]);
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    run_commands(&asking(), &commander, &mut ui, &mut web_tools());
+    assert_eq!(ui.confirmations.len(), 1);
+    assert!(told(&commander, 1).contains("The user declined this command"), "{}", told(&commander, 1));
+    let second = told(&commander, 2);
+    assert!(second.contains("The user declined the use of 127.0.0.1 for this task"), "{second}");
+}
+
+#[test]
+fn a_redirect_is_followed_only_to_a_site_the_lists_leave_free() {
+    let port = local_site();
+    let mut config = asking();
+    config.sites.allow = vec!["127.0.0.1".into()];
+    let commander = ScriptedModel::new(vec![
+        // Allowed, but it redirects to a site that is on no list.
+        call(run_command(&["fetch", &format!("http://127.0.0.1:{port}/moved")])),
+        // Fetched itself, that site is put to the user.
+        call(run_command(&["fetch", &format!("http://localhost:{port}/page")])),
+        // With the user's yes, the redirect is followed.
+        call(run_command(&["fetch", &format!("http://127.0.0.1:{port}/moved")])),
+        done(),
+    ]);
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run_commands(&config, &commander, &mut ui, &mut web_tools());
+
+    let first = told(&commander, 1);
+    assert!(first.contains("redirects to localhost, which is not on the user's list of sites"), "{first}");
+    assert!(first.contains(&format!("fetch that address itself: http://localhost:{port}/page")), "{first}");
+    assert!(!first.contains("This is"), "{first}");
+    assert_eq!(ui.confirmations.len(), 1);
+    assert_eq!(ui.confirmations[0].1, Reason::Site);
+    assert!(told(&commander, 2).contains("This is /page."));
+    assert!(told(&commander, 3).contains("This is /page."), "{}", told(&commander, 3));
+
+    // To a blocked site a redirect is never followed.
+    let mut config = asking();
+    config.sites.allow = vec!["127.0.0.1".into()];
+    config.sites.block = vec!["localhost".into()];
+    let commander = ScriptedModel::new(vec![
+        call(run_command(&["fetch", &format!("http://127.0.0.1:{port}/moved")])),
+        done(),
+    ]);
+    let mut ui = ScriptedUi::default();
+    run_commands(&config, &commander, &mut ui, &mut web_tools());
+    let refused = told(&commander, 1);
+    assert!(refused.contains("list of blocked sites"), "{refused}");
+    assert!(ui.confirmations.is_empty());
+}
+
+#[test]
+fn with_confirmation_off_nobody_is_asked_and_the_lists_still_hold() {
+    let port = local_site();
+    let mut config = asking();
+    config.agent.confirm = Confirm::Never;
+    config.sites.block = vec!["localhost".into()];
+    let commander = ScriptedModel::new(vec![
+        call(run_command(&["fetch", &format!("http://127.0.0.1:{port}/a")])),
+        call(run_command(&["fetch", &format!("http://localhost:{port}/a")])),
+        done(),
+    ]);
+    let mut ui = ScriptedUi::default();
+    run_commands(&config, &commander, &mut ui, &mut web_tools());
+    assert!(ui.confirmations.is_empty());
+    assert!(told(&commander, 1).contains("This is /a."));
+    assert!(told(&commander, 2).contains("list of blocked sites"));
+
+    // Kept to the listed sites, an unlisted one is refused with no question.
+    let mut config = asking();
+    config.sites.unlisted = Unlisted::Block;
+    let commander = ScriptedModel::new(vec![
+        call(run_command(&["fetch", &format!("http://127.0.0.1:{port}/a")])),
+        done(),
+    ]);
+    let mut ui = ScriptedUi::default();
+    run_commands(&config, &commander, &mut ui, &mut web_tools());
+    assert!(ui.confirmations.is_empty());
+    assert!(told(&commander, 1).contains("only listed sites may be used"), "{}", told(&commander, 1));
+}
+
+/// A desktop with Safari's window on the left 800 points of the screen.
+fn browsing(page: Option<&str>) -> MockDesktop {
+    let mut desktop = MockDesktop::new();
+    desktop.windows = Some(vec![app_window("Safari", 0, 0, 800, 982)]);
+    desktop.page = page.map(str::to_string);
+    desktop
+}
+
+/// The configuration for a test of the sites alone: apps are not asked about.
+fn asking_about_sites() -> Config {
+    let mut config = asking();
+    config.apps.unlisted = Unlisted::Allow;
+    config
+}
+
+#[test]
+fn an_address_the_agent_types_is_held_to_the_lists() {
+    let mut config = asking_about_sites();
+    config.sites.block = vec!["blocked.example".into()];
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "type", "text": "https://www.news.example/today\n"})),
+        // The same site again, written the short way a browser accepts.
+        call(json!({"action": "type", "text": "news.example/world"})),
+        call(json!({"action": "type", "text": "https://blocked.example/\n"})),
+        call(json!({"action": "type", "text": "m.blocked.example"})),
+        done(),
+    ]);
+    let mut desktop = browsing(None);
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+
+    assert_eq!(ui.confirmations.len(), 1, "{:?}", ui.confirmations);
+    assert_eq!(ui.confirmations[0].1, Reason::Site);
+    assert!(
+        ui.prompts[0].ends_with("at news.example, which is not on your list of sites"),
+        "{}",
+        ui.prompts[0]
+    );
+    assert_eq!(
+        desktop.performed(),
+        vec![
+            &Action::Type { text: "https://www.news.example/today\n".into() },
+            &Action::Type { text: "news.example/world".into() },
+        ]
+    );
+    assert!(told(&model, 3).contains("blocked.example is on the user's list of blocked sites"));
+    assert!(told(&model, 4).contains("blocked.example is on the user's list of blocked sites"));
+
+    // Outside a browser, words with a dot in them are not an address.
+    let model =
+        ScriptedModel::new(vec![call(json!({"action": "type", "text": "m.blocked.example"})), done()]);
+    let mut desktop = MockDesktop::new();
+    desktop.windows = Some(vec![app_window("Notes", 0, 0, 800, 982)]);
+    let mut ui = ScriptedUi::default();
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 1);
+}
+
+#[test]
+fn nothing_is_done_on_a_blocked_page_and_it_is_blanked_in_the_screenshot() {
+    let mut config = asking_about_sites();
+    config.sites.unlisted = Unlisted::Allow;
+    config.sites.block = vec!["blocked.example".into()];
+    let model = ScriptedModel::new(vec![
+        click_at(400, 400),
+        call(json!({"action": "key", "keys": "return"})),
+        call(json!({"action": "type", "text": "hello"})),
+        // Outside the browser's window the pointer is not on the page.
+        click_at(1000, 400),
+        // What leaves the page is let through.
+        call(json!({"action": "key", "keys": "cmd+["})),
+        call(json!({"action": "key", "keys": "cmd+l"})),
+        call(json!({"action": "type", "text": "https://fine.example/\n"})),
+        done(),
+    ]);
+    let mut desktop = browsing(Some("https://www.blocked.example/feed"));
+    let mut ui = ScriptedUi::default();
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+
+    assert!(ui.confirmations.is_empty());
+    assert_eq!(
+        desktop.performed(),
+        vec![
+            &Action::Click {
+                at: ModelPoint { x: seen_at(1000, 400).0, y: seen_at(1000, 400).1 },
+                button: Button::Left,
+                count: 1
+            },
+            &Action::Key { keys: "cmd+[".into() },
+            &Action::Key { keys: "cmd+l".into() },
+            &Action::Type { text: "https://fine.example/\n".into() },
+        ]
+    );
+    for request in 1..=3 {
+        let refused = told(&model, request);
+        assert!(refused.contains("shows a page of blocked.example, and nothing is done on it"), "{refused}");
+        assert!(refused.contains("cmd+["), "{refused}");
+    }
+
+    // The page did not leave the machine: the browser's window is black in
+    // what the model saw, the rest of the screen is not, and the model is
+    // told what the black is and how to get away from it.
+    let shots = screenshots(&model, 0);
+    let (caption, image) = &shots[0];
+    let (inside_x, inside_y) = seen_at(400, 400);
+    let (outside_x, outside_y) = seen_at(1000, 400);
+    assert!(is_black(image, inside_x as u32, inside_y as u32));
+    assert!(!is_black(image, outside_x as u32, outside_y as u32));
+    assert!(caption.contains("shows a page of blocked.example, a site you may not use"), "{caption}");
+    assert!(infos(&ui)
+        .iter()
+        .any(|info| info.contains("blanked in the screenshot: the page of blocked.example")));
+
+    // On another page the window is sent as it is.
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = browsing(Some("https://fine.example/"));
+    let mut ui = ScriptedUi::default();
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    let shots = screenshots(&model, 0);
+    assert!(!is_black(&shots[0].1, inside_x as u32, inside_y as u32));
+}
+
+#[test]
+fn a_page_on_no_list_is_asked_about_at_the_first_action_on_it() {
+    let config = asking_about_sites();
+    // A yes holds for the rest of the task.
+    let model = ScriptedModel::new(vec![click_at(400, 400), click_at(400, 500), done()]);
+    let mut desktop = browsing(Some("https://shop.example/cart"));
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(ui.confirmations.len(), 1);
+    assert_eq!(ui.confirmations[0].1, Reason::Site);
+    assert!(
+        ui.prompts[0].ends_with("at shop.example, which is not on your list of sites"),
+        "{}",
+        ui.prompts[0]
+    );
+    assert_eq!(desktop.performed().len(), 2);
+
+    // After a no the page is treated as a blocked one: nothing is done on
+    // it, nobody is asked again, and the next screenshot has it blanked.
+    let model = ScriptedModel::new(vec![
+        click_at(400, 400),
+        click_at(400, 500),
+        // Pressed, since it leaves the page; a new screenshot follows.
+        call(json!({"action": "key", "keys": "cmd+l"})),
+        done(),
+    ]);
+    let mut desktop = browsing(Some("https://shop.example/cart"));
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(ui.confirmations.len(), 1);
+    assert_eq!(desktop.performed(), vec![&Action::Key { keys: "cmd+l".into() }]);
+    assert!(told(&model, 2).contains("The user declined the use of shop.example"), "{}", told(&model, 2));
+    let (x, y) = seen_at(400, 400);
+    let first = screenshots(&model, 0);
+    assert!(!is_black(&first[0].1, x as u32, y as u32));
+    let later = screenshots(&model, 3);
+    assert!(is_black(&later.last().unwrap().1, x as u32, y as u32));
+
+    // An action the model itself flagged is asked about for that; a no to
+    // it is a no to the action, not to the site.
+    let (x, y) = seen_at(400, 400);
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "x": x, "y": y, "consequential": true})),
+        click_at(400, 500),
+        done(),
+    ]);
+    let mut desktop = browsing(Some("https://shop.example/cart"));
+    let mut ui = ScriptedUi { confirm_answers: [false, true].into(), ..ScriptedUi::default() };
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::DeclaredByModel, Reason::Site]);
+    assert_eq!(desktop.performed().len(), 1);
+}
+
+/// Bear in front on the left, Safari in the middle, Messages on the right.
+fn three_apps() -> MockDesktop {
+    let mut desktop = MockDesktop::new();
+    desktop.windows = Some(vec![
+        app_window("Bear", 0, 0, 500, 982),
+        app_window("Safari", 500, 0, 500, 982),
+        app_window("Messages", 1000, 0, 500, 982),
+    ]);
+    desktop
+}
+
+/// Safari for everything, Bear for reading, Messages never; the rest asks.
+fn with_app_lists() -> Config {
+    let mut config = asking();
+    config.sites.unlisted = Unlisted::Allow;
+    config.apps.full = vec!["Safari".into()];
+    config.apps.read = vec!["Bear".into()];
+    config.apps.never = vec!["Messages".into()];
+    config
+}
+
+#[test]
+fn an_app_is_used_within_its_right_asked_about_beyond_it_and_never_where_prohibited() {
+    let model = ScriptedModel::new(vec![
+        // Looking around in Bear is within its right.
+        click_at(250, 400),
+        call(json!({"action": "key", "keys": "cmd+f"})),
+        // Typing there is not: the user is asked, and says no.
+        call(json!({"action": "type", "text": "x"})),
+        // Asked once: the same again is refused without a question.
+        call(json!({"action": "key", "keys": "cmd+v"})),
+        // Safari may be used for everything.
+        click_at(750, 400),
+        // Messages not at all, by click or by name.
+        click_at(1250, 400),
+        call(json!({"action": "open_app", "app": "messages"})),
+        // An app on no list is put to the user, who says yes.
+        call(json!({"action": "open_app", "app": "Notes"})),
+        done(),
+    ]);
+    let mut desktop = three_apps();
+    let mut ui = ScriptedUi { confirm_answers: [false, true].into(), ..ScriptedUi::default() };
+    run(&with_app_lists(), &model, &mut desktop, &mut ui, RunOptions::default());
+
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::App, Reason::App]);
+    assert_eq!(ui.prompts[0], "type \"x\", in Bear, which your list of apps allows for reading only");
+    assert_eq!(ui.prompts[1], "open app \"Notes\", which is not on your list of apps");
+    let performed: Vec<String> = desktop.performed().iter().map(|action| action.describe()).collect();
+    assert_eq!(performed.len(), 4, "{performed:?}");
+    assert!(performed[1].contains("cmd+f") && performed[3].contains("Notes"), "{performed:?}");
+    assert!(told(&model, 4).contains("The user declined this use of Bear"), "{}", told(&model, 4));
+    assert!(told(&model, 6).contains("Messages is on the user's list of apps that ClawDive never uses"));
+    assert!(told(&model, 7).contains("messages is on the user's list of apps that ClawDive never uses"));
+}
+
+#[test]
+fn a_menu_is_more_than_looking_and_a_drag_is_checked_at_both_ends() {
+    // A menu of Bear's is open over its window.
+    let menu = Window {
+        app: "Bear".into(),
+        area: Area { x: 100, y: 100, w: 200, h: 300 },
+        covers: false,
+        ordinary: false,
+    };
+    let (from_x, from_y) = seen_at(750, 400);
+    let (to_x, to_y) = seen_at(1250, 400);
+    let model = ScriptedModel::new(vec![
+        click_at(150, 150),
+        // From Safari, which is allowed, into Messages, which is not.
+        call(json!({"action": "drag", "x": from_x, "y": from_y, "to_x": to_x, "to_y": to_y})),
+        // The Dock and the menu bar are not apps on anybody's list.
+        click_at(700, 990),
+        done(),
+    ]);
+    let mut desktop = three_apps();
+    desktop.windows.as_mut().unwrap().insert(0, menu);
+    desktop.windows.as_mut().unwrap().insert(
+        0,
+        Window {
+            app: "Dock".into(),
+            area: Area { x: 400, y: 900, w: 700, h: 82 },
+            covers: false,
+            ordinary: false,
+        },
+    );
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&with_app_lists(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(ui.confirmations.len(), 1);
+    assert_eq!(ui.confirmations[0].1, Reason::App);
+    assert!(
+        ui.prompts[0].contains("in Bear, which your list of apps allows for reading only"),
+        "{}",
+        ui.prompts[0]
+    );
+    assert!(told(&model, 2).contains("Messages is on the user's list of apps that ClawDive never uses"));
+    // The click in the menu, after the yes, and the one on the Dock.
+    assert_eq!(desktop.performed().len(), 2);
+}
+
+#[test]
+fn where_the_desktop_cannot_name_the_app_a_restricting_list_refuses_and_an_empty_one_does_not() {
+    let blind = || {
+        let mut desktop = MockDesktop::new();
+        desktop.windows = None;
+        desktop
+    };
+    // The user named an app to keep out of: an action that cannot be
+    // placed is not performed.
+    let mut config = with_app_lists();
+    config.privacy.private_apps = Vec::new();
+    let model = ScriptedModel::new(vec![click_at(250, 400), done()]);
+    let mut desktop = blind();
+    let mut ui = ScriptedUi::default();
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(desktop.performed().is_empty());
+    assert!(told(&model, 1).contains("could not check which app this goes to"), "{}", told(&model, 1));
+    assert!(ui.confirmations.is_empty());
+
+    // With nothing listed there is nothing to enforce: the action runs,
+    // and the user is told once that apps are not asked about here.
+    let mut config = asking();
+    config.sites.unlisted = Unlisted::Allow;
+    config.privacy.private_apps = Vec::new();
+    let model = ScriptedModel::new(vec![click_at(250, 400), click_at(250, 500), done()]);
+    let mut desktop = blind();
+    let mut ui = ScriptedUi::default();
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 2);
+    let said: Vec<String> =
+        infos(&ui).into_iter().filter(|info| info.contains("apps are not asked about")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+}
+
+#[test]
+fn a_site_and_an_app_that_are_both_unlisted_are_put_in_one_prompt() {
+    let model = ScriptedModel::new(vec![click_at(400, 400), click_at(400, 500), done()]);
+    let mut desktop = browsing(Some("https://shop.example/cart"));
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&asking(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(ui.confirmations.len(), 1, "{:?}", ui.confirmations);
+    assert_eq!(ui.confirmations[0].1, Reason::App);
+    assert!(
+        ui.prompts[0].ends_with(
+            ", in Safari, which is not on your list of apps, at shop.example, which is not on your list of sites"
+        ),
+        "{}",
+        ui.prompts[0]
+    );
+    // One yes covers both, for the rest of the task.
+    assert_eq!(desktop.performed().len(), 2);
+}
+
+#[test]
+fn a_window_that_is_not_an_apps_own_is_looked_through() {
+    // An overlay of some utility covers the whole screen and shows nothing.
+    let overlay = Window {
+        app: "Screen Helper".into(),
+        area: Area { x: 0, y: 0, w: 1512, h: 982 },
+        covers: false,
+        ordinary: false,
+    };
+    let model = ScriptedModel::new(vec![click_at(250, 400), click_at(1250, 400), done()]);
+    let mut desktop = three_apps();
+    desktop.windows.as_mut().unwrap().insert(0, overlay);
+    let mut ui = ScriptedUi::default();
+    run(&with_app_lists(), &model, &mut desktop, &mut ui, RunOptions::default());
+    // The click in Bear is within its right; the one in Messages is
+    // refused all the same.
+    assert!(ui.confirmations.is_empty(), "{:?}", ui.confirmations);
+    assert_eq!(desktop.performed().len(), 1);
+    assert!(told(&model, 2).contains("Messages is on the user's list of apps that ClawDive never uses"));
 }

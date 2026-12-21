@@ -121,6 +121,18 @@ enum Command {
         #[command(subcommand)]
         command: ApprovalCommand,
     },
+    /// Show or change which web sites ClawDive may use: the sites it uses
+    /// without asking, the sites it never uses, and what happens with the
+    /// rest.
+    Sites {
+        #[command(subcommand)]
+        command: SitesCommand,
+    },
+    /// Show or change which apps ClawDive may use, and for what.
+    Apps {
+        #[command(subcommand)]
+        command: AppsCommand,
+    },
     /// Turn a recording of speech into text with the model under
     /// `[models.voice]`, and print the text. The Mac app uses this for a
     /// dictated task when `[voice] engine = "model"`.
@@ -202,6 +214,95 @@ struct ToolChoice {
     allow: Vec<String>,
     read_freely: bool,
     remove: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum SitesCommand {
+    /// Show the two lists and what happens with a site that is on neither.
+    List {
+        /// Config file to read instead of ~/.config/clawdive/config.toml.
+        #[arg(long, env = "CLAWDIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Let ClawDive use these sites without asking. A site stands for its
+    /// subdomains too, and may go on with the start of a path:
+    /// wikipedia.org, github.com/rust-lang.
+    Allow {
+        /// The sites.
+        #[arg(required = true)]
+        sites: Vec<String>,
+        /// Config file to change instead of ~/.config/clawdive/config.toml.
+        #[arg(long, env = "CLAWDIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Keep ClawDive off these sites. It is refused there and you are not asked.
+    Block {
+        /// The sites.
+        #[arg(required = true)]
+        sites: Vec<String>,
+        /// Config file to change instead of ~/.config/clawdive/config.toml.
+        #[arg(long, env = "CLAWDIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Take these sites off both lists.
+    Remove {
+        /// The sites.
+        #[arg(required = true)]
+        sites: Vec<String>,
+        /// Config file to change instead of ~/.config/clawdive/config.toml.
+        #[arg(long, env = "CLAWDIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Say where an address stands with the lists. Exits with 1 for one
+    /// that ClawDive would not use.
+    Check {
+        /// The address, such as https://example.com/page.
+        address: String,
+        /// Config file to read instead of ~/.config/clawdive/config.toml.
+        #[arg(long, env = "CLAWDIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AppsCommand {
+    /// Show the lists and what happens with an app that is on none.
+    List {
+        /// Config file to read instead of ~/.config/clawdive/config.toml.
+        #[arg(long, env = "CLAWDIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Let ClawDive use these apps without asking, by name as in the Dock.
+    Allow {
+        /// The apps.
+        #[arg(required = true)]
+        apps: Vec<String>,
+        /// What it may do there. "full": everything. "read": look around,
+        /// with typing and changing asked about.
+        #[arg(long, default_value = "full")]
+        right: String,
+        /// Config file to change instead of ~/.config/clawdive/config.toml.
+        #[arg(long, env = "CLAWDIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Keep ClawDive out of these apps. It is refused there and you are not asked.
+    Never {
+        /// The apps.
+        #[arg(required = true)]
+        apps: Vec<String>,
+        /// Config file to change instead of ~/.config/clawdive/config.toml.
+        #[arg(long, env = "CLAWDIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Take these apps off every list.
+    Remove {
+        /// The apps.
+        #[arg(required = true)]
+        apps: Vec<String>,
+        /// Config file to change instead of ~/.config/clawdive/config.toml.
+        #[arg(long, env = "CLAWDIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1173,6 +1274,125 @@ fn command_set(
     Ok(ExitCode::SUCCESS)
 }
 
+/// The config file a command reads or changes, and its settings: the
+/// built-in ones where the file is not there yet.
+fn lists_file(file: &Option<PathBuf>) -> Result<(PathBuf, Config)> {
+    let file = file
+        .clone()
+        .or_else(config::default_path)
+        .context("cannot tell where the config file is: HOME is not set")?;
+    let config = if file.exists() { Config::load(&file)? } else { Config::default() };
+    Ok((file, config))
+}
+
+/// One list, a line per entry, or a note that it is empty.
+fn print_list(title: &str, entries: &[String]) {
+    println!("{title}");
+    if entries.is_empty() {
+        println!("  (none)");
+    }
+    for entry in entries {
+        println!("  {entry}");
+    }
+}
+
+fn unlisted_note(unlisted: config::Unlisted, what: &str) -> String {
+    match unlisted {
+        config::Unlisted::Ask => format!("Any other {what}: you are asked, once per task."),
+        config::Unlisted::Allow => format!("Any other {what}: used without asking."),
+        config::Unlisted::Block => format!("Any other {what}: not used, and you are not asked."),
+    }
+}
+
+fn command_sites(command: &SitesCommand) -> Result<ExitCode> {
+    use clawdive::lists::{self, List, Lists, Ruling};
+    let change = |file: &Option<PathBuf>, sites: &[String], onto: Option<List>| -> Result<ExitCode> {
+        let (file, _) = lists_file(file)?;
+        let written = lists::change(&file, sites, true, onto)?;
+        let what = match onto {
+            Some(List::SitesAllow) => "allowed",
+            Some(_) => "blocked",
+            None => "taken off the lists",
+        };
+        eprintln!("{what}: {}. Saved to {}", written.join(", "), file.display());
+        Ok(ExitCode::SUCCESS)
+    };
+    match command {
+        SitesCommand::List { config } => {
+            let (_, config) = lists_file(config)?;
+            print_list("Used without asking:", &config.sites.allow);
+            print_list("Never used:", &config.sites.block);
+            println!("{}", unlisted_note(config.sites.unlisted, "site"));
+            Ok(ExitCode::SUCCESS)
+        }
+        SitesCommand::Allow { sites, config } => change(config, sites, Some(List::SitesAllow)),
+        SitesCommand::Block { sites, config } => change(config, sites, Some(List::SitesBlock)),
+        SitesCommand::Remove { sites, config } => change(config, sites, None),
+        SitesCommand::Check { address, config } => {
+            let (_, config) = lists_file(config)?;
+            // An address written without https:// is read as a browser would.
+            let place = clawdive_core::sites::typed_place(address, true)
+                .with_context(|| format!("{address:?} is not a web address"))?;
+            match Lists::from_config(&config)?.site(&place) {
+                Ruling::Free => {
+                    println!("{}: used without asking", place.site());
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ruling::Ask(site) => {
+                    println!("{site}: on neither list, so you are asked, once per task");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ruling::Refuse(_) => {
+                    println!("{}: not used, and you are not asked", place.site());
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
+    }
+}
+
+fn command_apps(command: &AppsCommand) -> Result<ExitCode> {
+    use clawdive::lists::{self, List};
+    let change = |file: &Option<PathBuf>, apps: &[String], onto: Option<List>| -> Result<ExitCode> {
+        let (file, _) = lists_file(file)?;
+        let written = lists::change(&file, apps, false, onto)?;
+        let what = match onto {
+            Some(List::AppsFull) => "allowed for everything",
+            Some(List::AppsRead) => "allowed for looking around",
+            Some(_) => "never used",
+            None => "taken off the lists",
+        };
+        eprintln!("{what}: {}. Saved to {}", written.join(", "), file.display());
+        Ok(ExitCode::SUCCESS)
+    };
+    match command {
+        AppsCommand::List { config } => {
+            let (_, config) = lists_file(config)?;
+            print_list("Used for everything:", &config.apps.full);
+            print_list("Used for looking around; typing and changing are asked about:", &config.apps.read);
+            print_list("Never used:", &config.apps.never);
+            println!("{}", unlisted_note(config.apps.unlisted, "app"));
+            if !config.privacy.private_apps.is_empty() {
+                println!(
+                    "Kept private as well, under [privacy]: never used, and blanked in screenshots: {}",
+                    config.privacy.private_apps.join(", ")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AppsCommand::Allow { apps, right, config } => {
+            let list = match clawdive_core::apps::Right::parse(right) {
+                Some(clawdive_core::apps::Right::Full) => List::AppsFull,
+                Some(clawdive_core::apps::Right::Read) => List::AppsRead,
+                None => bail!("--right takes full or read, not {right:?}"),
+            };
+            change(config, apps, Some(list))
+        }
+        AppsCommand::Never { apps, config } => change(config, apps, Some(List::AppsNever)),
+        AppsCommand::Remove { apps, config } => change(config, apps, None),
+    }
+}
+
 /// What `clawdive tools --list` shows, as JSON.
 fn command_tools_json(settings: &Settings) -> Result<ExitCode> {
     use clawdive::catalogue;
@@ -1591,6 +1811,8 @@ fn main() -> ExitCode {
             command_mcp(settings, *dry_run, trace_dir.clone(), *wait_secs, &transport)
         }
         Command::Approval { command } => command_approval(command),
+        Command::Sites { command } => command_sites(command),
+        Command::Apps { command } => command_apps(command),
         Command::Key { command } => command_key(command),
         Command::Transcribe { file, settings } => command_transcribe(file, settings),
         Command::Service { command } => command_service(command),

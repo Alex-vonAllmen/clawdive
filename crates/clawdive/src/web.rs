@@ -250,16 +250,36 @@ pub struct Fetched {
 /// Fetches `address` with a `GET`, following redirects to public addresses
 /// only, and reads at most `limit` bytes.
 pub fn get(address: &str, limit: usize, timeout: Duration) -> Result<Fetched> {
-    request(address, limit, timeout, true)
+    request(address, limit, timeout, true, &|_| Ok(()))
 }
 
 /// The same without the check that the address is public. For tests, which
 /// serve their pages from this machine.
 pub fn get_unchecked(address: &str, limit: usize, timeout: Duration) -> Result<Fetched> {
-    request(address, limit, timeout, false)
+    request(address, limit, timeout, false, &|_| Ok(()))
 }
 
-fn request(address: &str, limit: usize, timeout: Duration, public_only: bool) -> Result<Fetched> {
+/// Fetches `address`, asking `may_follow` before each redirect is followed.
+/// Its error ends the request and is the request's error. The address the
+/// request starts at is the caller's to check. `public_only` refuses
+/// addresses on this machine and the local network, at every step.
+pub fn get_where(
+    address: &str,
+    limit: usize,
+    timeout: Duration,
+    public_only: bool,
+    may_follow: &dyn Fn(&Address) -> Result<()>,
+) -> Result<Fetched> {
+    request(address, limit, timeout, public_only, may_follow)
+}
+
+fn request(
+    address: &str,
+    limit: usize,
+    timeout: Duration,
+    public_only: bool,
+    may_follow: &dyn Fn(&Address) -> Result<()>,
+) -> Result<Fetched> {
     let mut address = Address::parse(address)?;
     let connector = Arc::new(native_tls::TlsConnector::new().context("setting up TLS")?);
     for _ in 0..=MAX_REDIRECTS {
@@ -293,6 +313,7 @@ fn request(address: &str, limit: usize, timeout: Duration, public_only: bool) ->
                 .and_then(|to| address.join(to))
                 .ok_or_else(|| anyhow!("{} redirects without saying where to", address.host))?;
             address = Address::parse(&to)?;
+            may_follow(&address)?;
             continue;
         }
         let kind = response

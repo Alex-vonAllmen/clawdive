@@ -291,6 +291,17 @@ fn unreachable_server_is_a_transport_error() {
     assert!(matches!(error, LlmError::Transport(_)), "{error:?}");
 }
 
+/// A config file under which sites and apps that are on no list are used
+/// unasked, for tests whose subject is something else. The directory goes
+/// when the returned handle does.
+fn nothing_listed_is_asked_about() -> (tempfile::TempDir, String) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    std::fs::write(&config, "[sites]\nunlisted = \"allow\"\n\n[apps]\nunlisted = \"allow\"\n").unwrap();
+    let path = config.to_str().unwrap().to_string();
+    (directory, path)
+}
+
 fn clawdive() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_clawdive"));
     // Keep the developer's own config file and keys out of the test.
@@ -733,6 +744,85 @@ fn engine_never_asks_the_host_to_perform_a_declined_action() {
 }
 
 #[test]
+fn engine_asks_the_host_which_page_is_in_front_and_names_site_and_app_in_the_prompt() {
+    let script = || {
+        serve(vec![
+            (200, openai_batch(json!([{"action": "click", "x": 320, "y": 200}]))),
+            (200, openai_batch(json!([{"action": "done", "summary": "Clicked."}]))),
+        ])
+    };
+    // Safari fills the screen and shows a page of a shop.
+    let safari = || json!([{"app": "Safari", "x": 0, "y": 0, "w": 1280, "h": 800, "layer": 0}]);
+    let browsing = |approve: bool| {
+        move |request: &Value, _: &mut EngineHost| match request["type"].as_str() {
+            Some("capture") => capture_reply(),
+            Some("page") => json!({"ok": true, "address": "https://www.shop.example/cart?item=1"}),
+            Some("confirm") => json!({"approved": approve}),
+            _ => json!({"ok": true}),
+        }
+    };
+
+    // Nothing is listed: the app and the site are put to the user in one
+    // prompt, which carries both for a host that offers to list them.
+    let (address, _seen) = script();
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["page", "windows"]}));
+    host.windows = safari();
+    let finished = host.run("buy it", browsing(true));
+    assert_eq!(finished["outcome"], "done");
+    let confirms = host.of_type("confirm");
+    assert_eq!(confirms.len(), 1);
+    assert_eq!(
+        confirms[0]["action"],
+        "click at (320, 200), in Safari, which is not on your list of apps, at shop.example, which is not on \
+         your list of sites"
+    );
+    assert_eq!(confirms[0]["reason"], "your list of apps does not cover this use of the app");
+    assert_eq!(confirms[0]["site"], "shop.example");
+    assert_eq!(confirms[0]["app"], json!({"name": "Safari", "right": "read"}));
+    assert!(!host.of_type("page").is_empty());
+    assert_eq!(host.of_type("perform").len(), 1);
+
+    // The site is blocked and the app allowed: nobody is asked, nothing is
+    // done on the page, and the model is told why.
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    std::fs::write(&config, "[sites]\nblock = [\"shop.example\"]\n\n[apps]\nfull = [\"Safari\"]\n").unwrap();
+    let (address, seen) = script();
+    let mut host =
+        EngineHost::start(&["--base-url", &address, "--model", "fake", "--config", config.to_str().unwrap()]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["page", "windows"]}));
+    host.windows = safari();
+    host.run("buy it", browsing(true));
+    assert!(host.of_type("confirm").is_empty());
+    assert!(host.of_type("perform").is_empty());
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    let told = requests[1].body.to_string();
+    assert!(told.contains("shows a page of shop.example, and nothing is done on it"), "{told}");
+    // The first screenshot went out with the page blanked and said so.
+    assert!(requests[0].body.to_string().contains("a page of shop.example, a site you may not use"));
+    let infos: Vec<String> =
+        host.of_type("info").iter().filter_map(|info| info["text"].as_str().map(str::to_string)).collect();
+    assert!(infos.iter().any(|info| info.contains("the page of shop.example")), "{infos:?}");
+
+    // A host that has not said it can tell which page is in front is not
+    // asked, so that one written before this request existed is not left
+    // waiting.
+    let (_kept, config) = nothing_listed_is_asked_about();
+    let (address, _seen) = script();
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake", "--config", &config]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["windows"]}));
+    host.windows = safari();
+    host.run("buy it", browsing(true));
+    assert!(host.of_type("page").is_empty());
+    assert!(host.of_type("confirm").is_empty());
+    assert_eq!(host.of_type("perform").len(), 1);
+}
+
+#[test]
 fn engine_asks_the_host_what_a_click_lands_on_if_the_host_can_say() {
     let script = || {
         serve(vec![
@@ -1047,7 +1137,8 @@ fn engine_passes_host_failures_and_answers_back_to_the_model() {
         (200, openai_batch(json!([{"action": "ask", "question": "Which colour?"}]))),
         (200, openai_batch(json!([{"action": "done", "summary": "ok"}]))),
     ]);
-    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    let (_kept, config) = nothing_listed_is_asked_about();
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake", "--config", &config]);
     assert_eq!(host.recv()["type"], "ready");
     let finished = host.run("try", |request, _| match request["type"].as_str() {
         Some("capture") => capture_reply(),
@@ -1278,6 +1369,8 @@ fn send_step() -> Step {
         declared_consequential: true,
         note: Some("Reply to Sam".into()),
         lands_on: None,
+        off_site: None,
+        off_app: None,
     }
 }
 
@@ -2164,7 +2257,8 @@ fn mcp_runs_a_task_for_a_client_of_the_older_protocol() {
         ),
         (200, openai_batch(json!([{"action": "done", "summary": "Typed the list."}]))),
     ]);
-    let mut client = McpClient::start(&model, &[], &[]);
+    let (_kept, config) = nothing_listed_is_asked_about();
+    let mut client = McpClient::start(&model, &["--config", &config], &[]);
 
     // The handshake. A revision the server does not know gets its newest
     // handshake-based one back.

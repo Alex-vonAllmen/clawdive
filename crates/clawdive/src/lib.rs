@@ -8,6 +8,7 @@
 //! * [`agent`]: the loop that ties them together.
 //! * [`engine`]: the same loop driven by a host app over JSON Lines.
 //! * [`mcp`]: the same loop offered to other agents as an MCP server.
+//! * [`lists`]: the user's lists of web sites and apps, and the answers of one task.
 //! * [`privacy`]: blanking secrets in text before it leaves the Mac.
 //! * [`settings`]: reading and changing the config file for the app's settings window.
 //! * [`settle`]: telling when the screen has stopped changing after an action.
@@ -28,6 +29,7 @@ pub mod commands;
 pub mod config;
 pub mod desktop;
 pub mod engine;
+pub mod lists;
 pub mod llm;
 pub mod mcp;
 pub mod privacy;

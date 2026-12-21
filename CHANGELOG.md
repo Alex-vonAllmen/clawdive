@@ -1,5 +1,13 @@
 # Changes
 
+## Not yet released
+
+**Lists of sites and apps.** `[sites]` and `[apps]` say where the agent may work: what is on a list is used unasked, what is blocked is refused without a question, and the rest is asked about once per task. Apps have a right each, everything or looking around. In the Mac app the page a browser shows is held to the list of sites however the browser got there, and a blocked page is blacked out before the screenshot is sent. Prompts name the site and the app and can put them on the list. `clawdive sites` and `clawdive apps` edit the lists. With nothing listed, a task now asks about each app and site it uses; `unlisted = "allow"` restores the old behaviour. See [docs/sites-and-apps.md](docs/sites-and-apps.md).
+
+**A change to the approval log shows.** Entries are numbered and chained by a hash, the last one is also kept in the Keychain, and a phone notification names the entry it belongs to. `clawdive approval verify` checks all three. See [docs/approval-log-integrity.md](docs/approval-log-integrity.md).
+
+Neither has run on a real Mac yet.
+
 ## 0.2.0
 
 The first version with the Mac app in it.

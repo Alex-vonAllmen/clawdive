@@ -185,6 +185,15 @@ pub trait Desktop {
         None
     }
 
+    /// The address of the web page in the front window, if the app in
+    /// front is a browser and the desktop can read it there. Used to keep
+    /// the agent off sites the user has blocked, whichever way it got
+    /// there. `None` where the desktop cannot tell: the page is then not
+    /// checked.
+    fn page_address(&mut self) -> Option<String> {
+        None
+    }
+
     /// Brings the application with that identifier to the front.
     fn activate(&mut self, _id: &str) {}
 

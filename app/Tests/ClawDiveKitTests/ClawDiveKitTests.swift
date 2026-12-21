@@ -930,3 +930,76 @@ final class ShortcutTextTests: XCTestCase {
         _ = ControlInspector.focusedField()
     }
 }
+
+final class ListsTests: XCTestCase {
+    func testAPromptThatNamesASiteOrAnAppOffersToListIt() {
+        // Most prompts name neither.
+        XCTAssertNil(Listing(request: ["type": "confirm", "action": "click at (1, 2)"]))
+        XCTAssertNil(Listing(request: ["site": "  ", "app": ["name": ""]]))
+
+        let site = Listing(request: ["site": "shop.example"])
+        XCTAssertEqual(site?.commands, [["sites", "allow", "--", "shop.example"]])
+        XCTAssertEqual(site?.names, "shop.example")
+
+        let both = Listing(request: ["site": "shop.example", "app": ["name": "Safari", "right": "read"]])
+        XCTAssertEqual(
+            both?.commands,
+            [["sites", "allow", "--", "shop.example"], ["apps", "allow", "--right", "read", "--", "Safari"]])
+        XCTAssertEqual(both?.names, "shop.example and Safari")
+        XCTAssertTrue(both?.explanation.contains("for looking around") == true)
+
+        // An app's name can be text the model chose. It is passed after
+        // "--", so it is read as a name whatever it looks like, and a right
+        // the engine did not name counts as the greater one.
+        let odd = Listing(request: ["app": ["name": "--config=/tmp/x", "right": "anything"]])
+        XCTAssertEqual(odd?.commands, [["apps", "allow", "--right", "full", "--", "--config=/tmp/x"]])
+        XCTAssertNil(Listing(request: ["app": ["name": "two\nlines"]]))
+    }
+
+    func testOnlyABrowsersWebAddressIsPassedOn() {
+        XCTAssertTrue(PageAddress.isBrowser(bundleID: "com.apple.Safari"))
+        XCTAssertTrue(PageAddress.isBrowser(bundleID: "com.google.Chrome"))
+        XCTAssertFalse(PageAddress.isBrowser(bundleID: "com.tinyspeck.slackmacgap"))
+        XCTAssertFalse(PageAddress.isBrowser(bundleID: nil))
+
+        XCTAssertEqual(PageAddress.usable(" https://example.com/a?b=1 "), "https://example.com/a?b=1")
+        XCTAssertEqual(PageAddress.usable("HTTP://example.com"), "HTTP://example.com")
+        for none in ["", "about:blank", "chrome://settings", "file:///Users/x/page.html", "example.com"] {
+            XCTAssertNil(PageAddress.usable(none), none)
+        }
+        XCTAssertNil(PageAddress.usable(nil))
+        // The real call comes back, with or without the permission.
+        _ = PageAddress.inFront()
+    }
+
+    func testTheListsAreReadFromTheEnginesDescriptionAndOnlyChangesAreWritten() {
+        let described: JSONObject = [
+            "config": [
+                "sites": ["unlisted": "block", "allow": ["wikipedia.org"], "block": ["facebook.com"]],
+                "apps": ["unlisted": "ask", "full": ["Safari"], "read": ["Bear"], "never": ["Messages"]],
+            ]
+        ]
+        guard var snapshot = SettingsSnapshot(json: described) else { return XCTFail("not read") }
+        XCTAssertEqual(snapshot.sitesUnlisted, "block")
+        XCTAssertEqual(snapshot.sitesAllow, ["wikipedia.org"])
+        XCTAssertEqual(snapshot.sitesBlock, ["facebook.com"])
+        XCTAssertEqual(snapshot.appsFull, ["Safari"])
+        XCTAssertEqual(snapshot.appsRead, ["Bear"])
+        XCTAssertEqual(snapshot.appsNever, ["Messages"])
+        XCTAssertEqual(snapshot.appsUnlisted, "ask")
+
+        // A description from an engine that has no lists yet asks.
+        XCTAssertEqual(SettingsSnapshot(json: ["config": [String: Any]()])?.sitesUnlisted, "ask")
+
+        let old = snapshot
+        snapshot.sitesAllow.append("github.com/rust-lang")
+        snapshot.appsUnlisted = "allow"
+        let arguments = snapshot.arguments(changingFrom: old) ?? []
+        let json = arguments.firstIndex(of: "--json").map { arguments[$0 + 1] } ?? ""
+        let set = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? JSONObject ?? [:]
+        XCTAssertEqual(set["sites.allow"] as? [String], ["wikipedia.org", "github.com/rust-lang"])
+        XCTAssertEqual(set["apps.unlisted"] as? String, "allow")
+        XCTAssertNil(set["sites.block"])
+        XCTAssertNil(set["apps.full"])
+    }
+}

@@ -309,6 +309,18 @@ impl Ui for TerminalUi {
             }
         }
         eprintln!("  needs approval: {reason}");
+        // A yes holds for this task. How to make it hold for good is said
+        // here, since this prompt has no button for it.
+        if let Some(site) = &step.off_site {
+            eprintln!("  to allow this site for good: clawdive sites allow {site}");
+        }
+        if let Some(app) = &step.off_app {
+            eprintln!(
+                "  to allow this app for good: clawdive apps allow {:?} --right {}",
+                app.name,
+                app.needs.name()
+            );
+        }
         match Self::read_line("  allow? [y/N] ") {
             Some(answer) => matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"),
             None => {

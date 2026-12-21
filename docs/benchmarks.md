@@ -14,6 +14,8 @@ clawdive run "the task, exactly as written"
 
 Before a run, note the commit (`clawdive --version`) and the models in use (`clawdive config`). Start from the state the task describes, and with nothing left over from an earlier run.
 
+Since the lists of sites and apps, a run with nothing listed is asked about every app and site it uses, and the time spent answering is in its total. For runs that are to be compared, either set `unlisted = "allow"` under `[sites]` and `[apps]`, or list what the task needs beforehand (`clawdive sites list`, `clawdive apps list`), and note which.
+
 ## What to record
 
 | Field | Meaning |
