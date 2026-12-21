@@ -21,6 +21,9 @@ final class SettingsModel: ObservableObject {
     @Published var patternsText = ""
     /// The apps kept out of screenshots as typed, one per line.
     @Published var privateAppsText = ""
+    /// The lists of sites and apps as typed, one entry per line, by the
+    /// setting each belongs to.
+    @Published var listText: [String: String] = [:]
     /// A new API key. Never read back from the file, only written to it.
     @Published var apiKey = ""
     /// A key for the voice model, typed and not yet saved.
@@ -58,6 +61,32 @@ final class SettingsModel: ObservableObject {
             .filter { !$0.isEmpty }
     }
 
+    /// The settings that are lists of sites and apps, with where each is
+    /// kept in a snapshot.
+    private static let lists: [(String, WritableKeyPath<SettingsSnapshot, [String]>)] = [
+        ("sites.allow", \.sitesAllow), ("sites.block", \.sitesBlock),
+        ("apps.full", \.appsFull), ("apps.read", \.appsRead), ("apps.never", \.appsNever),
+    ]
+
+    /// The entries typed for one of those lists.
+    private func typedList(_ setting: String) -> [String] {
+        (listText[setting] ?? "").split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Shows the lists of `snapshot` in the text boxes.
+    private func showLists(of snapshot: SettingsSnapshot) {
+        for (setting, list) in Self.lists {
+            listText[setting] = snapshot[keyPath: list].joined(separator: "\n")
+        }
+    }
+
+    /// The text box of one of those lists.
+    func listBinding(_ setting: String) -> Binding<String> {
+        Binding(get: { self.listText[setting] ?? "" }, set: { self.listText[setting] = $0 })
+    }
+
     private var typedPrivateApps: [String] {
         privateAppsText.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -68,6 +97,7 @@ final class SettingsModel: ObservableObject {
         draft != saved || tools != savedTools || !apiKey.isEmpty || !voiceApiKey.isEmpty
             || typedPatterns != saved.patterns
             || typedPrivateApps != saved.privateApps
+            || Self.lists.contains { typedList($0.0) != saved[keyPath: $0.1] }
     }
 
     private func note(_ text: String, failed: Bool = false) {
@@ -100,6 +130,7 @@ final class SettingsModel: ObservableObject {
                 self.savedTools = tools
                 self.patternsText = snapshot.patterns.joined(separator: "\n")
                 self.privateAppsText = snapshot.privateApps.joined(separator: "\n")
+                self.showLists(of: snapshot)
                 self.apiKey = ""
                 self.voiceApiKey = ""
                 if let problem = snapshot.problem {
@@ -163,6 +194,7 @@ final class SettingsModel: ObservableObject {
         tools = savedTools
         patternsText = saved.patterns.joined(separator: "\n")
         privateAppsText = saved.privateApps.joined(separator: "\n")
+        showLists(of: saved)
         apiKey = ""
         voiceApiKey = ""
         note("")
@@ -178,6 +210,9 @@ final class SettingsModel: ObservableObject {
         stopRecording()
         draft.patterns = typedPatterns
         draft.privateApps = typedPrivateApps
+        for (setting, list) in Self.lists {
+            draft[keyPath: list] = typedList(setting)
+        }
         let (draft, saved, tools, savedTools, apiKey, envFile) =
             (self.draft, self.saved, self.tools, self.savedTools, self.apiKey, self.envFile)
         let voiceApiKey = self.voiceApiKey
@@ -627,15 +662,20 @@ struct SettingsView: View {
         }
     }
 
+    /// A list edited as text, one entry per line.
+    private func listEditor(_ setting: String) -> some View {
+        TextEditor(text: model.listBinding(setting)).font(.system(.body, design: .monospaced))
+    }
+
     private var lists: some View {
         Form {
             Section("Web sites") {
                 unlistedPicker("A site that is on neither list", selection: $model.draft.sitesUnlisted)
                 LabeledContent("Used without asking") {
-                    LinesEditor(lines: $model.draft.sitesAllow).frame(height: 70)
+                    listEditor("sites.allow").frame(height: 70)
                 }
                 LabeledContent("Never used") {
-                    LinesEditor(lines: $model.draft.sitesBlock).frame(height: 54)
+                    listEditor("sites.block").frame(height: 54)
                 }
                 hint("One site per line. A site stands for its subdomains too, and may go on with the start of a "
                     + "path: wikipedia.org, github.com/rust-lang. Where both lists match, the more specific entry "
@@ -646,13 +686,13 @@ struct SettingsView: View {
             Section("Apps") {
                 unlistedPicker("An app that is on none of the lists", selection: $model.draft.appsUnlisted)
                 LabeledContent("Used for everything") {
-                    LinesEditor(lines: $model.draft.appsFull).frame(height: 54)
+                    listEditor("apps.full").frame(height: 54)
                 }
                 LabeledContent("Only looked around in") {
-                    LinesEditor(lines: $model.draft.appsRead).frame(height: 54)
+                    listEditor("apps.read").frame(height: 54)
                 }
                 LabeledContent("Never used") {
-                    LinesEditor(lines: $model.draft.appsNever).frame(height: 54)
+                    listEditor("apps.never").frame(height: 54)
                 }
                 hint("One app per line, by the name it has in the Dock. Looking around is clicking, scrolling, "
                     + "finding and copying; typing, pasting, menus and other changes are then asked about. A "
@@ -698,32 +738,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-    }
-}
-
-/// A list edited as text, one entry per line.
-struct LinesEditor: View {
-    @Binding var lines: [String]
-    @State private var text = ""
-
-    private static func entries(_ text: String) -> [String] {
-        text.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-    }
-
-    var body: some View {
-        TextEditor(text: $text)
-            .font(.system(.body, design: .monospaced))
-            .onAppear { text = lines.joined(separator: "\n") }
-            .onChange(of: text) {
-                let typed = Self.entries(text)
-                if typed != lines { lines = typed }
-            }
-            // The list changed from outside: reverted, or read afresh.
-            .onChange(of: lines) {
-                if Self.entries(text) != lines { text = lines.joined(separator: "\n") }
-            }
     }
 }
 
