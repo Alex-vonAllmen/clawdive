@@ -620,7 +620,15 @@ final class ShortcutTextTests: XCTestCase {
              "kCGWindowBounds": ["X": 0, "Y": 0, "Width": 300, "Height": 60]],
             ["kCGWindowOwnerName": "Broken", "kCGWindowOwnerPID": 505],
         ]
-        let windows = WindowList.parse(raw, ownPID: 999)
+        var asked: [Int32] = []
+        let windows = WindowList.parse(raw + [raw[1]], ownPID: 999) { pid in
+            asked.append(pid)
+            return pid == 503 ? "com.1password.1password" : nil
+        }.dropLast()
+        // Each process is asked once which app it is, however many windows it has.
+        XCTAssertEqual(asked, [1, 501, 502, 503])
+        XCTAssertEqual(windows.map(\.bundle), ["", "", "", "com.1password.1password"])
+        XCTAssertEqual(windows[3].wire["bundle"] as? String, "com.1password.1password")
         XCTAssertEqual(windows.map(\.app), ["Window Server", "Safari", "Overlay", "1Password"])
         XCTAssertEqual(windows.map(\.covers), [false, true, false, true])
         XCTAssertEqual(windows[1].x, 10.5)
@@ -637,7 +645,17 @@ final class ShortcutTextTests: XCTestCase {
         XCTAssertTrue(WindowList.isPrivate("1password", among: ["1Password"]))
         XCTAssertTrue(WindowList.isPrivate("Signal", among: ["signal.app "]))
         XCTAssertFalse(WindowList.isPrivate("Signal Helper", among: ["Signal"]))
-        XCTAssertEqual(WindowList.privateProcesses(in: windows, names: ["1password", "Notes"]), [503])
+        XCTAssertEqual(WindowList.privateProcesses(in: Array(windows), names: ["1password", "Notes"]), [503])
+
+        // A line of a list can be the app's identifier instead, which is
+        // compared the same way. A name alone does not match it.
+        XCTAssertTrue(WindowList.isPrivate("Passwörter", bundle: "com.apple.Passwords", among: ["com.apple.passwords"]))
+        XCTAssertTrue(WindowList.names("dev.example.app", app: "Example", bundle: "dev.example.app"))
+        XCTAssertFalse(WindowList.isPrivate("Passwords", among: ["com.apple.Passwords"]))
+        XCTAssertFalse(WindowList.isPrivate("Passwords", bundle: "com.example.other", among: ["com.apple.Passwords"]))
+        XCTAssertFalse(WindowList.names(" ", app: "", bundle: ""))
+        XCTAssertEqual(
+            WindowList.privateProcesses(in: Array(windows), names: ["com.1password.1password"]), [503])
     }
 
     func testTheWindowListCanBeReadOnThisMachine() {
@@ -951,6 +969,17 @@ final class ListsTests: XCTestCase {
         // An app's name can be text the model chose. It is passed after
         // "--", so it is read as a name whatever it looks like, and a right
         // the engine did not name counts as the greater one.
+        // With the app's identifier, it is listed by that, and a line
+        // that has it by name is taken off.
+        let known = Listing(request: ["app": ["name": "Notizen", "right": "full", "bundle": "com.apple.Notes"]])
+        XCTAssertEqual(
+            known?.commands,
+            [["apps", "remove", "--", "Notizen"], ["apps", "allow", "--right", "full", "--", "com.apple.Notes"]])
+        XCTAssertEqual(known?.names, "Notizen")
+        // What is not an identifier is not used as one.
+        let unknown = Listing(request: ["app": ["name": "Notes", "right": "read", "bundle": "--config=/tmp/x"]])
+        XCTAssertEqual(unknown?.commands, [["apps", "allow", "--right", "read", "--", "Notes"]])
+
         let odd = Listing(request: ["app": ["name": "--config=/tmp/x", "right": "anything"]])
         XCTAssertEqual(odd?.commands, [["apps", "allow", "--right", "full", "--", "--config=/tmp/x"]])
         XCTAssertNil(Listing(request: ["app": ["name": "two\nlines"]]))
@@ -1181,6 +1210,126 @@ final class SchedulingTests: XCTestCase {
         XCTAssertEqual(task.scheduleText, "weekdays at 08:30")
         XCTAssertNil(task.json["schedule"])
         XCTAssertNil(task.json["schedule_text"])
+    }
+}
+
+final class InstalledAppsTests: XCTestCase {
+    /// A folder that is an app as far as its Info.plist goes.
+    private func makeApp(_ name: String, bundle: String?, in folder: URL) throws -> URL {
+        let app = folder.appendingPathComponent("\(name).app")
+        let contents = app.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        var info: [String: Any] = ["CFBundleName": name, "CFBundlePackageType": "APPL"]
+        if let bundle { info["CFBundleIdentifier"] = bundle }
+        let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        try data.write(to: contents.appendingPathComponent("Info.plist"))
+        return app
+    }
+
+    func testAnAppIsReadFromItsFolderAndListedByItsIdentifier() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let notes = try XCTUnwrap(InstalledApps.at(try makeApp("Notes Copy", bundle: "com.example.notes-copy", in: folder)))
+        XCTAssertEqual(notes.name, "Notes Copy")
+        XCTAssertEqual(notes.bundle, "com.example.notes-copy")
+        XCTAssertEqual(notes.entry, "com.example.notes-copy")
+        XCTAssertTrue(notes.path.hasSuffix("/Notes Copy.app"))
+        // An app that names no identifier is listed by its name.
+        let plain = try XCTUnwrap(InstalledApps.at(try makeApp("Plain", bundle: nil, in: folder)))
+        XCTAssertEqual(plain.entry, "Plain")
+        // What is no app is none: a folder of another kind, a missing one.
+        XCTAssertNil(InstalledApps.at(folder))
+        XCTAssertNil(InstalledApps.at(folder.appendingPathComponent("Missing.app")))
+
+        // A path stands for the app there; a path that is not absolute for none.
+        XCTAssertEqual(InstalledApps.find(notes.path), notes)
+        XCTAssertNil(InstalledApps.find("Applications/Safari.app"))
+        XCTAssertNil(InstalledApps.find("  "))
+        XCTAssertNil(InstalledApps.find("No Such App \(UUID().uuidString)"))
+    }
+
+    func testANameIsLookedForWhereAppsAreKept() {
+        let places = InstalledApps.candidates(for: " Safari.app ", home: "/Users/me")
+        XCTAssertEqual(places.first, "/Applications/Safari.app")
+        XCTAssertTrue(places.contains("/System/Applications/Safari.app"))
+        XCTAssertTrue(places.contains("/Users/me/Applications/Safari.app"))
+        XCTAssertTrue(places.contains("/System/Library/CoreServices/Safari.app"))
+        // What cannot be a name is looked for nowhere.
+        for none in ["", "..", "a/b", "../../etc", "two\nlines"] {
+            XCTAssertEqual(InstalledApps.candidates(for: none, home: "/Users/me"), [], none)
+        }
+
+        XCTAssertTrue(InstalledApps.looksLikeIdentifier("com.apple.Safari"))
+        XCTAssertTrue(InstalledApps.looksLikeIdentifier("org.example.my-app_2"))
+        for none in ["Safari", "", "com..apple", ".com.apple", "com.apple.", "has space.app", "-b.c", "a.b/c"] {
+            XCTAssertFalse(InstalledApps.looksLikeIdentifier(none), none)
+        }
+    }
+
+    func testAnAppEveryMacHasIsFoundByNameAndByIdentifier() throws {
+        // The real lookups, on whatever Mac the tests run.
+        guard let finder = InstalledApps.find("Finder") else {
+            throw XCTSkip("no Finder on this machine")
+        }
+        XCTAssertEqual(finder.bundle, "com.apple.finder")
+        XCTAssertEqual(InstalledApps.find("com.apple.finder")?.path, finder.path)
+        XCTAssertEqual(InstalledApps.find("finder.app")?.path, finder.path)
+    }
+
+    func testTheListsOfAppsBecomeRowsAndBack() {
+        // What the lists name, as if looked up on a Mac that has Safari and Notes.
+        let describe = { (entry: String) -> AppEntry in
+            switch entry.lowercased() {
+            case "com.apple.safari": return AppEntry(entry: entry, name: "Safari", path: "/Applications/Safari.app", byIdentifier: true)
+            case "notes": return AppEntry(entry: entry, name: "Notes", path: "/System/Applications/Notes.app", byIdentifier: false)
+            default: return AppEntry(entry: entry, name: entry, path: "", byIdentifier: false)
+            }
+        }
+        let rows = AppRows.rights(
+            full: ["com.apple.Safari", "Bear", "notes"], read: ["Notes", " "], never: ["Messages", "bear.app"],
+            describe: describe)
+        // By name. An app on two lists has the row the engine goes by.
+        XCTAssertEqual(rows.map(\.app.name), ["bear.app", "Messages", "Notes", "Safari"])
+        XCTAssertEqual(rows.map(\.right), ["never", "never", "read", "full"])
+        XCTAssertEqual(AppRows.entries(rows, right: "never"), ["bear.app", "Messages"])
+        XCTAssertEqual(AppRows.entries(rows, right: "full"), ["com.apple.Safari"])
+        XCTAssertEqual(rows[3].app.caption, "com.apple.Safari")
+        XCTAssertEqual(rows[2].app.caption, "by name")
+        XCTAssertEqual(rows[0].app.caption, "not found on this Mac")
+
+        // The same apps in another order or case are the same list.
+        XCTAssertTrue(AppRows.same(["Safari", "bear.app"], ["BEAR", "safari"]))
+        XCTAssertFalse(AppRows.same(["Safari"], ["Safari", "Bear"]))
+
+        // An app chosen in the panel is listed by its identifier. A row
+        // that had it by name keeps its right and is written by identifier.
+        let notes = InstalledApp(path: "/System/Applications/Notes.app", name: "Notes", bundle: "com.apple.Notes")
+        let mail = InstalledApp(path: "/System/Applications/Mail.app", name: "Mail", bundle: "com.apple.mail")
+        var more = AppRows.adding(notes, right: "full", to: rows)
+        more = AppRows.adding(mail, right: "full", to: more)
+        more = AppRows.adding(mail, right: "never", to: more)
+        XCTAssertEqual(more.map(\.app.name), ["bear.app", "Mail", "Messages", "Notes", "Safari"])
+        XCTAssertEqual(AppRows.entries(more, right: "read"), ["com.apple.Notes"])
+        XCTAssertEqual(AppRows.entries(more, right: "full"), ["com.apple.mail", "com.apple.Safari"])
+    }
+
+    func testAnAppSwitchedOffUnderPrivacyStaysInTheList() {
+        let describe = { (entry: String) -> AppEntry in
+            AppEntry(entry: entry, name: entry, path: "", byIdentifier: false)
+        }
+        var rows = AppRows.privateRows(listed: ["Signal", "1Password"], off: ["Bitwarden", "signal"], describe: describe)
+        XCTAssertEqual(rows.map(\.app.name), ["1Password", "Bitwarden", "Signal"])
+        // What is on the list is on, whatever was remembered.
+        XCTAssertEqual(rows.map(\.on), [true, false, true])
+        XCTAssertEqual(AppRows.entries(rows, on: true), ["1Password", "Signal"])
+        XCTAssertEqual(AppRows.entries(rows, on: false), ["Bitwarden"])
+
+        // Chosen in the panel: switched on, and known by identifier from then on.
+        let bitwarden = InstalledApp(path: "/Applications/Bitwarden.app", name: "Bitwarden", bundle: "com.bitwarden.desktop")
+        rows = AppRows.adding(bitwarden, to: rows)
+        rows = AppRows.adding(bitwarden, to: rows)
+        XCTAssertEqual(rows.map(\.app.entry), ["1Password", "Bitwarden", "com.bitwarden.desktop", "Signal"])
+        XCTAssertEqual(rows.filter { $0.app.name == "Bitwarden" }.map(\.on), [false, true])
     }
 }
 

@@ -2,7 +2,10 @@
 //! for each.
 //!
 //! The user lists the apps the agent may use unasked, each with what it may
-//! do there, and the apps it must never use:
+//! do there, and the apps it must never use. A line of a list is the app's
+//! name, as macOS shows it, or its bundle identifier (`com.apple.Safari`),
+//! which stays the same in every language and whatever the app is renamed
+//! to. See [`names`]. The rights:
 //!
 //! * `read`: look around. Clicks, scrolling, keys that move about, and the
 //!   shortcuts that find, copy and switch.
@@ -140,6 +143,23 @@ pub fn plain(name: &str) -> String {
     name.strip_suffix(".app").map(str::to_string).unwrap_or(name)
 }
 
+/// Whether `entry`, already made [`plain`], stands for the app with this
+/// plain name and plain identifier.
+fn stands_for(entry: &str, name: &str, id: &str) -> bool {
+    !entry.is_empty() && (entry == name || (!id.is_empty() && entry == id))
+}
+
+/// Whether `entry`, a line of one of the user's lists, names the app that
+/// macOS calls `name` and whose bundle identifier is `id`.
+///
+/// An entry is the app's name or its identifier, and either is compared
+/// without regard to case and without a trailing `.app`. `id` is empty
+/// where the desktop cannot tell it, and an entry that is an identifier
+/// then matches nothing.
+pub fn names(entry: &str, name: &str, id: &str) -> bool {
+    stands_for(&plain(entry), &plain(name), &plain(id))
+}
+
 /// The user's lists of apps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rules {
@@ -148,8 +168,10 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// The lists as the user wrote them. Names are compared without regard
-    /// to case, and a trailing `.app` is ignored.
+    /// The lists as the user wrote them. An entry is an app's name or its
+    /// bundle identifier; both are compared without regard to case, and a
+    /// trailing `.app` is ignored. Where two entries of `allow` name one
+    /// app, the first decides.
     pub fn new(allow: &[(String, Right)], prohibited: &[String]) -> Rules {
         Rules {
             allow: allow.iter().map(|(name, right)| (plain(name), *right)).collect(),
@@ -165,20 +187,28 @@ impl Rules {
     /// These rules with `more` listed for everything, whatever right they
     /// had. An app on the list of those never used stays there.
     pub fn allowing(&self, more: &[String]) -> Rules {
-        let more: Vec<String> = more.iter().map(|name| plain(name)).collect();
-        let mut rules = self.clone();
-        rules.allow.retain(|(name, _)| !more.contains(name));
-        rules.allow.extend(more.into_iter().map(|name| (name, Right::Full)));
-        rules
+        // In front of the user's own entries, so that they decide even
+        // where the user wrote the same app another way, by identifier.
+        let mut allow: Vec<(String, Right)> = more.iter().map(|name| (plain(name), Right::Full)).collect();
+        let kept: Vec<(String, Right)> = self
+            .allow
+            .iter()
+            .filter(|(name, _)| !allow.iter().any(|(new, _)| new == name))
+            .cloned()
+            .collect();
+        allow.extend(kept);
+        Rules { allow, prohibited: self.prohibited.clone() }
     }
 
-    /// Where `app` stands. An app on both lists is prohibited.
-    pub fn standing(&self, app: &str) -> Standing {
-        let app = plain(app);
-        if self.prohibited.contains(&app) {
+    /// Where the app that macOS calls `name`, with the bundle identifier
+    /// `id`, stands. `id` is empty where the desktop cannot tell it. An app
+    /// on both lists is prohibited.
+    pub fn standing(&self, name: &str, id: &str) -> Standing {
+        let (name, id) = (plain(name), plain(id));
+        if self.prohibited.iter().any(|entry| stands_for(entry, &name, &id)) {
             return Standing::Prohibited;
         }
-        match self.allow.iter().find(|(name, _)| *name == app) {
+        match self.allow.iter().find(|(entry, _)| stands_for(entry, &name, &id)) {
             Some((_, right)) => Standing::Allowed(*right),
             None => Standing::Unlisted,
         }
@@ -277,12 +307,12 @@ mod tests {
             &[("Safari".to_string(), Right::Full), ("Bear.app".to_string(), Right::Read)],
             &["Messages".to_string(), "bear".to_string()],
         );
-        assert_eq!(rules.standing("safari"), Standing::Allowed(Right::Full));
-        assert_eq!(rules.standing("Safari.app"), Standing::Allowed(Right::Full));
-        assert_eq!(rules.standing("Notes"), Standing::Unlisted);
-        assert_eq!(rules.standing("MESSAGES"), Standing::Prohibited);
+        assert_eq!(rules.standing("safari", ""), Standing::Allowed(Right::Full));
+        assert_eq!(rules.standing("Safari.app", ""), Standing::Allowed(Right::Full));
+        assert_eq!(rules.standing("Notes", ""), Standing::Unlisted);
+        assert_eq!(rules.standing("MESSAGES", ""), Standing::Prohibited);
         // On both lists: prohibited.
-        assert_eq!(rules.standing("Bear"), Standing::Prohibited);
+        assert_eq!(rules.standing("Bear", ""), Standing::Prohibited);
         assert!(!rules.is_empty());
         assert!(Rules::default().is_empty());
 
@@ -293,8 +323,40 @@ mod tests {
             "Mail".to_string(),
             "Messages".to_string(),
         ]);
-        assert_eq!(more.standing("Notes"), Standing::Allowed(Right::Full));
-        assert_eq!(more.standing("Mail"), Standing::Allowed(Right::Full));
-        assert_eq!(more.standing("Messages"), Standing::Prohibited);
+        assert_eq!(more.standing("Notes", ""), Standing::Allowed(Right::Full));
+        assert_eq!(more.standing("Mail", ""), Standing::Allowed(Right::Full));
+        assert_eq!(more.standing("Messages", ""), Standing::Prohibited);
+    }
+
+    #[test]
+    fn an_entry_can_be_a_bundle_identifier() {
+        let rules = Rules::new(
+            &[("com.apple.Notes".to_string(), Right::Read), ("dev.example.app".to_string(), Right::Full)],
+            &["com.apple.MobileSMS".to_string()],
+        );
+        // Whatever the app is called on this Mac.
+        assert_eq!(rules.standing("Notizen", "com.apple.Notes"), Standing::Allowed(Right::Read));
+        assert_eq!(rules.standing("Notes", "COM.APPLE.NOTES"), Standing::Allowed(Right::Read));
+        assert_eq!(rules.standing("Nachrichten", "com.apple.MobileSMS"), Standing::Prohibited);
+        // An identifier that ends in ".app" is still one identifier.
+        assert_eq!(rules.standing("Example", "dev.example.app"), Standing::Allowed(Right::Full));
+        // A name alone does not match an identifier, and another app with
+        // the listed app's name does not borrow its identifier.
+        assert_eq!(rules.standing("Notes", ""), Standing::Unlisted);
+        assert_eq!(rules.standing("Messages", "com.example.lookalike"), Standing::Unlisted);
+        // A name that is spelt like the identifier is that entry.
+        assert_eq!(rules.standing("com.apple.MobileSMS", ""), Standing::Prohibited);
+
+        assert!(names("Safari", "safari.app", ""));
+        assert!(names("com.apple.Safari", "Safari", "com.apple.safari"));
+        assert!(!names("com.apple.Safari", "Safari", ""));
+        assert!(!names("", "", ""));
+        assert!(!names(" ", "Safari", ""));
+
+        // An app listed for looking by its identifier, and brought along by
+        // a saved task under its name: the task's entry decides.
+        let more = rules.allowing(&["Notes".to_string(), "Nachrichten".to_string()]);
+        assert_eq!(more.standing("Notes", "com.apple.Notes"), Standing::Allowed(Right::Full));
+        assert_eq!(more.standing("Nachrichten", "com.apple.MobileSMS"), Standing::Prohibited);
     }
 }

@@ -263,21 +263,18 @@ const WHOLE_SCREEN: &str = "the screen";
 /// The app whose window shows `line`: the frontmost window around the
 /// line's middle. A window that is not an ordinary app window counts only
 /// if it is small, so that an overlay that spans the screen does not claim
-/// every line. `ordinary` says which of the two it was.
-fn owner_of<'w>(line: &TextLine, windows: &'w [Window], screen: Size) -> Option<(&'w str, bool)> {
+/// every line.
+fn owner_of<'w>(line: &TextLine, windows: &'w [Window], screen: Size) -> Option<&'w Window> {
     let (x, y) = (line.area.x + i64::from(line.area.w) / 2, line.area.y + i64::from(line.area.h) / 2);
     let half = u64::from(screen.w) * u64::from(screen.h) / 2;
-    windows
-        .iter()
-        .find(|window| {
-            let area = window.area;
-            x >= area.x
-                && x < area.right()
-                && y >= area.y
-                && y < area.bottom()
-                && (window.ordinary || u64::from(area.w) * u64::from(area.h) < half)
-        })
-        .map(|window| (window.app.as_str(), window.ordinary))
+    windows.iter().find(|window| {
+        let area = window.area;
+        x >= area.x
+            && x < area.right()
+            && y >= area.y
+            && y < area.bottom()
+            && (window.ordinary || u64::from(area.w) * u64::from(area.h) < half)
+    })
 }
 
 /// Whether a window with this owner shows notifications, which carry text
@@ -881,7 +878,7 @@ impl<'a> Agent<'a> {
     fn read_outline_unrecorded(&mut self) -> Option<Outline> {
         let tree = self.desktop.window_tree()?;
         let withheld = |text: String| Some(Outline { text, targets: Vec::new() });
-        if self.guard.is_private(&tree.app) {
+        if self.guard.is_private(&tree.app, &tree.id) {
             return withheld(format!(
                 "The app in front is {}, which the user keeps private. Nothing of it is shown to you, and \
                  nothing is done in it. Bring another app to the front with \"open_app\".",
@@ -940,6 +937,18 @@ impl<'a> Agent<'a> {
         self
     }
 
+    /// The app in front, by the name macOS shows and by its bundle
+    /// identifier, which is empty where the desktop cannot tell it: the
+    /// app of the frontmost ordinary window, or what the desktop names as
+    /// the app in front.
+    fn front_app(&mut self) -> Option<(String, String)> {
+        self.desktop
+            .windows()
+            .and_then(|list| list.into_iter().find(|window| window.ordinary))
+            .map(|window| (window.app, window.id))
+            .or_else(|| self.desktop.frontmost().map(|front| (front, String::new())))
+    }
+
     /// Checks a `fill` before it is put to the gate: that there is such a
     /// credential, that it belongs where the focus is, and that a password
     /// would go into a password field. The error is for the model.
@@ -982,13 +991,8 @@ impl<'a> Agent<'a> {
         };
         // Only where it belongs: on a page of its site, or in its app.
         let page = self.desktop.page_address().and_then(|address| sites::place(&address));
-        let front = self
-            .desktop
-            .windows()
-            .and_then(|list| list.into_iter().find(|window| window.ordinary))
-            .map(|window| window.app)
-            .or_else(|| self.desktop.frontmost());
-        credential.fits(page.as_ref(), front.as_deref())?;
+        let front = self.front_app();
+        credential.fits(page.as_ref(), front.as_ref().map(|(app, id)| (app.as_str(), id.as_str())))?;
         match part {
             FillPart::Username if credential.username.is_empty() => {
                 return Err(format!(
@@ -1044,13 +1048,10 @@ impl<'a> Agent<'a> {
             ));
         }
         let page = self.desktop.page_address().and_then(|address| sites::place(&address));
-        let front = self
-            .desktop
-            .windows()
-            .and_then(|list| list.into_iter().find(|window| window.ordinary))
-            .map(|window| window.app)
-            .or_else(|| self.desktop.frontmost());
-        credential.fits(page.as_ref(), front.as_deref()).map_err(|objection| anyhow!(objection))?;
+        let front = self.front_app();
+        credential
+            .fits(page.as_ref(), front.as_ref().map(|(app, id)| (app.as_str(), id.as_str())))
+            .map_err(|objection| anyhow!(objection))?;
         let text = match part {
             FillPart::Username => Secret::new(credential.username.clone()),
             FillPart::Password => self
@@ -1144,10 +1145,14 @@ impl<'a> Agent<'a> {
                     None => (WHOLE_SCREEN.to_string(), false),
                     Some(list) => match owner_of(line, list, screen) {
                         // Left out of the picture already.
-                        Some((app, _)) if self.guard.is_private(app) => continue,
+                        Some(window) if self.guard.is_private(&window.app, &window.id) => continue,
                         // The menu bar and the Dock say nothing of the user.
-                        Some((app, _)) if is_part_of_the_system(app) && !shows_notifications(app) => continue,
-                        Some((app, ordinary)) => (app.to_string(), ordinary),
+                        Some(window)
+                            if is_part_of_the_system(&window.app) && !shows_notifications(&window.app) =>
+                        {
+                            continue
+                        }
+                        Some(window) => (window.app.clone(), window.ordinary),
                         None => (BESIDE_WINDOWS.to_string(), false),
                     },
                 };
@@ -1288,14 +1293,20 @@ impl<'a> Agent<'a> {
         };
 
         if apps_matter {
-            // Each app the action goes to, with the right it needs there.
-            let mut targets: Vec<Option<(String, Right)>> = Vec::new();
+            // Each app the action goes to, by name and by identifier, with
+            // the right it needs there.
+            let mut targets: Vec<Option<(String, String, Right)>> = Vec::new();
             match (action, &windows) {
-                (Action::OpenApp { app }, _) => targets.push(Some((app.clone(), needs))),
+                (Action::OpenApp { app }, _) => {
+                    // Which app the name stands for, where the desktop can
+                    // say: the user may have listed it by its identifier.
+                    let id = self.desktop.app_id(app).unwrap_or_default();
+                    targets.push(Some((app.clone(), id, needs)));
+                }
                 (_, None) => targets.push(None),
                 (_, Some(list)) if points.is_empty() => {
                     if let Some(front) = &front {
-                        targets.push(Some((front.app.clone(), needs)));
+                        targets.push(Some((front.app.clone(), front.id.clone(), needs)));
                     }
                 }
                 (_, Some(list)) => {
@@ -1315,13 +1326,13 @@ impl<'a> Agent<'a> {
                             // A menu or a pop-up holds commands: choosing
                             // one is more than looking.
                             let needs = if window.ordinary { needs } else { Right::Full };
-                            targets.push(Some((window.app.clone(), needs)));
+                            targets.push(Some((window.app.clone(), window.id.clone(), needs)));
                         }
                     }
                 }
             }
             for target in targets {
-                let Some((app, needs)) = target else {
+                let Some((app, id, needs)) = target else {
                     if self.lists.apps_restrict() {
                         return Err("ClawDive could not check which app this goes to, so it was not done: \
                                     the user's list of apps cannot be applied on this desktop."
@@ -1339,7 +1350,7 @@ impl<'a> Agent<'a> {
                 if is_part_of_the_system(&app) {
                     continue;
                 }
-                match self.lists.app(&app, needs) {
+                match self.lists.app(&app, &id, needs) {
                     Ruling::Free => {}
                     Ruling::Refuse(why) => return Err(why),
                     Ruling::Ask(asked) => {
@@ -1353,9 +1364,10 @@ impl<'a> Agent<'a> {
         }
 
         if sites_matter {
-            let front_app =
-                front.as_ref().map(|window| window.app.clone()).or_else(|| self.desktop.frontmost());
-            let in_browser = front_app.as_deref().is_some_and(is_browser);
+            let in_browser = match &front {
+                Some(window) => is_browser(&window.app) || is_browser(&window.id),
+                None => self.desktop.frontmost().as_deref().is_some_and(is_browser),
+            };
             // What takes the browser somewhere else is not an action on
             // the page it shows now.
             let mut leaving = matches!(action, Action::OpenApp { .. }) || leaves_the_page(action);
@@ -1429,10 +1441,15 @@ impl<'a> Agent<'a> {
             self.guarded.private_at(frame.to_screen(*point)).map(str::to_string)
         };
         match action {
-            Action::OpenApp { app } if self.guard.is_private(app) => Some(format!(
-                "{app} is one of the apps the user keeps private. ClawDive does not open or use it. \
-                 Finish what can be done without it, or tell the user."
-            )),
+            Action::OpenApp { app } => {
+                let id = self.desktop.app_id(app).unwrap_or_default();
+                self.guard.is_private(app, &id).then(|| {
+                    format!(
+                        "{app} is one of the apps the user keeps private. ClawDive does not open or use \
+                         it. Finish what can be done without it, or tell the user."
+                    )
+                })
+            }
             Action::Click { at: point, .. }
             | Action::Move { at: point }
             | Action::Scroll { at: point, .. } => at(point).map(|app| {

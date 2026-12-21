@@ -74,7 +74,7 @@ Optional. Says which of the engine's optional requests the host answers. A host 
 {"type": "hello", "can": ["inspect", "windows", "read_text"]}
 ```
 
-Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows`, `read_text`, `focus`, `page` and `tree`. With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
+Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows`, `read_text`, `focus`, `page`, `tree` and `app`. With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
 
 ### `user_input`
 
@@ -109,7 +109,7 @@ Reply:
 ```
 
 - `image` may be any size; the engine scales it for the model.
-- Where the user keeps apps private, the request carries their names: `{"type": "capture", "id": 1, "without_apps": ["1Password", "Signal"]}`. A host that can leave those apps' windows out of the image should. The engine blacks them out either way, from the `windows` reply, so this field may be ignored.
+- Where the user keeps apps private, the request carries them as the user listed them, each a name or a bundle identifier: `{"type": "capture", "id": 1, "without_apps": ["1Password", "com.apple.MobileSMS"]}`. A host that can leave those apps' windows out of the image should. The engine blacks them out either way, from the `windows` reply, so this field may be ignored.
 - After a `perform`, the engine asks for captures in a row, about 150 ms apart, until two of them show the same screen (at most `settle_max_ms`, 2.5 s by default). A capture should therefore be cheap and have no visible effect: no sound, and no window of the host's that appears or disappears for it. With `settle = "fixed"` in the config there is one capture per step.
 - `screen` is the size of that display in the units the host uses for input events (points on macOS). The engine uses it to turn the model's coordinates into positions for `perform`.
 - On failure: `{"type": "reply", "id": 1, "ok": false, "error": "..."}`. The task then fails.
@@ -174,12 +174,13 @@ Reply:
 
 ```json
 {"type": "reply", "id": 4, "ok": true, "windows": [
-  {"app": "Safari", "x": 0, "y": 25, "w": 900, "h": 800, "layer": 0, "covers": true},
-  {"app": "1Password", "x": 600, "y": 300, "w": 400, "h": 300, "layer": 0, "covers": true}
+  {"app": "Safari", "bundle": "com.apple.Safari", "x": 0, "y": 25, "w": 900, "h": 800, "layer": 0, "covers": true},
+  {"app": "1Password", "bundle": "com.1password.1password", "x": 600, "y": 300, "w": 400, "h": 300, "layer": 0, "covers": true}
 ]}
 ```
 
 - Front to back, every window on the screen, in the units of `screen`. `app` is the owning app's name as the user knows it.
+- `bundle` is the owning app's bundle identifier. It may be left out. The user's lists can name an app by its identifier, and such a line matches no window that comes without one.
 - `layer` is the window level; 0 is an ordinary app window. The engine takes the frontmost window of layer 0 as the app that keys go to.
 - `covers` says that this window hides what is behind it. Say `true` only if the capture cannot show a private window through it, which a host can know only if it leaves private apps out of its captures (`without_apps`). With `false`, a private window behind this one is blacked out in full.
 - A window without `app`, `x`, `y`, `w` or `h` makes the whole reply unusable.
@@ -253,13 +254,13 @@ Sent before a task's first screenshot and after each turn, to a host whose `hell
 Reply:
 
 ```json
-{"type": "reply", "id": 10, "ok": true, "app": "Mail", "window": "New Message", "cut": false, "elements": [
+{"type": "reply", "id": 10, "ok": true, "app": "Mail", "bundle": "com.apple.mail", "window": "New Message", "cut": false, "elements": [
   {"depth": 0, "role": "AXButton", "label": "Send", "value": "", "x": 80, "y": 96, "w": 64, "h": 28, "enabled": true, "focused": false, "secure": false},
   {"depth": 0, "role": "AXTextField", "label": "Subject", "value": "Hello", "x": 180, "y": 198, "w": 1010, "h": 30, "focused": true}
 ]}
 ```
 
-The elements are in order, each followed by what it contains, with `depth` saying how deep. `role` is the system's own word. The place is in screen units from the top left, and may be left out where it is not known; such an element is shown to the model and cannot be acted on. `cut` says that the window holds more than was read. Give only what is in view, and bound the reading in elements and in time: a web page can have thousands.
+`bundle` is the app's bundle identifier, as in `windows`, and may be left out. The elements are in order, each followed by what it contains, with `depth` saying how deep. `role` is the system's own word. The place is in screen units from the top left, and may be left out where it is not known; such an element is shown to the model and cannot be acted on. `cut` says that the window holds more than was read. Give only what is in view, and bound the reading in elements and in time: a web page can have thousands.
 
 Never send the `value` of a field that hides what is typed, and mark it `"secure": true`. The engine drops the value of such a field whatever was sent, and blanks what looks like a secret in every other label and value before a model sees it.
 
@@ -285,6 +286,22 @@ The engine compares the address with `[sites]` in the config file. On a page of 
 
 The engine also uses the `windows` list for the user's list of apps: the app an action goes to is the one whose window is under the pointer, or in front for the keyboard.
 
+### `app` (optional)
+
+Sent before an `open_app` is put to the gate, to a host whose `hello` lists `app`. Asks which app a name stands for, so that the user's lists, which can name an app by its bundle identifier, apply to an app the model opens by name.
+
+```json
+{"type": "app", "id": 11, "name": "Messages"}
+```
+
+Reply:
+
+```json
+{"type": "reply", "id": 11, "ok": true, "bundle": "com.apple.MobileSMS"}
+```
+
+Leave `bundle` out when no app is found under that name. The lists are then applied to the name alone. Answer from the same lookup that `perform` uses for `open_app`, so that the app the lists were applied to is the app that opens. `name` is text a model wrote: it may be a path, and it may name nothing.
+
 ### `confirm`
 
 Ask the user whether an action may run.
@@ -298,10 +315,10 @@ Reply `{"type": "reply", "id": 3, "approved": true}`. Anything other than `"appr
 A request about an action on a web site or in an app that the user's lists do not cover carries what it is about, and `action` says the same in words:
 
 ```json
-{"type": "confirm", "id": 4, "action": "click at (320, 200), in Safari, which is not on your list of apps, at shop.example, which is not on your list of sites", "reason": "your list of apps does not cover this use of the app", "site": "shop.example", "app": {"name": "Safari", "right": "read"}}
+{"type": "confirm", "id": 4, "action": "click at (320, 200), in Safari, which is not on your list of apps, at shop.example, which is not on your list of sites", "reason": "your list of apps does not cover this use of the app", "site": "shop.example", "app": {"name": "Safari", "right": "read", "bundle": "com.apple.Safari"}}
 ```
 
-`site` and `app` are each there only when they apply. A yes holds for the rest of the task; the engine remembers it. A host can offer the user to put the site or the app on the list for good, by running the engine's own commands, `clawdive sites allow -- SITE` and `clawdive apps allow --right RIGHT -- NAME`. Pass the name after `--`: an app's name can be text the model chose, and must not be read as an option.
+`site` and `app` are each there only when they apply, and `bundle` only where the engine knows the app's identifier. A yes holds for the rest of the task; the engine remembers it. A host can offer the user to put the site or the app on the list for good, by running the engine's own commands, `clawdive sites allow -- SITE` and `clawdive apps allow --right RIGHT -- APP`, where `APP` is the identifier if there is one and the name otherwise. With the identifier, run `clawdive apps remove -- NAME` first: a line that has the app by name would go on deciding with its own right. Pass the name after `--`: an app's name can be text the model chose, and must not be read as an option.
 
 A `confirm` is not always about an action on the desktop. Where the user has set up a guard model (`[models.guard]`), the engine asks in the same way before it sends a model something the guard did not clear:
 

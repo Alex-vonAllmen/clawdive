@@ -97,16 +97,17 @@ public enum ScreenCapture {
         else { throw CaptureError.noDisplay }
 
         let ownProcess = ProcessInfo.processInfo.processIdentifier
-        // A private app is found by its name, and also by the process of
-        // every window whose owner has such a name. The second is how the
-        // engine finds the windows it blacks out, so the two agree.
+        // A private app is found by its name or its bundle identifier, and
+        // also by the process of every window whose owner is such an app.
+        // The second is how the engine finds the windows it blacks out, so
+        // the two agree.
         var privateProcesses = Set<Int32>()
         if !names.isEmpty, let windows = WindowList.onScreen() {
             privateProcesses = WindowList.privateProcesses(in: windows, names: names)
         }
         let leftOut = content.applications.filter { app in
             app.processID == ownProcess || privateProcesses.contains(app.processID)
-                || WindowList.isPrivate(app.applicationName, among: names)
+                || WindowList.isPrivate(app.applicationName, bundle: app.bundleIdentifier, among: names)
         }
         let filter = SCContentFilter(display: display, excludingApplications: leftOut, exceptingWindows: [])
 

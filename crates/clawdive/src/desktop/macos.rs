@@ -16,10 +16,12 @@ use clawdive_core::geometry::{ScreenPoint, Size};
 use clawdive_core::keys::{Key, KeyCombo, Modifiers};
 use clawdive_core::policy::Approved;
 use core_foundation::base::{CFRelease, CFType, CFTypeRef, TCFType};
+use core_foundation::bundle::{CFBundle, CFBundleGetIdentifier};
 use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
+use core_foundation::url::CFURL;
 use core_graphics::access::ScreenCaptureAccess;
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
@@ -30,6 +32,7 @@ use core_graphics::geometry::{CGPoint, CGRect};
 use core_graphics::window::{
     copy_window_info, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
     kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowOwnerName,
+    kCGWindowOwnerPID,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -113,13 +116,51 @@ fn ax_password_field_focused() -> Option<bool> {
     Some(role == "AXSecureTextField" || subrole == "AXSecureTextField")
 }
 
+/// The bundle identifier of the app in the folder `app`, as its Info.plist
+/// names it. `None` if the folder is no app, or the app names none.
+fn bundle_id_at(app: &std::path::Path) -> Option<String> {
+    let bundle = CFBundle::new(CFURL::from_path(app, true)?)?;
+    // SAFETY: `bundle` is a live bundle. The result is null or a string
+    // that the bundle owns.
+    let id = unsafe { CFBundleGetIdentifier(bundle.as_concrete_TypeRef()) };
+    if id.is_null() {
+        return None;
+    }
+    // SAFETY: not null, and owned by the bundle, which is alive: taken
+    // under the get rule, which retains it for as long as it is used here.
+    let id = unsafe { CFString::wrap_under_get_rule(id) }.to_string();
+    super::is_bundle_id(&id).then_some(id)
+}
+
+/// The bundle identifier of the app a process belongs to: that of the
+/// innermost `.app` folder its program sits in. `None` for a program that
+/// is in no app, an app that names no identifier, and a process this user
+/// may not ask about.
+fn bundle_id_of_process(pid: i32) -> Option<String> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is as long as the size passed with it, and the
+    // call writes no more than that.
+    let written =
+        unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast::<c_void>(), buffer.len() as u32) };
+    let length = usize::try_from(written).ok().filter(|length| (1..=buffer.len()).contains(length))?;
+    buffer.truncate(length);
+    let program = std::path::PathBuf::from(std::ffi::OsString::from_vec(buffer));
+    let app = program
+        .ancestors()
+        .find(|folder| folder.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("app")))?;
+    bundle_id_at(app)
+}
+
 /// The windows on the screen, front to back, as the window server lists
-/// them. `None` if it gives no list.
+/// them. `None` if it gives no list. `ids` keeps the bundle identifier
+/// found for each process, empty where there is none, so that each is
+/// looked up once.
 ///
 /// No window is said to cover what is behind it: `screencapture` shows
 /// whatever is on the screen, and nothing here can vouch that a window in
 /// front of a private one is not see-through.
-fn window_list() -> Option<Vec<Window>> {
+fn window_list(ids: &mut HashMap<i32, String>) -> Option<Vec<Window>> {
     let list = copy_window_info(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID,
@@ -139,8 +180,14 @@ fn window_list() -> Option<Vec<Window>> {
             Some(unsafe { CFType::wrap_under_get_rule(*found) })
         };
         // SAFETY: the keys are constants of the CoreGraphics framework.
-        let (owner, bounds, layer, alpha) = unsafe {
-            (value(kCGWindowOwnerName), value(kCGWindowBounds), value(kCGWindowLayer), value(kCGWindowAlpha))
+        let (owner, bounds, layer, alpha, pid) = unsafe {
+            (
+                value(kCGWindowOwnerName),
+                value(kCGWindowBounds),
+                value(kCGWindowLayer),
+                value(kCGWindowAlpha),
+                value(kCGWindowOwnerPID),
+            )
         };
         // A window that is fully transparent shows nothing.
         if alpha.and_then(|alpha| alpha.downcast::<CFNumber>()).and_then(|alpha| alpha.to_f64()) == Some(0.0)
@@ -165,8 +212,16 @@ fn window_list() -> Option<Vec<Window>> {
         if !(left.is_finite() && top.is_finite() && right > left && bottom > top) {
             continue;
         }
+        let id = pid
+            .and_then(|pid| pid.downcast::<CFNumber>())
+            .and_then(|pid| pid.to_i32())
+            .map(|pid| {
+                ids.entry(pid).or_insert_with(|| bundle_id_of_process(pid).unwrap_or_default()).clone()
+            })
+            .unwrap_or_default();
         windows.push(Window {
             app,
+            id,
             area: Area { x: left as i64, y: top as i64, w: (right - left) as u32, h: (bottom - top) as u32 },
             covers: false,
             ordinary: layer == Some(0),
@@ -352,6 +407,9 @@ fn layout_map() -> HashMap<char, (u16, bool)> {
 pub struct MacDesktop {
     layout: HashMap<char, (u16, bool)>,
     typing: Typing,
+    /// The bundle identifier of each process that owned a window, empty
+    /// where it has none.
+    app_ids: HashMap<i32, String>,
     /// The screen, held for the task this desktop was opened for.
     _lock: Option<super::lock::DesktopLock>,
 }
@@ -399,7 +457,7 @@ impl MacDesktop {
     /// Reads the keyboard layout. Does not check permissions; see
     /// [`accessibility_granted`] and [`screen_recording_granted`].
     pub fn new(typing: Typing) -> Result<MacDesktop> {
-        Ok(MacDesktop { layout: layout_map(), typing, _lock: None })
+        Ok(MacDesktop { layout: layout_map(), typing, app_ids: HashMap::new(), _lock: None })
     }
 
     /// Keeps `lock` for as long as this desktop lives.
@@ -714,7 +772,11 @@ impl Desktop for MacDesktop {
     }
 
     fn windows(&mut self) -> Option<Vec<Window>> {
-        window_list()
+        window_list(&mut self.app_ids)
+    }
+
+    fn app_id(&mut self, app: &str) -> Option<String> {
+        Self::bundle_id_of(app)
     }
 
     fn password_field_focused(&mut self) -> Option<bool> {
@@ -763,11 +825,28 @@ mod tests {
 
     #[test]
     fn the_window_server_gives_a_list_of_windows() {
-        let windows = window_list();
+        let windows = window_list(&mut HashMap::new());
         assert!(windows.is_some(), "no window list");
         for window in windows.unwrap() {
             assert!(window.area.w > 0 && window.area.h > 0, "{window:?}");
+            assert!(window.id.is_empty() || crate::desktop::is_bundle_id(&window.id), "{window:?}");
         }
+    }
+
+    #[test]
+    fn an_app_is_asked_for_its_identifier() {
+        // An app that every Mac has, wherever the system keeps it.
+        let calculator = ["/System/Applications/Calculator.app", "/Applications/Calculator.app"]
+            .iter()
+            .map(std::path::Path::new)
+            .find(|app| app.exists());
+        if let Some(calculator) = calculator {
+            assert_eq!(bundle_id_at(calculator).as_deref(), Some("com.apple.calculator"));
+        }
+        assert_eq!(bundle_id_at(std::path::Path::new("/no/such/Thing.app")), None);
+        // The test's own program is in no app.
+        let own = i32::try_from(std::process::id()).unwrap();
+        assert_eq!(bundle_id_of_process(own), None);
     }
 
     #[test]

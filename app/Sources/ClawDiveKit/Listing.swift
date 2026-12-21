@@ -8,6 +8,9 @@ public struct Listing: Equatable {
     public let site: String?
     /// The app, by the name its window has.
     public let app: String?
+    /// The app's bundle identifier, where the engine knows it. The app is
+    /// then listed by it, and is known whatever it is called.
+    public let bundle: String?
     /// What the action needs in the app: "read" or "full".
     public let right: String
 
@@ -23,6 +26,8 @@ public struct Listing: Equatable {
         let app = request["app"] as? JSONObject
         site = named(request["site"] as? String)
         self.app = named(app?["name"] as? String)
+        let bundle = self.app == nil ? nil : named(app?["bundle"] as? String)
+        self.bundle = bundle.flatMap { InstalledApps.looksLikeIdentifier($0) ? $0 : nil }
         right = (app?["right"] as? String) == "read" ? "read" : "full"
         if site == nil, self.app == nil { return nil }
     }
@@ -33,7 +38,16 @@ public struct Listing: Equatable {
     public var commands: [[String]] {
         var commands: [[String]] = []
         if let site { commands.append(["sites", "allow", "--", site]) }
-        if let app { commands.append(["apps", "allow", "--right", right, "--", app]) }
+        if let app {
+            if let bundle {
+                // Listed by identifier. A line that has the app by its
+                // name would otherwise go on deciding with its own right.
+                commands.append(["apps", "remove", "--", app])
+                commands.append(["apps", "allow", "--right", right, "--", bundle])
+            } else {
+                commands.append(["apps", "allow", "--right", right, "--", app])
+            }
+        }
         return commands
     }
 

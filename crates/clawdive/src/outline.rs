@@ -258,6 +258,7 @@ mod tests {
     fn compose() -> WindowTree {
         WindowTree {
             app: "Mail".into(),
+            id: String::new(),
             window: "New Message".into(),
             elements: vec![
                 element(0, "AXToolbar", "", "", None),
@@ -310,6 +311,7 @@ mod tests {
         let token = format!("ghp_{}", "a1B2".repeat(9));
         let tree = WindowTree {
             app: "Safari".into(),
+            id: String::new(),
             window: "Sign in".into(),
             elements: vec![
                 element(0, "AXTextField", "User name", "alex", Some((10, 10))),

@@ -98,7 +98,7 @@ impl ScreenGuard {
     /// Treats `app` as private from now on: the privacy check found
     /// something private in it, and it was not let through.
     pub fn also_private(&mut self, app: &str) {
-        if !self.is_private(app) {
+        if !self.is_private(app, "") {
             self.private_apps.push(app.to_string());
         }
     }
@@ -108,15 +108,12 @@ impl ScreenGuard {
         &self.private_apps
     }
 
-    /// Whether `app` is one the user keeps private. Names are compared
-    /// without regard to case; a trailing `.app` is ignored.
-    pub fn is_private(&self, app: &str) -> bool {
-        let plain = |name: &str| {
-            let name = name.trim().to_lowercase();
-            name.strip_suffix(".app").map(str::to_string).unwrap_or(name)
-        };
-        let app = plain(app);
-        self.private_apps.iter().any(|private| plain(private) == app)
+    /// Whether the app macOS calls `app`, with the bundle identifier `id`,
+    /// is one the user keeps private. An entry of the list is a name or an
+    /// identifier; both are compared without regard to case, and a
+    /// trailing `.app` is ignored. `id` is empty where it is not known.
+    pub fn is_private(&self, app: &str, id: &str) -> bool {
+        self.private_apps.iter().any(|private| clawdive_core::apps::names(private, app, id))
     }
 
     /// Whether the window list is needed for a screenshot.
@@ -140,16 +137,16 @@ impl ScreenGuard {
         into.front = windows
             .iter()
             .find(|window| window.ordinary)
-            .filter(|w| self.is_private(&w.app))
+            .filter(|w| self.is_private(&w.app, &w.id))
             .map(|w| w.app.clone());
         for (index, window) in windows.iter().enumerate() {
-            if !self.is_private(&window.app) {
+            if !self.is_private(&window.app, &window.id) {
                 continue;
             }
             let Some(on_screen) = window.area.within(whole) else { continue };
             let mut visible = vec![on_screen];
             for front in &windows[..index] {
-                if front.covers && !self.is_private(&front.app) {
+                if front.covers && !self.is_private(&front.app, &front.id) {
                     visible = visible.into_iter().flat_map(|piece| uncovered(piece, front.area)).collect();
                 }
             }
@@ -293,7 +290,7 @@ mod tests {
     }
 
     fn window(app: &str, x: i64, y: i64, w: u32, h: u32, covers: bool) -> Window {
-        Window { app: app.into(), area: Area { x, y, w, h }, covers, ordinary: true }
+        Window { app: app.into(), id: String::new(), area: Area { x, y, w, h }, covers, ordinary: true }
     }
 
     fn area(x: i64, y: i64, w: u32, h: u32) -> Area {
@@ -363,9 +360,9 @@ mod tests {
         // It is the ordinary window in front.
         assert_eq!(guarded.front.as_deref(), Some("Passwords"));
         assert!(
-            guard.is_private("signal")
-                && guard.is_private("Signal.app")
-                && !guard.is_private("Signal Helper")
+            guard.is_private("signal", "")
+                && guard.is_private("Signal.app", "")
+                && !guard.is_private("Signal Helper", "")
         );
     }
 

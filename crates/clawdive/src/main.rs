@@ -440,7 +440,8 @@ enum AppsCommand {
         #[arg(long, env = "CLAWDIVE_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Let ClawDive use these apps without asking, by name as in the Dock.
+    /// Let ClawDive use these apps without asking. An app is given by its
+    /// name as in the Dock, or by its bundle identifier.
     Allow {
         /// The apps.
         #[arg(required = true)]
@@ -2500,7 +2501,7 @@ fn command_doctor(settings: &Settings) -> Result<ExitCode> {
                 })?;
                 let mut open: Vec<&str> = windows
                     .iter()
-                    .filter(|window| guard.is_private(&window.app))
+                    .filter(|window| guard.is_private(&window.app, &window.id))
                     .map(|window| window.app.as_str())
                     .collect();
                 open.dedup();

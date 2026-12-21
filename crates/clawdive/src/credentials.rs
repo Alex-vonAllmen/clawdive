@@ -140,13 +140,15 @@ impl Credential {
     }
 
     /// Whether the credential may be filled in here: on `page`, the page
-    /// the browser in front shows, or in `app`, the app in front. The
-    /// error says why not, in words for the model.
+    /// the browser in front shows, or in `app`, the app in front, given by
+    /// its name and its bundle identifier (empty where that is not known).
+    /// A credential for an app names it either way. The error says why
+    /// not, in words for the model.
     ///
     /// A credential for a site needs the page's address. Where that cannot
     /// be read, it is not filled in: there is then no telling whose form
     /// would get it.
-    pub fn fits(&self, page: Option<&Place>, app: Option<&str>) -> std::result::Result<(), String> {
+    pub fn fits(&self, page: Option<&Place>, app: Option<(&str, &str)>) -> std::result::Result<(), String> {
         if !self.site.is_empty() {
             let Ok(pattern) = Pattern::parse(&self.site) else {
                 return Err(format!("The stored credential {:?} names no usable site.", self.name));
@@ -168,8 +170,8 @@ impl Credential {
             };
         }
         match app {
-            Some(app) if clawdive_core::apps::plain(app) == clawdive_core::apps::plain(&self.app) => Ok(()),
-            Some(app) => Err(format!(
+            Some((app, id)) if clawdive_core::apps::names(&self.app, app, id) => Ok(()),
+            Some((app, _)) => Err(format!(
                 "The credential {:?} is for the app {}, and the app in front is {app}. It is not filled in \
                  elsewhere.",
                 self.name, self.app
@@ -420,7 +422,7 @@ mod tests {
     fn a_credential_is_filled_in_only_where_it_belongs() {
         let credential = github();
         assert!(credential.fits(Some(&page("https://github.com/login")), None).is_ok());
-        assert!(credential.fits(Some(&page("https://gist.github.com/")), Some("Safari")).is_ok());
+        assert!(credential.fits(Some(&page("https://gist.github.com/")), Some(("Safari", ""))).is_ok());
         // A page that only looks the part, or has the name somewhere in it.
         for elsewhere in [
             "https://github.com.evil.example/login",
@@ -431,11 +433,15 @@ mod tests {
             assert!(refused.contains("not filled in on another site"), "{refused}");
         }
         // Where the page cannot be read, it is not filled in.
-        assert!(credential.fits(None, Some("Safari")).unwrap_err().contains("cannot read which page"));
+        assert!(credential.fits(None, Some(("Safari", ""))).unwrap_err().contains("cannot read which page"));
 
         let app = Credential { name: "vpn".into(), app: "Tunnelblick".into(), ..Credential::default() };
-        assert!(app.fits(None, Some("tunnelblick.app")).is_ok());
-        assert!(app.fits(None, Some("Safari")).is_err());
+        assert!(app.fits(None, Some(("tunnelblick.app", ""))).is_ok());
+        assert!(app.fits(None, Some(("Safari", ""))).is_err());
+        // A credential can name its app by identifier, too.
+        let by_id = Credential { app: "net.tunnelblick.tunnelblick".into(), ..app.clone() };
+        assert!(by_id.fits(None, Some(("Tunnelblick", "net.tunnelblick.tunnelblick"))).is_ok());
+        assert!(by_id.fits(None, Some(("Tunnelblick", ""))).is_err());
         assert!(app.fits(Some(&page("https://tunnelblick.example/")), None).is_err());
     }
 

@@ -1177,7 +1177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // What this app can answer beyond the basic requests: what
             // control is at a screen position, which windows are on the
             // screen, and what text its last capture holds.
-            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text", "focus", "page", "tree"]])
+            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text", "focus", "page", "tree", "app"]])
             setMood(.idle)
             modelName = message["model"] as? String ?? "model unknown"
             setState("Ready · \(modelName)")
@@ -1261,6 +1261,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     engine.reply(to: message, tree.wire)
                 } else {
                     engine.reply(to: message, ["ok": false, "error": "the window in front could not be read"])
+                }
+            }
+
+        case "app":
+            // Read only: which app a name stands for, so that the engine
+            // can hold it to the user's lists, which may name an app by
+            // its identifier, before it has the app opened. The same
+            // lookup decides what `open_app` opens. No identifier is an
+            // answer too: the name stands for no app found here.
+            let name = message["name"] as? String ?? ""
+            inputQueue.async {
+                if let app = InstalledApps.find(name), !app.bundle.isEmpty {
+                    engine.reply(to: message, ["ok": true, "bundle": app.bundle, "name": app.name])
+                } else {
+                    engine.reply(to: message, ["ok": true])
                 }
             }
 

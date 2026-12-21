@@ -74,6 +74,10 @@ impl Area {
 pub struct Window {
     /// The name of the app it belongs to.
     pub app: String,
+    /// That app's bundle identifier (`com.apple.Safari`). Empty where the
+    /// desktop cannot tell it; an entry of the user's lists that is an
+    /// identifier then matches no window.
+    pub id: String,
     /// Where it is.
     pub area: Area,
     /// The desktop vouches that this window hides what is behind it. Only
@@ -113,6 +117,8 @@ pub struct Element {
 pub struct WindowTree {
     /// The app the window belongs to.
     pub app: String,
+    /// That app's bundle identifier, or empty where it is not known.
+    pub id: String,
     /// The window's title.
     pub window: String,
     /// The elements.
@@ -122,8 +128,8 @@ pub struct WindowTree {
 }
 
 impl WindowTree {
-    /// Reads a tree as a host writes it: `app`, `window`, `cut`, and
-    /// `elements`, each with `depth`, `role`, `label`, `value`, a place as
+    /// Reads a tree as a host writes it: `app`, `bundle`, `window`, `cut`,
+    /// and `elements`, each with `depth`, `role`, `label`, `value`, a place as
     /// `x`, `y`, `w`, `h`, and `enabled`, `focused` and `secure`. `None`
     /// if there are no elements to read.
     pub fn from_wire(value: &serde_json::Value) -> Option<WindowTree> {
@@ -166,6 +172,7 @@ impl WindowTree {
             .collect();
         Some(WindowTree {
             app: text(value, "app"),
+            id: Some(text(value, "bundle")).filter(|id| is_bundle_id(id)).unwrap_or_default(),
             window: text(value, "window"),
             elements,
             cut: flag(value, "cut", false),
@@ -269,6 +276,15 @@ pub trait Desktop {
     /// cannot tell, in which case no screenshot is sent while the user has
     /// private apps listed.
     fn windows(&mut self) -> Option<Vec<Window>> {
+        None
+    }
+
+    /// The bundle identifier of the app that an `open_app` with this name
+    /// would open. `None` if the desktop cannot tell, or knows no such
+    /// app. The user's lists are then applied to the name alone; whatever
+    /// opens is checked again, by its window, before anything is done in
+    /// it.
+    fn app_id(&mut self, _app: &str) -> Option<String> {
         None
     }
 

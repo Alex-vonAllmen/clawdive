@@ -260,9 +260,14 @@ public final class InputDriver {
     /// action reaches it.
     private func openApp(_ name: String) throws {
         let before = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        // The app the name stands for, where it is found: the lookup the
+        // engine was answered from when it asked which app this is, so
+        // that what opens is what the user's lists were applied to. A
+        // name that is not found is left to macOS to make sense of.
+        let found = InstalledApps.find(name)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", name]
+        process.arguments = ["-a", found?.path ?? name]
         let errors = Pipe()
         process.standardError = errors
         process.standardOutput = FileHandle.nullDevice
@@ -275,7 +280,7 @@ public final class InputDriver {
 
         // The bundle's file name ("Notes.app") is the same in every
         // language, unlike the name shown to the user.
-        let wanted = name.lowercased()
+        let wanted = (found?.name ?? name).lowercased()
         func target() -> pid_t? {
             NSWorkspace.shared.runningApplications.first { app in
                 app.bundleURL?.deletingPathExtension().lastPathComponent.lowercased() == wanted

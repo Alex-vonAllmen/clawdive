@@ -71,6 +71,9 @@ pub struct MockDesktop {
     /// The windows on the screen, front to back. `None` makes this a
     /// desktop that cannot tell.
     pub windows: Option<Vec<Window>>,
+    /// The installed apps this desktop can name the identifier of: the
+    /// name `open_app` takes, and the identifier.
+    pub installed: Vec<(String, String)>,
     /// The text this desktop reads in a capture. `None` makes it a desktop
     /// that cannot read.
     pub text: Option<Vec<TextLine>>,
@@ -154,6 +157,7 @@ impl MockDesktop {
             controls: Vec::new(),
             inspected: Vec::new(),
             windows: Some(Vec::new()),
+            installed: Vec::new(),
             text: None,
             text_fails: false,
             kept_out: Vec::new(),
@@ -269,6 +273,10 @@ impl Desktop for MockDesktop {
 
     fn windows(&mut self) -> Option<Vec<Window>> {
         self.windows.clone()
+    }
+
+    fn app_id(&mut self, app: &str) -> Option<String> {
+        self.installed.iter().find(|(name, _)| name.eq_ignore_ascii_case(app)).map(|(_, id)| id.clone())
     }
 
     fn read_text(&mut self) -> Result<Option<Vec<TextLine>>> {

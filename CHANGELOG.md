@@ -20,9 +20,11 @@
 
 **Version and updates in the app.** Settings shows the version in use. Check for Updates… in the menu asks GitHub for the latest release and offers to install a newer one; "Look for a newer version" in Settings (`updates` under `[app]`) has the app look once a day, and either tell you or install it. It is off unless you switch it on. A download is checked against the release's checksums and the app in use is kept beside the new one. An update that is signed differently from the app in use is never installed unasked, because macOS would want the app's permissions granted again. `clawdive update check` and `update install` do the same from a terminal. See [docs/updates.md](docs/updates.md).
 
+**Apps are picked, not typed.** Settings lists the apps ClawDive may use and the apps kept out of screenshots as rows with the app's icon: a choice of Everything, Look only or Never for the first, a switch for the second, and Add an App… to pick one from the Applications folder. An app added this way is known by its bundle identifier, so it is recognised in every language and after it is renamed; `[apps]` and `private_apps` take a name or an identifier per line, and lines with names work as before. A prompt's Always Allow lists the app by identifier too. `open_app` is held to the lists by asking the desktop which app a name stands for. See [docs/sites-and-apps.md](docs/sites-and-apps.md).
+
 **The README leads with privacy.** What leaves the Mac at each stage, where each model runs, and every privacy setting are in one section. The long setup texts moved to [docs/mcp.md](docs/mcp.md), [docs/voice.md](docs/voice.md) and [docs/command-line-tools.md](docs/command-line-tools.md).
 
-None of the nine features has run on a real Mac yet.
+None of the ten features has run on a real Mac yet.
 
 ## 0.2.0
 

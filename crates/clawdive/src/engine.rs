@@ -477,6 +477,23 @@ impl Desktop for RemoteDesktop {
         reply.get("address").and_then(Value::as_str).filter(|address| !address.is_empty()).map(str::to_string)
     }
 
+    fn app_id(&mut self, app: &str) -> Option<String> {
+        let mut host = self.host.borrow_mut();
+        host.drain();
+        if !host.can.iter().any(|name| name == "app") {
+            return None;
+        }
+        let reply = host.request(json!({"type": "app", "name": app}), INSPECT_TIMEOUT).ok()?;
+        if reply_error(&reply).is_some() {
+            return None;
+        }
+        reply
+            .get("bundle")
+            .and_then(Value::as_str)
+            .filter(|id| crate::desktop::is_bundle_id(id))
+            .map(str::to_string)
+    }
+
     fn windows(&mut self) -> Option<Vec<Window>> {
         // A window the host describes badly makes the whole list unusable:
         // leaving it out could leave a private window unblanked.
@@ -495,6 +512,14 @@ impl Desktop for RemoteDesktop {
             .map(|window| {
                 Some(Window {
                     app: window.get("app").and_then(Value::as_str)?.to_string(),
+                    // Left empty when the host gives none, or something
+                    // that is not an identifier.
+                    id: window
+                        .get("bundle")
+                        .and_then(Value::as_str)
+                        .filter(|id| crate::desktop::is_bundle_id(id))
+                        .unwrap_or_default()
+                        .to_string(),
                     area: wire_area(window)?,
                     covers: window.get("covers").and_then(Value::as_bool).unwrap_or(false),
                     ordinary: window.get("layer").and_then(Value::as_i64) == Some(0),
@@ -567,6 +592,9 @@ fn confirm_request(step: &Step, reason: Reason) -> Value {
     }
     if let Some(app) = &step.off_app {
         request["app"] = json!({"name": app.name, "right": app.needs.name()});
+        if !app.id.is_empty() {
+            request["app"]["bundle"] = json!(app.id);
+        }
     }
     request
 }

@@ -218,14 +218,17 @@ impl Lists {
         }
     }
 
-    /// What the lists say about an action in `app` that needs `needs`.
-    pub fn app(&self, app: &str, needs: Right) -> Ruling<OffApp> {
+    /// What the lists say about an action that needs `needs` in the app
+    /// macOS calls `app`, whose bundle identifier is `id`. `id` is empty
+    /// where the desktop cannot tell it; a list entry that is an
+    /// identifier then does not match.
+    pub fn app(&self, app: &str, id: &str, needs: Right) -> Ruling<OffApp> {
         let name = app.trim().to_string();
         let plain = apps::plain(app);
         let said = |answers: &[(String, Right)], fits: &dyn Fn(Right) -> bool| {
             answers.iter().any(|(answered, right)| *answered == plain && fits(*right))
         };
-        let listed = match self.apps.standing(app) {
+        let listed = match self.apps.standing(app, id) {
             apps::Standing::Prohibited => {
                 return Ruling::Refuse(format!(
                     "{name} is on the user's list of apps that ClawDive never uses. The user is not asked. \
@@ -245,7 +248,7 @@ impl Lists {
         if said(&self.apps_yes, &|granted| granted.covers(needs)) {
             return Ruling::Free;
         }
-        let asked = OffApp { name: name.clone(), needs, listed };
+        let asked = OffApp { name: name.clone(), id: id.trim().to_string(), needs, listed };
         if self.confined {
             return Ruling::Refuse(format!(
                 "{name} may not be used for this in this run: the task runs without questions, and only \
@@ -437,29 +440,56 @@ mod tests {
             config.apps.never = vec!["Messages".into()];
         });
         assert!(lists.apps_matter() && lists.apps_restrict());
-        assert_eq!(lists.app("Safari", Right::Full), Ruling::Free);
-        assert_eq!(lists.app("bear.app", Right::Read), Ruling::Free);
-        let beyond = OffApp { name: "Bear".into(), needs: Right::Full, listed: Some(Right::Read) };
-        assert_eq!(lists.app("Bear", Right::Full), Ruling::Ask(beyond.clone()));
-        assert!(matches!(lists.app("Messages", Right::Read), Ruling::Refuse(_)));
-        let unlisted = OffApp { name: "Notes".into(), needs: Right::Read, listed: None };
-        assert_eq!(lists.app("Notes", Right::Read), Ruling::Ask(unlisted.clone()));
+        assert_eq!(lists.app("Safari", "", Right::Full), Ruling::Free);
+        assert_eq!(lists.app("bear.app", "", Right::Read), Ruling::Free);
+        let beyond =
+            OffApp { name: "Bear".into(), id: String::new(), needs: Right::Full, listed: Some(Right::Read) };
+        assert_eq!(lists.app("Bear", "", Right::Full), Ruling::Ask(beyond.clone()));
+        assert!(matches!(lists.app("Messages", "", Right::Read), Ruling::Refuse(_)));
+        let unlisted = OffApp { name: "Notes".into(), id: String::new(), needs: Right::Read, listed: None };
+        assert_eq!(lists.app("Notes", "", Right::Read), Ruling::Ask(unlisted.clone()));
 
         // A yes to looking is not a yes to changing; a yes to changing covers both.
         lists.answered_app(&unlisted, true);
-        assert_eq!(lists.app("Notes", Right::Read), Ruling::Free);
-        assert!(matches!(lists.app("Notes", Right::Full), Ruling::Ask(_)));
+        assert_eq!(lists.app("Notes", "", Right::Read), Ruling::Free);
+        assert!(matches!(lists.app("Notes", "", Right::Full), Ruling::Ask(_)));
         lists.answered_app(&beyond, true);
-        assert_eq!(lists.app("Bear", Right::Full), Ruling::Free);
+        assert_eq!(lists.app("Bear", "", Right::Full), Ruling::Free);
         // A no to changing leaves looking as it was; a no to looking ends both.
-        let typing = OffApp { name: "Mail".into(), needs: Right::Full, listed: None };
+        let typing = OffApp { name: "Mail".into(), id: String::new(), needs: Right::Full, listed: None };
         lists.answered_app(&typing, false);
-        assert!(matches!(lists.app("Mail", Right::Full), Ruling::Refuse(_)));
-        assert!(matches!(lists.app("Mail", Right::Read), Ruling::Ask(_)));
-        let looking = OffApp { name: "Photos".into(), needs: Right::Read, listed: None };
+        assert!(matches!(lists.app("Mail", "", Right::Full), Ruling::Refuse(_)));
+        assert!(matches!(lists.app("Mail", "", Right::Read), Ruling::Ask(_)));
+        let looking = OffApp { name: "Photos".into(), id: String::new(), needs: Right::Read, listed: None };
         lists.answered_app(&looking, false);
-        assert!(matches!(lists.app("Photos", Right::Read), Ruling::Refuse(_)));
-        assert!(matches!(lists.app("Photos", Right::Full), Ruling::Refuse(_)));
+        assert!(matches!(lists.app("Photos", "", Right::Read), Ruling::Refuse(_)));
+        assert!(matches!(lists.app("Photos", "", Right::Full), Ruling::Refuse(_)));
+    }
+
+    #[test]
+    fn an_app_listed_by_its_identifier_is_known_whatever_it_is_called() {
+        let lists = lists(|config| {
+            config.apps.full = vec!["com.apple.Safari".into()];
+            config.apps.read = vec!["com.apple.Notes".into()];
+            config.apps.never = vec!["com.apple.MobileSMS".into()];
+        });
+        assert_eq!(lists.app("Safari", "com.apple.Safari", Right::Full), Ruling::Free);
+        assert_eq!(lists.app("Notizen", "com.apple.Notes", Right::Read), Ruling::Free);
+        // What is asked about carries the identifier, for a host that
+        // offers to put the app on the list.
+        let asked = OffApp {
+            name: "Notizen".into(),
+            id: "com.apple.Notes".into(),
+            needs: Right::Full,
+            listed: Some(Right::Read),
+        };
+        assert_eq!(lists.app("Notizen", "com.apple.Notes", Right::Full), Ruling::Ask(asked));
+        assert!(matches!(lists.app("Nachrichten", "com.apple.MobileSMS", Right::Read), Ruling::Refuse(_)));
+        // Where the desktop gives no identifier, such an entry matches
+        // nothing: the app is asked about like an unlisted one.
+        assert!(matches!(lists.app("Safari", "", Right::Read), Ruling::Ask(_)));
+        // The same name on another app is another app.
+        assert!(matches!(lists.app("Safari", "com.example.other", Right::Read), Ruling::Ask(_)));
     }
 
     #[test]
@@ -468,15 +498,15 @@ mod tests {
             config.apps.unlisted = Unlisted::Allow;
             config.apps.read = vec!["Bear".into()];
         });
-        assert_eq!(open.app("Notes", Right::Full), Ruling::Free);
+        assert_eq!(open.app("Notes", "", Right::Full), Ruling::Free);
         // Bear was given reading only: more is asked about all the same.
-        assert!(matches!(open.app("Bear", Right::Full), Ruling::Ask(_)));
+        assert!(matches!(open.app("Bear", "", Right::Full), Ruling::Ask(_)));
         let closed = lists(|config| {
             config.apps.unlisted = Unlisted::Block;
             config.apps.full = vec!["Safari".into()];
         });
-        assert_eq!(closed.app("Safari", Right::Full), Ruling::Free);
-        assert!(matches!(closed.app("Notes", Right::Read), Ruling::Refuse(_)));
+        assert_eq!(closed.app("Safari", "", Right::Full), Ruling::Free);
+        assert!(matches!(closed.app("Notes", "", Right::Read), Ruling::Refuse(_)));
         assert!(closed.apps_restrict());
         let plain = lists(|_| {});
         assert!(plain.apps_matter() && !plain.apps_restrict());
@@ -499,13 +529,13 @@ mod tests {
         usual.for_task(&task_sites, &task_apps, false).unwrap();
         assert_eq!(usual.site(&place("https://dashboard.example/week")), Ruling::Free);
         assert!(matches!(usual.site(&place("https://other.example/")), Ruling::Ask(_)));
-        assert_eq!(usual.app("Mail", Right::Full), Ruling::Free);
+        assert_eq!(usual.app("Mail", "", Right::Full), Ruling::Free);
         // Saved with Bear, the task may type there though the list says reading.
-        assert_eq!(usual.app("Bear", Right::Full), Ruling::Free);
-        assert!(matches!(usual.app("Notes", Right::Read), Ruling::Ask(_)));
+        assert_eq!(usual.app("Bear", "", Right::Full), Ruling::Free);
+        assert!(matches!(usual.app("Notes", "", Right::Read), Ruling::Ask(_)));
         // What the user blocked stays blocked, whatever the task was saved with.
         assert!(matches!(usual.site(&place("https://facebook.com/")), Ruling::Refuse(_)));
-        assert!(matches!(usual.app("Messages", Right::Read), Ruling::Refuse(_)));
+        assert!(matches!(usual.app("Messages", "", Right::Read), Ruling::Refuse(_)));
 
         // Without questions: nothing outside the lists, and nothing asked.
         let mut confined = lists(|config| {
@@ -516,12 +546,12 @@ mod tests {
         confined.for_task(&task_sites, &task_apps, true).unwrap();
         assert_eq!(confined.site(&place("https://dashboard.example/week")), Ruling::Free);
         assert!(matches!(confined.site(&place("https://other.example/")), Ruling::Refuse(_)));
-        assert_eq!(confined.app("Mail", Right::Full), Ruling::Free);
-        assert_eq!(confined.app("Safari", Right::Full), Ruling::Free);
-        assert!(matches!(confined.app("Finder", Right::Read), Ruling::Refuse(_)));
+        assert_eq!(confined.app("Mail", "", Right::Full), Ruling::Free);
+        assert_eq!(confined.app("Safari", "", Right::Full), Ruling::Free);
+        assert!(matches!(confined.app("Finder", "", Right::Read), Ruling::Refuse(_)));
         // Listed by the user for reading only: reading is free, more is refused.
-        assert_eq!(confined.app("Notes", Right::Read), Ruling::Free);
-        assert!(matches!(confined.app("Notes", Right::Full), Ruling::Refuse(_)));
+        assert_eq!(confined.app("Notes", "", Right::Read), Ruling::Free);
+        assert!(matches!(confined.app("Notes", "", Right::Full), Ruling::Refuse(_)));
         assert!(confined.apps_restrict());
         assert!(lists(|_| {}).for_task(&["not one".to_string()], &[], false).is_err());
     }

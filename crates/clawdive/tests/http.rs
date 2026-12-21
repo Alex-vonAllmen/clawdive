@@ -881,7 +881,7 @@ fn engine_asks_the_host_which_page_is_in_front_and_names_site_and_app_in_the_pro
         ])
     };
     // Safari fills the screen and shows a page of a shop.
-    let safari = || json!([{"app": "Safari", "x": 0, "y": 0, "w": 1280, "h": 800, "layer": 0}]);
+    let safari = || json!([{"app": "Safari", "bundle": "com.apple.Safari", "x": 0, "y": 0, "w": 1280, "h": 800, "layer": 0}]);
     let browsing = |approve: bool| {
         move |request: &Value, _: &mut EngineHost| match request["type"].as_str() {
             Some("capture") => capture_reply(),
@@ -909,7 +909,7 @@ fn engine_asks_the_host_which_page_is_in_front_and_names_site_and_app_in_the_pro
     );
     assert_eq!(confirms[0]["reason"], "your list of apps does not cover this use of the app");
     assert_eq!(confirms[0]["site"], "shop.example");
-    assert_eq!(confirms[0]["app"], json!({"name": "Safari", "right": "read"}));
+    assert_eq!(confirms[0]["app"], json!({"name": "Safari", "right": "read", "bundle": "com.apple.Safari"}));
     assert!(!host.of_type("page").is_empty());
     assert_eq!(host.of_type("perform").len(), 1);
 
@@ -949,6 +949,57 @@ fn engine_asks_the_host_which_page_is_in_front_and_names_site_and_app_in_the_pro
     assert!(host.of_type("page").is_empty());
     assert!(host.of_type("confirm").is_empty());
     assert_eq!(host.of_type("perform").len(), 1);
+}
+
+#[test]
+fn engine_reads_bundle_identifiers_from_the_host_and_asks_which_app_a_name_stands_for() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[sites]\nunlisted = \"allow\"\n\n[apps]\nfull = [\"com.apple.Safari\"]\nnever =          [\"com.apple.MobileSMS\"]\n",
+    )
+    .unwrap();
+    let (address, seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "click", "x": 320, "y": 200}]))),
+        (200, openai_batch(json!([{"action": "open_app", "app": "Messages"}]))),
+        (200, openai_batch(json!([{"action": "open_app", "app": "Mail"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Looked."}]))),
+    ]);
+    let mut host =
+        EngineHost::start(&["--base-url", &address, "--model", "fake", "--config", config.to_str().unwrap()]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["windows", "app"]}));
+    // Safari under a name the list does not have, known by its identifier.
+    // What is not an identifier is not taken for one.
+    host.windows = json!([
+        {"app": "Safari-Browser", "bundle": "com.apple.Safari", "x": 0, "y": 0, "w": 1280, "h": 800, "layer": 0},
+        {"app": "Other", "bundle": "not an identifier", "x": 0, "y": 0, "w": 10, "h": 10, "layer": 0},
+    ]);
+    let finished = host.run("look", |request: &Value, _: &mut EngineHost| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("app") if request["name"] == "Messages" => json!({"ok": true, "bundle": "com.apple.MobileSMS"}),
+        // An app the host does not know: no identifier.
+        Some("app") => json!({"ok": true}),
+        Some("confirm") => json!({"approved": false}),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done");
+    // The click in Safari ran unasked. Messages was refused unasked. Mail
+    // is on no list, by name or identifier: asked about, and declined.
+    let performed: Vec<&str> =
+        host.of_type("perform").iter().map(|m| m["action"]["action"].as_str().unwrap()).collect();
+    assert_eq!(performed, vec!["click"]);
+    let confirms = host.of_type("confirm");
+    assert_eq!(confirms.len(), 1);
+    assert_eq!(confirms[0]["action"], "open app \"Mail\", which is not on your list of apps");
+    // No identifier is known for Mail here, so the prompt carries none.
+    assert_eq!(confirms[0]["app"], json!({"name": "Mail", "right": "read"}));
+    let asked: Vec<&str> = host.of_type("app").iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert!(asked.contains(&"Messages") && asked.contains(&"Mail"), "{asked:?}");
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    let told = requests[2].body.to_string();
+    assert!(told.contains("Messages is on the user's list of apps that ClawDive never uses"), "{told}");
 }
 
 #[test]

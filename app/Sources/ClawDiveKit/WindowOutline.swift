@@ -58,12 +58,17 @@ public enum WindowOutline {
     /// (each followed by what it contains), and whether there was more.
     public struct Tree {
         public let app: String
+        /// The app's bundle identifier, or empty if it has none.
+        public let bundle: String
         public let window: String
         public let elements: [OutlineElement]
         public let cut: Bool
 
         public var wire: JSONObject {
-            ["ok": true, "app": app, "window": window, "elements": elements.map(\.wire), "cut": cut]
+            [
+                "ok": true, "app": app, "bundle": bundle, "window": window, "elements": elements.map(\.wire),
+                "cut": cut,
+            ]
         }
     }
 
@@ -140,7 +145,9 @@ public enum WindowOutline {
                 stack.append(contentsOf: children(of: current).reversed().map { ($0, depth + 1) })
             }
         }
-        return Tree(app: app.localizedName ?? "", window: title, elements: elements, cut: cut)
+        return Tree(
+            app: app.localizedName ?? "", bundle: app.bundleIdentifier ?? "", window: title, elements: elements,
+            cut: cut)
     }
 
     /// The attributes read of every element, asked for in one go.

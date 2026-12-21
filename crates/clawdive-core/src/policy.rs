@@ -710,14 +710,20 @@ mod tests {
         use crate::apps::Right;
         let mut asked = step(typed("hello"), false);
         asked.off_site = Some("example.com".into());
-        asked.off_app = Some(OffApp { name: "Bear".into(), needs: Right::Full, listed: Some(Right::Read) });
+        asked.off_app = Some(OffApp {
+            name: "Bear".into(),
+            id: String::new(),
+            needs: Right::Full,
+            listed: Some(Right::Read),
+        });
         assert_eq!(
             asked.describe(),
             "type \"hello\", in Bear, which your list of apps allows for reading only, at example.com, \
              which is not on your list of sites"
         );
         asked.off_site = None;
-        asked.off_app = Some(OffApp { name: "Notes".into(), needs: Right::Read, listed: None });
+        asked.off_app =
+            Some(OffApp { name: "Notes".into(), id: String::new(), needs: Right::Read, listed: None });
         assert_eq!(asked.describe(), "type \"hello\", in Notes, which is not on your list of apps");
     }
 }

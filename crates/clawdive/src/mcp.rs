@@ -237,6 +237,10 @@ impl Desktop for Cancellable {
         self.inner.windows()
     }
 
+    fn app_id(&mut self, app: &str) -> Option<String> {
+        self.inner.app_id(app)
+    }
+
     fn read_text(&mut self) -> Result<Option<Vec<TextLine>>> {
         self.inner.read_text()
     }

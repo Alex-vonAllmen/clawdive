@@ -316,6 +316,10 @@ pub struct Step {
 pub struct OffApp {
     /// The app's name.
     pub name: String,
+    /// The app's bundle identifier, or empty where it is not known. The
+    /// prompt names the app; a host that offers to list it for good lists
+    /// it by this.
+    pub id: String,
     /// The right the step needs there.
     pub needs: Right,
     /// The right the user's list gives the app. `None` if it is not listed.

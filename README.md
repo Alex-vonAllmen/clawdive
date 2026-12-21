@@ -173,11 +173,11 @@ Two things hold whatever you pick. What a hosted provider does with a request on
 
 ### Apps you keep private
 
-Name the apps whose windows no model should see. By default these are the password managers (1Password, Bitwarden, Dashlane, Enpass, KeePassXC, Keychain Access, LastPass, Passwords, Proton Pass). Add your own by the name the app has in the Dock:
+Name the apps whose windows no model should see. By default these are the password managers (1Password, Bitwarden, Dashlane, Enpass, KeePassXC, Keychain Access, LastPass, Passwords, Proton Pass). In the Mac app, Settings → Privacy lists them with a switch each, and **Add an App…** lets you pick more from the Applications folder. In the config file an app is written by the name it has in the Dock or by its bundle identifier, which stays the same in every language:
 
 ```toml
 [privacy]
-private_apps = ["1Password", "Passwords", "Signal", "Messages"]
+private_apps = ["1Password", "Passwords", "Signal", "com.apple.MobileSMS"]
 ```
 
 - **Their windows are not in the screenshot.** The Mac app leaves them out of the capture itself, so their pixels never exist in the image. From the terminal they are blacked out before the picture is sent.
@@ -279,7 +279,7 @@ clawdive sites allow wikipedia.org
 clawdive apps allow Bear --right read
 ```
 
-The same lists are in the app's settings under Sites & Apps, and a prompt about a site or an app has an Always Allow button that puts it on the list.
+The same lists are in the app's settings under Sites & Apps, and a prompt about a site or an app has an Always Allow button that puts it on the list. There, apps are picked from the Applications folder and shown with their icons. An app can be written by its name, as above, or by its bundle identifier (`com.apple.Safari`), which is what Settings writes: it is the same in every language and after a rename.
 
 - **Sites.** An entry is a host, which stands for its subdomains, and may go on with the start of a path. Where both lists match, the more specific entry decides. The lists cover `fetch` and `download` with every redirect on the way, addresses the agent types, and, in the Mac app, the page the browser in front shows, however it got there. A blocked page is blacked out in the screenshot and left out of the outline, and nothing is done on it except leaving.
 - **Apps.** `read` allows clicks, scrolling, and the shortcuts that find, copy and switch; typing, pasting, menus and other changes ask. The app is the one whose window is under the pointer, or in front for the keyboard.

@@ -638,8 +638,8 @@ pub struct PrivacyConfig {
     /// Further things to blank there, as regular expressions.
     pub patterns: Vec<String>,
     /// Apps whose windows are blanked in every screenshot, and that the
-    /// agent does not click into, type into or open. By name, as the app
-    /// is called in the Dock.
+    /// agent does not click into, type into or open. Each by its name, as
+    /// the app is called in the Dock, or by its bundle identifier.
     pub private_apps: Vec<String>,
     /// Blank text on the screen that looks like a secret, where the
     /// desktop can read the text in a screenshot.
@@ -782,7 +782,8 @@ pub struct AppsConfig {
     /// What happens with an app that is on none of the lists.
     pub unlisted: Unlisted,
     /// Apps the agent may use for everything, typing and changing included.
-    /// By name, as the app is called in the Dock.
+    /// Each by its name, as the app is called in the Dock, or by its bundle
+    /// identifier (`com.apple.Safari`).
     pub full: Vec<String>,
     /// Apps the agent may look around in: click, scroll, find and copy,
     /// but not type or change. Anything more is asked about.
@@ -1442,10 +1443,12 @@ unlisted = "ask"
 allow = []
 block = []
 
-# Which apps ClawDive may use, by name as in the Dock. `full`: everything.
-# `read`: look around (click, scroll, find, copy), but typing and changing
-# are asked about. `never`: not used at all, and you are not asked.
-# `unlisted` is for every other app, as under [sites].
+# Which apps ClawDive may use. `full`: everything. `read`: look around
+# (click, scroll, find, copy), but typing and changing are asked about.
+# `never`: not used at all, and you are not asked. `unlisted` is for every
+# other app, as under [sites]. An app is written by its name as in the
+# Dock, "Safari", or by its bundle identifier, "com.apple.Safari", which
+# is the same in every language and is what the Mac app's settings write.
 [apps]
 unlisted = "ask"
 full = []
@@ -1514,8 +1517,9 @@ redact = true
 patterns = []
 # Every step sends a screenshot to the model. The windows of these apps are
 # blanked in it, and ClawDive does not click into them, type into them or
-# open them. Names as in the Dock; add what you keep private, for example
-# "Signal" or "Messages". An empty list turns this off.
+# open them. Names as in the Dock, or bundle identifiers; add what you keep
+# private, for example "Signal" or "com.apple.MobileSMS" for Messages. An
+# empty list turns this off.
 private_apps = {private_apps}
 # Blank text on the screen that looks like a secret, by the same shapes as
 # above. Only the Mac app can read text in a screenshot; the command line

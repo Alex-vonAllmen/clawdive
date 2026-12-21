@@ -1772,7 +1772,7 @@ fn the_user_s_own_words_are_asked_about_too() {
 use clawdive::desktop::{Area, TextLine, Window};
 
 fn app_window(app: &str, x: i64, y: i64, w: u32, h: u32) -> Window {
-    Window { app: app.into(), area: Area { x, y, w, h }, covers: false, ordinary: true }
+    Window { app: app.into(), id: String::new(), area: Area { x, y, w, h }, covers: false, ordinary: true }
 }
 
 /// The screenshots the model was sent in a request, decoded, with the text
@@ -2721,11 +2721,92 @@ fn an_app_is_used_within_its_right_asked_about_beyond_it_and_never_where_prohibi
     assert!(told(&model, 7).contains("messages is on the user's list of apps that ClawDive never uses"));
 }
 
+fn app_window_of(app: &str, id: &str, x: i64, y: i64, w: u32, h: u32) -> Window {
+    Window { id: id.into(), ..app_window(app, x, y, w, h) }
+}
+
+#[test]
+fn an_app_listed_by_its_identifier_is_known_by_its_window_and_when_opened_by_name() {
+    // The lists name the apps by identifier. This Mac shows Messages under
+    // its German name, and another app calls itself Safari.
+    let mut config = asking();
+    config.sites.unlisted = Unlisted::Allow;
+    config.apps.full = vec!["com.apple.Safari".into()];
+    config.apps.never = vec!["com.apple.MobileSMS".into()];
+    let model = ScriptedModel::new(vec![
+        // The real Safari, whatever is listed under its name.
+        click_at(750, 400),
+        // Messages, under any name.
+        click_at(1250, 400),
+        // The other "Safari" is not the listed one: asked about, declined.
+        click_at(250, 400),
+        // By name, the desktop says which app that is.
+        call(json!({"action": "open_app", "app": "Messages"})),
+        call(json!({"action": "open_app", "app": "Safari"})),
+        done(),
+    ]);
+    let mut desktop = MockDesktop::new();
+    desktop.windows = Some(vec![
+        app_window_of("Safari", "com.example.lookalike", 0, 0, 500, 982),
+        app_window_of("Safari", "com.apple.Safari", 500, 0, 500, 982),
+        app_window_of("Nachrichten", "com.apple.MobileSMS", 1000, 0, 500, 982),
+    ]);
+    desktop.installed = vec![
+        ("Messages".to_string(), "com.apple.MobileSMS".to_string()),
+        ("Safari".to_string(), "com.apple.Safari".to_string()),
+    ];
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::App]);
+    assert!(ui.prompts[0].ends_with("in Safari, which is not on your list of apps"), "{:?}", ui.prompts);
+    let performed: Vec<String> = desktop.performed().iter().map(|action| action.describe()).collect();
+    assert_eq!(performed.len(), 2, "{performed:?}");
+    assert!(performed[0].starts_with("click") && performed[1].contains("Safari"), "{performed:?}");
+    assert!(told(&model, 2).contains("Nachrichten is on the user's list of apps that ClawDive never uses"));
+    assert!(told(&model, 4).contains("Messages is on the user's list of apps that ClawDive never uses"));
+}
+
+#[test]
+fn a_private_app_can_be_named_by_its_identifier() {
+    let mut config = config();
+    config.privacy.private_apps = vec!["com.1password.1password".into()];
+    let screen = |id: &str| {
+        let mut desktop = MockDesktop::new();
+        desktop.windows = Some(vec![
+            app_window("Safari", 0, 0, 500, 982),
+            app_window_of("1Password 8", id, 600, 300, 400, 300),
+        ]);
+        desktop.installed = vec![("1Password".to_string(), "com.1password.1password".to_string())];
+        desktop
+    };
+    // The model's (726, 363) is the screen's (800, 400), inside the window.
+    for (action, expected) in [
+        (json!({"action": "click", "x": 726, "y": 363}), "belongs to 1Password 8"),
+        (json!({"action": "open_app", "app": "1Password"}), "one of the apps the user keeps private"),
+    ] {
+        let model = ScriptedModel::new(vec![call(action.clone()), done()]);
+        let mut desktop = screen("com.1password.1password");
+        let mut ui = ScriptedUi::default();
+        run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+        assert!(desktop.performed().is_empty(), "{action}");
+        assert!(told(&model, 1).contains(expected), "{}", told(&model, 1));
+    }
+    // A window with that name and another identifier is not the listed app.
+    let model = ScriptedModel::new(vec![call(json!({"action": "click", "x": 726, "y": 363})), done()]);
+    let mut desktop = screen("com.example.other");
+    let mut ui = ScriptedUi::default();
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed().len(), 1);
+}
+
 #[test]
 fn a_menu_is_more_than_looking_and_a_drag_is_checked_at_both_ends() {
     // A menu of Bear's is open over its window.
     let menu = Window {
         app: "Bear".into(),
+        id: String::new(),
         area: Area { x: 100, y: 100, w: 200, h: 300 },
         covers: false,
         ordinary: false,
@@ -2746,6 +2827,7 @@ fn a_menu_is_more_than_looking_and_a_drag_is_checked_at_both_ends() {
         0,
         Window {
             app: "Dock".into(),
+            id: String::new(),
             area: Area { x: 400, y: 900, w: 700, h: 82 },
             covers: false,
             ordinary: false,
@@ -2823,6 +2905,7 @@ fn a_window_that_is_not_an_apps_own_is_looked_through() {
     // An overlay of some utility covers the whole screen and shows nothing.
     let overlay = Window {
         app: "Screen Helper".into(),
+        id: String::new(),
         area: Area { x: 0, y: 0, w: 1512, h: 982 },
         covers: false,
         ordinary: false,
@@ -3299,6 +3382,7 @@ fn element(role: &str, label: &str, value: &str, x: i64, y: i64) -> Element {
 fn compose_window() -> WindowTree {
     WindowTree {
         app: "Mail".into(),
+        id: String::new(),
         window: "New Message".into(),
         elements: vec![
             element("AXButton", "Send", "", 80, 96),
@@ -3556,6 +3640,7 @@ fn chat_beside_a_browser() -> MockDesktop {
     desktop.windows = Some(vec![
         Window {
             app: "Dock".into(),
+            id: String::new(),
             area: Area { x: 300, y: 900, w: 900, h: 82 },
             covers: false,
             ordinary: false,
@@ -3761,6 +3846,7 @@ fn a_notification_the_check_calls_private_is_blanked_by_itself() {
     desktop.windows = Some(vec![
         Window {
             app: "Notification Center".into(),
+            id: String::new(),
             area: Area { x: 1100, y: 40, w: 400, h: 90 },
             covers: false,
             ordinary: false,

@@ -1,6 +1,7 @@
 import AppKit
 import ClawDiveKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The tabs of the settings window.
 enum SettingsTab: Hashable {
@@ -19,11 +20,19 @@ final class SettingsModel: ObservableObject {
     @Published var savedTools: [ToolInfo] = []
     /// The user's own patterns as typed, one per line.
     @Published var patternsText = ""
-    /// The apps kept out of screenshots as typed, one per line.
-    @Published var privateAppsText = ""
-    /// The lists of sites and apps as typed, one entry per line, by the
-    /// setting each belongs to.
+    /// The apps that can be kept out of screenshots, each switched on or
+    /// off. The ones switched off are remembered by this app, not written
+    /// to the config file.
+    @Published var privateRows: [PrivateAppRow] = []
+    /// The apps on the user's lists, each with what ClawDive may do in it.
+    @Published var appRows: [AppRightRow] = []
+    /// The lists of sites as typed, one entry per line, by the setting
+    /// each belongs to.
     @Published var listText: [String: String] = [:]
+    /// The icons of the apps shown, by where the app is.
+    private var icons: [String: NSImage] = [:]
+    /// Where the apps the user switched off under Privacy are remembered.
+    private static let privateOffKey = "privateAppsSwitchedOff"
     /// The stored credentials, without their passwords, and one being added.
     @Published var credentials: [StoredCredential] = []
     @Published var newCredentialName = ""
@@ -77,11 +86,15 @@ final class SettingsModel: ObservableObject {
             .filter { !$0.isEmpty }
     }
 
-    /// The settings that are lists of sites and apps, with where each is
-    /// kept in a snapshot.
+    /// The settings that are lists of sites, with where each is kept in a
+    /// snapshot.
     private static let lists: [(String, WritableKeyPath<SettingsSnapshot, [String]>)] = [
-        ("sites.allow", \.sitesAllow), ("sites.block", \.sitesBlock),
-        ("apps.full", \.appsFull), ("apps.read", \.appsRead), ("apps.never", \.appsNever),
+        ("sites.allow", \.sitesAllow), ("sites.block", \.sitesBlock)
+    ]
+
+    /// The lists of apps, with the right each stands for.
+    private static let appLists: [(String, WritableKeyPath<SettingsSnapshot, [String]>)] = [
+        ("full", \.appsFull), ("read", \.appsRead), ("never", \.appsNever)
     ]
 
     /// The entries typed for one of those lists.
@@ -91,11 +104,108 @@ final class SettingsModel: ObservableObject {
             .filter { !$0.isEmpty }
     }
 
-    /// Shows the lists of `snapshot` in the text boxes.
+    /// Shows the lists of `snapshot`: the sites in the text boxes, the
+    /// apps as rows.
     private func showLists(of snapshot: SettingsSnapshot) {
         for (setting, list) in Self.lists {
             listText[setting] = snapshot[keyPath: list].joined(separator: "\n")
         }
+        appRows = AppRows.rights(full: snapshot.appsFull, read: snapshot.appsRead, never: snapshot.appsNever)
+        privateRows = AppRows.privateRows(listed: snapshot.privateApps, off: rememberedOff)
+    }
+
+    // MARK: Apps
+
+    /// The apps the user switched off under Privacy and did not remove.
+    private var rememberedOff: [String] {
+        UserDefaults.standard.stringArray(forKey: Self.privateOffKey) ?? []
+    }
+
+    /// The picture shown beside an app.
+    func icon(of app: AppEntry) -> NSImage {
+        if app.path.isEmpty {
+            return NSImage(systemSymbolName: "app.dashed", accessibilityDescription: "an app not found on this Mac")
+                ?? NSImage()
+        }
+        if let known = icons[app.path] { return known }
+        let icon = NSWorkspace.shared.icon(forFile: app.path)
+        icons[app.path] = icon
+        return icon
+    }
+
+    /// Has the user choose apps in a file panel. Nothing is changed by it.
+    private func chooseApps(_ message: String) -> [InstalledApp] {
+        let panel = NSOpenPanel()
+        panel.message = message
+        panel.prompt = "Add"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.treatsFilePackagesAsDirectories = false
+        guard panel.runModal() == .OK else { return [] }
+        return panel.urls.compactMap(InstalledApps.at)
+    }
+
+    /// Adds apps the user chooses to the list of apps, for everything.
+    func addApps() {
+        for app in chooseApps("Choose the apps ClawDive may use. What it may do in each is set in the list.") {
+            appRows = AppRows.adding(app, right: "full", to: appRows)
+        }
+    }
+
+    func removeApp(_ id: String) {
+        appRows.removeAll { $0.id == id }
+    }
+
+    /// What ClawDive may do in the app of one row, for its control.
+    func right(of id: String) -> Binding<String> {
+        Binding(
+            get: { self.appRows.first { $0.id == id }?.right ?? "full" },
+            set: { right in
+                if let index = self.appRows.firstIndex(where: { $0.id == id }) {
+                    self.appRows[index].right = right
+                }
+            })
+    }
+
+    /// Adds apps the user chooses to those kept out of screenshots.
+    func addPrivateApps() {
+        for app in chooseApps("Choose the apps to keep out of screenshots.") {
+            privateRows = AppRows.adding(app, to: privateRows)
+        }
+    }
+
+    func removePrivateApp(_ id: String) {
+        privateRows.removeAll { $0.id == id }
+    }
+
+    /// Whether the app of one row is kept out of screenshots, for its switch.
+    func isPrivate(_ id: String) -> Binding<Bool> {
+        Binding(
+            get: { self.privateRows.first { $0.id == id }?.on ?? false },
+            set: { on in
+                if let index = self.privateRows.firstIndex(where: { $0.id == id }) {
+                    self.privateRows[index].on = on
+                }
+            })
+    }
+
+    /// Whether the rows of apps differ from what is saved.
+    private var appsChanged: Bool {
+        Self.appLists.contains { !AppRows.same(AppRows.entries(appRows, right: $0.0), saved[keyPath: $0.1]) }
+            || !AppRows.same(AppRows.entries(privateRows, on: true), saved.privateApps)
+            || !AppRows.same(AppRows.entries(privateRows, on: false), savedOff)
+    }
+
+    /// The apps shown switched off when nothing has been changed: those
+    /// remembered that the saved list does not have.
+    private var savedOff: [String] {
+        let rows = AppRows.privateRows(listed: saved.privateApps, off: rememberedOff) { entry in
+            AppEntry(entry: entry, name: entry, path: "", byIdentifier: false)
+        }
+        return AppRows.entries(rows, on: false)
     }
 
     /// The text box of one of those lists.
@@ -166,16 +276,10 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    private var typedPrivateApps: [String] {
-        privateAppsText.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-    }
-
     var changed: Bool {
         draft != saved || tools != savedTools || !apiKey.isEmpty || !voiceApiKey.isEmpty
             || typedPatterns != saved.patterns
-            || typedPrivateApps != saved.privateApps
+            || appsChanged
             || Self.lists.contains { typedList($0.0) != saved[keyPath: $0.1] }
     }
 
@@ -208,7 +312,6 @@ final class SettingsModel: ObservableObject {
                 self.tools = tools
                 self.savedTools = tools
                 self.patternsText = snapshot.patterns.joined(separator: "\n")
-                self.privateAppsText = snapshot.privateApps.joined(separator: "\n")
                 self.showLists(of: snapshot)
                 self.loadCredentials()
                 self.apiKey = ""
@@ -273,7 +376,6 @@ final class SettingsModel: ObservableObject {
         draft = saved
         tools = savedTools
         patternsText = saved.patterns.joined(separator: "\n")
-        privateAppsText = saved.privateApps.joined(separator: "\n")
         showLists(of: saved)
         apiKey = ""
         voiceApiKey = ""
@@ -289,10 +391,18 @@ final class SettingsModel: ObservableObject {
         }
         stopRecording()
         draft.patterns = typedPatterns
-        draft.privateApps = typedPrivateApps
         for (setting, list) in Self.lists {
             draft[keyPath: list] = typedList(setting)
         }
+        // A list of apps is written only where it names other apps than
+        // the saved one, so that the order in the file is left alone.
+        for (right, list) in Self.appLists {
+            let rows = AppRows.entries(appRows, right: right)
+            draft[keyPath: list] = AppRows.same(rows, saved[keyPath: list]) ? saved[keyPath: list] : rows
+        }
+        let kept = AppRows.entries(privateRows, on: true)
+        draft.privateApps = AppRows.same(kept, saved.privateApps) ? saved.privateApps : kept
+        let switchedOff = AppRows.entries(privateRows, on: false)
         let (draft, saved, tools, savedTools, apiKey, envFile) =
             (self.draft, self.saved, self.tools, self.savedTools, self.apiKey, self.envFile)
         let voiceApiKey = self.voiceApiKey
@@ -350,6 +460,7 @@ final class SettingsModel: ObservableObject {
                     return
                 }
                 self.offeringTools = false
+                UserDefaults.standard.set(switchedOff, forKey: Self.privateOffKey)
                 self.note("Saved. ClawDive is using the new settings.")
                 self.onSaved?()
                 self.load(keepingMessage: true)
@@ -761,6 +872,30 @@ struct SettingsView: View {
         }
     }
 
+    /// A row for an app: its picture, its name with how it is known
+    /// underneath, the row's own control, and a button that takes the row
+    /// off the list.
+    private func appRow<Control: View>(
+        _ app: AppEntry, @ViewBuilder control: () -> Control, remove: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(nsImage: model.icon(of: app))
+                .resizable()
+                .frame(width: 24, height: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(app.name)
+                Text(app.caption).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Spacer(minLength: 8)
+            control()
+            Button(action: remove) {
+                Image(systemName: "minus.circle")
+            }
+            .buttonStyle(.borderless)
+            .help("Take \(app.name) off this list")
+        }
+    }
+
     /// A list edited as text, one entry per line.
     private func listEditor(_ setting: String) -> some View {
         TextEditor(text: model.listBinding(setting)).font(.system(.body, design: .monospaced))
@@ -816,20 +951,32 @@ struct SettingsView: View {
                     + "the first list.")
             }
             Section("Apps") {
-                unlistedPicker("An app that is on none of the lists", selection: $model.draft.appsUnlisted)
-                LabeledContent("Used for everything") {
-                    listEditor("apps.full").frame(height: 54)
+                unlistedPicker("An app that is not in this list", selection: $model.draft.appsUnlisted)
+                ForEach(model.appRows) { row in
+                    appRow(row.app) {
+                        Picker("What ClawDive may do in \(row.app.name)", selection: model.right(of: row.id)) {
+                            Text("Everything").tag("full")
+                            Text("Look only").tag("read")
+                            Text("Never").tag("never")
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .fixedSize()
+                    } remove: {
+                        model.removeApp(row.id)
+                    }
                 }
-                LabeledContent("Only looked around in") {
-                    listEditor("apps.read").frame(height: 54)
+                Button {
+                    model.addApps()
+                } label: {
+                    Label("Add an App…", systemImage: "plus")
                 }
-                LabeledContent("Never used") {
-                    listEditor("apps.never").frame(height: 54)
-                }
-                hint("One app per line, by the name it has in the Dock. Looking around is clicking, scrolling, "
-                    + "finding and copying; typing, pasting, menus and other changes are then asked about. A "
-                    + "click can still change something, on a checkbox for instance. Apps kept out of "
-                    + "screenshots are under Privacy.")
+                hint("Looking is clicking, scrolling, finding and copying; typing, pasting, menus and other "
+                    + "changes are then asked about. A click can still change something, on a checkbox for "
+                    + "instance. An app added here is known by its identifier, shown under its name, so it is "
+                    + "recognised in every language and after it is renamed. A line that says \"by name\" came "
+                    + "from the config file or from a prompt, and matches any app with that name. Apps kept out "
+                    + "of screenshots are under Privacy.")
             }
             if model.draft.confirm == "never" {
                 Section {
@@ -849,12 +996,26 @@ struct SettingsView: View {
                     + "as a name and a value, one-time codes and card numbers are replaced with a note. This goes "
                     + "by shape: a secret written in a sentence is not caught.")
             }
-            Section("Apps kept out of screenshots, one per line") {
-                TextEditor(text: $model.privateAppsText)
-                    .frame(height: 110)
-                hint("By the name the app has in the Dock. Their windows are left out of every screenshot, and "
+            Section("Apps kept out of screenshots") {
+                ForEach(model.privateRows) { row in
+                    appRow(row.app) {
+                        Toggle("Keep \(row.app.name) out of screenshots", isOn: model.isPrivate(row.id))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    } remove: {
+                        model.removePrivateApp(row.id)
+                    }
+                }
+                Button {
+                    model.addPrivateApps()
+                } label: {
+                    Label("Add an App…", systemImage: "plus")
+                }
+                hint("The windows of the apps that are switched on are left out of every screenshot, and "
                     + "ClawDive does not click into them, type into them or open them. Add a messenger or "
-                    + "anything else you keep private. Notification banners are not covered.")
+                    + "anything else you keep private. An app that is switched off stays in this list and is "
+                    + "treated like any other app. Notification banners are not covered.")
             }
             Section {
                 Toggle("Black out secrets that show on the screen", isOn: $model.draft.redactScreen)

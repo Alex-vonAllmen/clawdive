@@ -94,7 +94,20 @@ The address is put into one form before it is compared, so that it cannot be dis
 
 ## Apps
 
-By name, as the app is called in the Dock. Two rights:
+In the Mac app, Settings → Sites & Apps lists the apps with their icons. **Add an App…** opens a file panel on the Applications folder; each app chosen gets a row with what ClawDive may do in it (Everything, Look only, Never) and a button that takes it off the list again.
+
+In the config file an app is one line of `full`, `read` or `never`, written in one of two ways:
+
+| Line | Matches |
+|---|---|
+| `"com.apple.Safari"` | The app with that bundle identifier, whatever it is called. This is what Settings writes, and what a prompt's Always Allow writes when the app's identifier is known. |
+| `"Safari"` | Any app with that name, as the Dock shows it. Case and a trailing `.app` do not matter. |
+
+The identifier is the better of the two. A name changes with the system's language (Messages is "Nachrichten" on a German Mac) and when an app is renamed, and any app can call itself "Safari". An identifier is what the app's own `Info.plist` says, so it is not proof of who made the app either: macOS checks code signatures, ClawDive does not.
+
+`clawdive apps allow`, `never` and `remove` take either form. To see an app's identifier: `osascript -e 'id of app "Safari"'`.
+
+Two rights:
 
 | Right | Without asking | Asked about |
 |---|---|---|
@@ -109,7 +122,7 @@ A yes to typing in a `read` app holds for the rest of the task. A no also holds:
 
 - **The pointer:** the app whose window is under it. A menu or a pop-up of the app in front counts as that app, and as more than looking. Windows that are not an app's own are looked through: the Dock, the menu bar, overlays.
 - **The keyboard:** the app in front.
-- **`open_app`:** the app named.
+- **`open_app`:** the app named. The model gives a name; the desktop is asked which app that is, so that a line with an identifier applies here too. If no app is found under the name, the lists are applied to the name alone, and whatever then opens is checked by its window before anything is done in it.
 
 ### What `read` does not promise
 
@@ -119,7 +132,9 @@ A search inside a `read` app needs typing, so it asks once per task.
 
 ### Private apps
 
-`private_apps` under `[privacy]` is the stricter list and stays as it was: such an app is never used and is also blacked out in every screenshot. `never` keeps the agent out of an app that it may still see.
+`private_apps` under `[privacy]` is the stricter list: such an app is never used and is also blacked out in every screenshot. `never` keeps the agent out of an app that it may still see. Its lines are written like those above, by name or by identifier.
+
+Settings → Privacy shows these apps as rows with a switch each, and **Add an App…** as above. An app that is switched off stays in the list and is treated like any other app; the app remembers such rows itself, and the config file holds only the ones that are on.
 
 ### Where the desktop cannot tell
 
