@@ -826,6 +826,60 @@ pub struct Config {
     pub apps: AppsConfig,
     /// Dictating a task.
     pub voice: VoiceConfig,
+    /// The record of what each task did.
+    pub record: RecordConfig,
+}
+
+/// How much of a task goes into its record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordDetail {
+    /// What was done and what came of it, with sizes and hashes of what
+    /// the models were sent in place of the content.
+    Actions,
+    /// The content as well: what each model was asked and answered, what
+    /// tools printed, the outline of a window.
+    Full,
+}
+
+/// For which tasks the record has to be written for the task to go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordRequired {
+    /// None: a record that cannot be written is done without.
+    Never,
+    /// Tasks nobody watches: those another agent starts, and those that
+    /// start by themselves.
+    Unwatched,
+    /// Every task.
+    Always,
+}
+
+/// The record of what each task did: `[record]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RecordConfig {
+    /// Keep a record of every task.
+    pub enabled: bool,
+    /// How much goes into it.
+    pub detail: RecordDetail,
+    /// For which tasks it has to be written: such a task does not start,
+    /// and does not go on, without its record.
+    pub required: RecordRequired,
+    /// The folder it is kept in. Empty for the default place:
+    /// `~/Library/Logs/ClawDive/record` on macOS.
+    pub path: String,
+}
+
+impl Default for RecordConfig {
+    fn default() -> Self {
+        RecordConfig {
+            enabled: true,
+            detail: RecordDetail::Actions,
+            required: RecordRequired::Unwatched,
+            path: String::new(),
+        }
+    }
 }
 
 /// A named starting point for [`ModelConfig`].
@@ -1444,6 +1498,25 @@ redact_screen = true
 # would have passed through the model. Fill those in yourself, or let your
 # password manager. true lifts this.
 type_into_password_fields = false
+
+# A record of what each task did: every model call, action and result, what
+# was read and what was kept back, one file per task. Every entry is chained
+# to the one before it, and each finished task is sealed into an index whose
+# last entry is also kept in the Keychain, so a change to the record shows.
+# `clawdive record` lists, shows and checks it.
+[record]
+enabled = true
+# "actions": what was done and what came of it, with sizes and hashes of
+# what the models were sent. "full": the content as well: what each model
+# was asked and answered, what tools printed, a window's outline. Passwords
+# from the credential store are in neither.
+detail = "actions"
+# A task that has to have a record does not start, and does not go on,
+# when its record cannot be written. "unwatched": tasks another agent
+# starts and scheduled ones. "always": every task. "never": none.
+required = "unwatched"
+# The folder. Empty for ~/Library/Logs/ClawDive/record.
+path = ""
 
 # A model on this Mac can read what is about to be sent to a model elsewhere:
 # the text on the screen app by app, the outline of a window, what a tool

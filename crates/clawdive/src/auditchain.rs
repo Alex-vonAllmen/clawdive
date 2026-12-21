@@ -86,6 +86,48 @@ fn seq_of(body: &str) -> Option<u64> {
     serde_json::from_str::<serde_json::Value>(body).ok()?.get("seq")?.as_u64()
 }
 
+/// Adds `record`, a JSON object, to the chained file at `path` and returns
+/// the chain's new head. The entry gets the next number as `seq`.
+///
+/// The file is created if it is not there, readable and writable by its
+/// owner only. One writer at a time: the file is locked while the entry
+/// before is read and the new one written, since two entries written at
+/// once would both follow on the same one.
+pub fn append_to(path: &std::path::Path, record: &serde_json::Value) -> anyhow::Result<Head> {
+    use anyhow::Context;
+    use std::io::{Read, Write};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).with_context(|| format!("opening {}", path.display()))?;
+    file.lock().with_context(|| format!("locking {}", path.display()))?;
+    let mut so_far = String::new();
+    file.read_to_string(&mut so_far).with_context(|| format!("reading {}", path.display()))?;
+    if !so_far.is_empty() && !so_far.ends_with('\n') {
+        // A line cut short by a crash. It stays, on a line of its own.
+        file.write_all(b"\n").with_context(|| format!("writing {}", path.display()))?;
+        so_far.push('\n');
+    }
+    let (previous, seq) = next_after(&so_far);
+    let mut record = record.clone();
+    if let Some(fields) = record.as_object_mut() {
+        fields.insert("seq".into(), serde_json::json!(seq));
+    }
+    let body = record.to_string();
+    let chain = link(&previous, &body);
+    let line = seal(&body, &chain).context("an entry of a chained log has to be a JSON object")?;
+    writeln!(file, "{line}").with_context(|| format!("writing {}", path.display()))?;
+    file.sync_data().with_context(|| format!("saving {}", path.display()))?;
+    Ok(Head { seq, chain })
+}
+
 /// The last entry of a chain: its number and its hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Head {

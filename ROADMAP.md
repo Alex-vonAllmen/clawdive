@@ -454,6 +454,22 @@ Still open: one-time codes and passkeys; reading the user's existing passwords (
 
 Where it meets what exists: ClawDive now refuses to type into password fields, because a password it could type would have passed through the model. This idea is the other half of that rule, not a contradiction of it: the engine would fill the field itself from the store, for a task the user assigned the credential to, and the model would only ever say "fill in the credential for this site", never see it. The password would also have to be kept out of the screenshot that follows. The Keychain is already used for API keys, through the `security` tool; a shared keychain group needs a signed app with an entitlement, which the project does not have yet.
 
+### 6. A structured record of everything a task did
+
+**Goal.** Auditability beyond approvals: what a task did, in a form a person or a program can go through afterwards, and that cannot be changed unnoticed.
+
+**Where it comes from.** AgentTrace (AlSayyad, Huang and Pal, [arXiv:2602.10133](https://arxiv.org/abs/2602.10133)) proposes one envelope for every event of an agent (an id, the time, trace and span ids, a surface, a body) and three surfaces: operational, cognitive and contextual. It writes JSONL and OpenTelemetry spans. It has no tamper-evidence, marks redaction as future work, and lets logging fail without stopping the agent.
+
+**Status: built, not yet run on a real Mac.** The engine writes a record of every task, whichever way it was started: one file per task, events in that envelope on those three surfaces. What the paper leaves open is settled: every event is chained by a hash, a finished task is sealed into a chained index whose head is also in the Keychain, and `clawdive record verify` names what was changed. By default the record holds sizes and hashes of what models were sent, not the content; `detail = "full"` adds it. A task nobody watches does not run without its record. See [docs/task-record.md](docs/task-record.md).
+
+**Open.**
+
+- Export to OpenTelemetry. The ids fit. It means sending what tasks did to another program, so it should be opt-in and to a collector of the user's own.
+- Removing old records by age, with an entry in the index that says so. Today nothing is deleted.
+- An anchor outside the Mac, as the approval log has in phone notifications. A sealed task's head could go into the notification that says a task ended.
+- The record in the Mac app, in place of its own plain record of the last task.
+- Whether the default detail is the right one. It keeps content out and still holds the task as worded, the model's notes and the summary.
+
 ## Open
 
 ### Latency, beyond the three items above

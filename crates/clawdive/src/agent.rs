@@ -14,6 +14,7 @@ use crate::llm::{images_to_skip, AssistantTurn, Model, Part, Request, ToolResult
 use crate::outline::Outline;
 use crate::privacycheck::{Kind as Reads, PrivacyCheck, Reader, Section};
 use crate::prompt;
+use crate::record::{self, Recorder, Surface, TaskRecord};
 use crate::saved::SavedTask;
 use crate::screenguard::{Guarded, ScreenGuard};
 use crate::settle::{Look, Print, Verdict, Watch};
@@ -154,8 +155,8 @@ pub struct Agent<'a> {
     pub model: &'a dyn Model,
     /// The desktop to act on.
     pub desktop: &'a mut dyn Desktop,
-    /// The user.
-    pub ui: &'a mut dyn Ui,
+    /// The user, and on the way to them the record of what the task did.
+    pub ui: Recorder<'a>,
     /// Configuration.
     pub config: &'a Config,
     /// Per-run options.
@@ -221,6 +222,8 @@ pub struct Agent<'a> {
     /// What the check of the finished task found. `None` if there was no
     /// check. Filled in by [`Agent::run`].
     pub completion: Option<Completion>,
+    /// Whether the user has been told that no record is kept of this task.
+    told_no_record: bool,
 }
 
 /// What the agent is told when the check of its work finds the task not
@@ -509,7 +512,7 @@ impl<'a> Agent<'a> {
         Agent {
             model,
             desktop,
-            ui,
+            ui: Recorder::new(ui),
             config,
             options,
             totals: Totals::default(),
@@ -535,6 +538,7 @@ impl<'a> Agent<'a> {
             asked_meanwhile: false,
             checker,
             completion: None,
+            told_no_record: false,
         }
     }
 
@@ -543,6 +547,110 @@ impl<'a> Agent<'a> {
     pub fn with_privacy_check(mut self, model: &'a dyn Model) -> Agent<'a> {
         self.check = Some(PrivacyCheck::new(Reader::Lent(model), &self.config.privacy.guard));
         self
+    }
+
+    /// Has what the task does written into `record`.
+    pub fn with_record(mut self, record: TaskRecord) -> Agent<'a> {
+        self.ui.record = record;
+        self
+    }
+
+    /// The task's id in its record, if one is kept.
+    pub fn record_trace(&self) -> Option<String> {
+        self.ui.record.trace().map(str::to_string)
+    }
+
+    /// Whether this task may not run without its record.
+    fn record_required(&self) -> bool {
+        use crate::config::RecordRequired;
+        match self.config.record.required {
+            RecordRequired::Never => false,
+            RecordRequired::Unwatched => self.options.unwatched,
+            RecordRequired::Always => true,
+        }
+    }
+
+    /// Starts the task's record. `Some` is how the task ends at once: it
+    /// has to have a record, and none could be started.
+    fn open_record(&mut self, task: &str, saved: bool) -> Option<Outcome> {
+        if !self.ui.record.wanted() {
+            return None;
+        }
+        let model_of = |reader: &Option<Reader<'_>>| {
+            reader.as_ref().and_then(|reader| reader.model().ok().map(Model::describe))
+        };
+        let body = serde_json::json!({
+            "task": task,
+            "saved_task": saved,
+            "dry_run": self.options.dry_run,
+            "unwatched": self.options.unwatched,
+            "confirm": format!("{:?}", self.confirm_mode()).to_lowercase(),
+            "models": {
+                "main": self.model.describe(),
+                "commander": self.commander.map(|(commander, _)| commander.describe()),
+                "guard": self.check.as_ref().map(PrivacyCheck::describe),
+                "checker": model_of(&self.checker),
+            },
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        let error = self.ui.record.begin(body).err()?;
+        if self.record_required() {
+            return Some(Outcome::Failed {
+                error: format!(
+                    "the record of this task could not be started, and a task nobody watches does not run \
+                     without one ({error:#}). Set required = \"never\" under [record] to run it anyway"
+                ),
+                steps: 0,
+            });
+        }
+        self.told_no_record = true;
+        self.ui.report(&Report::Info(format!("no record is kept of this task: {error:#}")));
+        None
+    }
+
+    /// Why the task may not go on because its record can no longer be
+    /// written. Where the task does not have to have one, the user is
+    /// told once and the task goes on.
+    fn record_lost(&mut self) -> Option<String> {
+        let why = self.ui.record.broken()?.to_string();
+        if self.record_required() {
+            return Some(format!(
+                "the record of this task could no longer be written, and a task nobody watches does not go \
+                 on without one ({why})"
+            ));
+        }
+        if !self.told_no_record {
+            self.told_no_record = true;
+            self.ui.report(&Report::Info(format!("the record of this task is no longer written: {why}")));
+        }
+        None
+    }
+
+    /// Ends the task's record with how the task ended.
+    fn close_record(&mut self, outcome: &Outcome) {
+        let (kind, steps, text) = match outcome {
+            Outcome::Done { summary, steps } => ("done", *steps, summary.clone()),
+            Outcome::StepLimit { steps } => ("step_limit", *steps, String::new()),
+            Outcome::Stopped { reason, steps } => ("stopped", *steps, reason.clone()),
+            Outcome::Failed { error, steps } => ("failed", *steps, error.clone()),
+        };
+        let priced = self.totals.reported + self.totals.configured + self.totals.list_priced > 0;
+        let body = serde_json::json!({
+            "outcome": kind,
+            "steps": steps,
+            "text": text,
+            "check": self.completion.as_ref().map(|found| serde_json::json!({
+                "verdict": found.verdict.name(), "note": found.note, "by": found.by,
+            })),
+            "model_calls": self.totals.calls,
+            "tokens": {
+                "input": self.totals.tokens.prompt(),
+                "output": self.totals.tokens.output,
+            },
+            "cost_usd": priced.then_some(self.totals.dollars),
+            "ms": self.timings.total.as_millis() as u64,
+        });
+        self.ui.record.finish(kind, body);
     }
 
     /// Has `model` check a task the agent calls done, in place of the
@@ -613,6 +721,17 @@ impl<'a> Agent<'a> {
             }
         }));
         self.trace(&format!("completion check\t{}\t{}", found.verdict.name(), found.note));
+        self.ui.record.note(
+            Surface::Cognitive,
+            "completion_check",
+            if found.verdict == Found::Done { "info" } else { "warn" },
+            serde_json::json!({
+                "verdict": found.verdict.name(),
+                "note": found.note,
+                "by": found.by,
+                "ms": checked.took.as_millis() as u64,
+            }),
+        );
         Some(found)
     }
 
@@ -644,9 +763,34 @@ impl<'a> Agent<'a> {
     /// nobody. What is not let through is kept here.
     fn vet(&mut self, kind: Reads, sections: &[Section], to: &str) {
         let Some(check) = self.check.as_mut() else { return };
-        let before = check.time;
+        let before = (check.time, check.calls);
         let found = check.read(kind, sections);
-        self.timings.check += check.time.saturating_sub(before);
+        let spent = check.time.saturating_sub(before.0);
+        self.timings.check += spent;
+        // What was read, of what, and what was not cleared. A call that
+        // was not needed, because nothing was new, leaves no event.
+        if check.calls > before.1 || !found.is_empty() {
+            let read = serde_json::json!({
+                "what": match kind {
+                    Reads::Screen => "screen",
+                    Reads::Outline => "outline",
+                    Reads::Command => "command",
+                },
+                "by": check.describe(),
+                "sources": sections.iter().map(|section| section.source.as_str()).collect::<Vec<_>>(),
+                "calls": check.calls - before.1,
+                "ms": spent.as_millis() as u64,
+                "not_cleared": found.iter().map(|item| serde_json::json!({
+                    "source": item.source, "why": item.why, "unread": item.unread,
+                })).collect::<Vec<_>>(),
+            });
+            self.ui.record.note(
+                Surface::Contextual,
+                "privacy_check",
+                if found.is_empty() { "info" } else { "warn" },
+                read,
+            );
+        }
         let unasked = check.holds_unasked() || self.confirm_mode() == ConfirmMode::Never;
         for item in found {
             let about = match kind {
@@ -718,6 +862,23 @@ impl<'a> Agent<'a> {
     /// its text, and what a field or a line holds only after it has been
     /// through the same blanking of secrets as a tool's output.
     fn read_outline(&mut self) -> Option<Outline> {
+        let outline = self.read_outline_unrecorded()?;
+        // What the model is about to be given in words, by its size and
+        // hash; the words themselves only where the record is to hold them.
+        let mut read = serde_json::json!({
+            "lines": outline.text.lines().count(),
+            "chars": outline.text.chars().count(),
+            "things_to_act_on": outline.targets.len(),
+            "sha256": record::fingerprint(outline.text.as_bytes()),
+        });
+        if self.ui.record.full() {
+            read["text"] = serde_json::json!(outline.text);
+        }
+        self.ui.record.note(Surface::Contextual, "outline", "info", read);
+        Some(outline)
+    }
+
+    fn read_outline_unrecorded(&mut self) -> Option<Outline> {
         let tree = self.desktop.window_tree()?;
         let withheld = |text: String| Some(Outline { text, targets: Vec::new() });
         if self.guard.is_private(&tree.app) {
@@ -1045,6 +1206,21 @@ impl<'a> Agent<'a> {
         }
         let shot = prepare_look(look, &self.config.screen, &guarded.blank)?;
         let kept = guarded.summary();
+        // What the model is about to be shown, by its hash: the picture
+        // itself is not kept.
+        self.ui.record.note(
+            Surface::Contextual,
+            "screenshot",
+            "info",
+            serde_json::json!({
+                "sha256": record::fingerprint(&shot.jpeg),
+                "bytes": shot.jpeg.len(),
+                "width": shot.image.size.w,
+                "height": shot.image.size.h,
+                "kept_back": kept,
+                "sent": sent,
+            }),
+        );
         if kept.is_some() && kept != self.told {
             self.ui.report(&Report::Info(format!(
                 "kept on this Mac, blanked in the screenshot: {}",
@@ -1505,8 +1681,12 @@ impl<'a> Agent<'a> {
         self.totals = Totals::default();
         self.timings = Timings::default();
         let started = Instant::now();
+        if let Some(outcome) = self.open_record(task, false) {
+            return outcome;
+        }
         let outcome = self.run_steps(task);
         self.timings.total = started.elapsed();
+        self.close_record(&outcome);
         outcome
     }
 
@@ -1568,11 +1748,15 @@ impl<'a> Agent<'a> {
         self.totals = Totals::default();
         self.timings = Timings::default();
         let started = Instant::now();
+        if let Some(outcome) = self.open_record(task.name.trim(), true) {
+            return outcome;
+        }
         self.assigned = task.credentials.clone();
         let outcome = self.run_stretches(task);
         self.confirm_override = None;
         self.assigned.clear();
         self.timings.total = started.elapsed();
+        self.close_record(&outcome);
         outcome
     }
 
@@ -1689,18 +1873,68 @@ impl<'a> Agent<'a> {
         request: &Request<'_>,
         request_bytes: u64,
     ) -> std::result::Result<(AssistantTurn, CallStats), String> {
+        // A call begins a step: what follows it in the record, up to the
+        // next call, belongs with it.
+        self.ui.record.step();
         let asked = Instant::now();
         let result = model.complete(request);
         let model_time = asked.elapsed();
         self.timings.model += model_time;
         self.timings.slowest_call = self.timings.slowest_call.max(model_time);
+        let pictures = request
+            .turns
+            .iter()
+            .flat_map(|turn| match turn {
+                Turn::User(parts) | Turn::ToolResults { follow_up: parts, .. } => parts.as_slice(),
+                Turn::Assistant(_) => &[],
+            })
+            .filter(|part| matches!(part, Part::Image(_)))
+            .count();
+        let mut called = serde_json::json!({
+            "model": model.describe(),
+            "ms": model_time.as_millis() as u64,
+            "pictures_in_conversation": pictures,
+            "picture_bytes_sent": request_bytes,
+        });
         let reply = match result {
             Ok(reply) => reply,
             Err(error) => {
                 self.totals.record(None);
+                called["error"] = serde_json::json!(record::cut(&error.to_string(), 300));
+                self.ui.record.note(Surface::Cognitive, "model_call", "warn", called);
                 return Err(error.to_string());
             }
         };
+        if let Some(usage) = &reply.usage {
+            called["tokens"] = serde_json::json!({
+                "input": usage.tokens.input,
+                "cache_read": usage.tokens.cache_read,
+                "cache_write": usage.tokens.cache_write,
+                "output": usage.tokens.output,
+            });
+            called["cost_usd"] = serde_json::json!(usage.cost.dollars());
+        }
+        called["actions_asked_for"] = serde_json::json!(reply.tool_calls.len());
+        if self.ui.record.full() {
+            // What the model was newly told, and what it answered.
+            let newest = request.turns.last().map(|turn| match turn {
+                Turn::User(parts) | Turn::ToolResults { follow_up: parts, .. } => parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        Part::Text(text) => Some(text.as_str()),
+                        Part::Image(_) => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Turn::Assistant(_) => String::new(),
+            });
+            called["told"] = serde_json::json!(newest);
+            called["answer"] = serde_json::json!({
+                "text": reply.text,
+                "calls": reply.tool_calls.iter().map(|call| call.arguments.clone()).collect::<Vec<_>>(),
+            });
+        }
+        self.ui.record.note(Surface::Cognitive, "model_call", "info", called);
         self.totals.record(reply.usage.as_ref());
         for notice in model.notices() {
             self.ui.report(&Report::Info(notice));
@@ -1755,6 +1989,9 @@ impl<'a> Agent<'a> {
                     reason: "stopped by the user".into(),
                     steps: budget.used(),
                 });
+            }
+            if let Some(error) = self.record_lost() {
+                return Stage::Finished(Outcome::Failed { error, steps: budget.used() });
             }
             if let Some(reason) = self.over_cost() {
                 return Stage::Finished(Outcome::Stopped { reason, steps: budget.used() });
@@ -1976,7 +2213,7 @@ impl<'a> Agent<'a> {
                             Facts { unlisted_site: beyond.site.is_some(), ..Facts::command(marked_safe) };
                         let mut asked_step = step.clone();
                         asked_step.off_site = beyond.site.clone();
-                        let ui = &mut *self.ui;
+                        let ui = &mut self.ui;
                         let mut asked = false;
                         let mut answered: Option<(Reason, bool)> = None;
                         let mut user_time = Duration::ZERO;
@@ -2070,6 +2307,23 @@ impl<'a> Agent<'a> {
                                             );
                                         }
                                     }
+                                    // What the model is given of it, by its
+                                    // size and hash.
+                                    let withheld = self
+                                        .check
+                                        .as_ref()
+                                        .is_some_and(|check| check.held(program).is_some());
+                                    let mut printed = serde_json::json!({
+                                        "program": program,
+                                        "succeeded": output.succeeded(),
+                                        "chars": text.chars().count(),
+                                        "sha256": record::fingerprint(text.as_bytes()),
+                                        "kept_from_the_model": withheld,
+                                    });
+                                    if self.ui.record.full() {
+                                        printed["output"] = serde_json::json!(text);
+                                    }
+                                    self.ui.record.note(Surface::Contextual, "command", "info", printed);
                                     let short = text.lines().next().unwrap_or_default().to_string();
                                     (short, text, !output.succeeded())
                                 }
@@ -2198,6 +2452,9 @@ impl<'a> Agent<'a> {
         loop {
             if self.desktop.stop_requested() {
                 return Outcome::Stopped { reason: "stopped by the user".into(), steps: budget.used() };
+            }
+            if let Some(error) = self.record_lost() {
+                return Outcome::Failed { error, steps: budget.used() };
             }
             if let Some(reason) = self.over_cost() {
                 return Outcome::Stopped { reason, steps: budget.used() };
@@ -2657,7 +2914,7 @@ impl<'a> Agent<'a> {
 
                         // Every action of a batch passes the gate on its own.
                         let desktop = &mut *self.desktop;
-                        let ui = &mut *self.ui;
+                        let ui = &mut self.ui;
                         let mut front: Option<String> = None;
                         let mut asked = false;
                         let mut answered: Option<(Reason, bool)> = None;

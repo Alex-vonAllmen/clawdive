@@ -824,13 +824,14 @@ pub fn serve(
                     unwatched: message.get("unwatched").and_then(Value::as_bool) == Some(true),
                     ..options.clone()
                 };
-                let mut agent = Agent::new(model, &mut desktop, ui, config, options).with_commands(
-                    commander,
-                    commands.mode,
-                    &mut commands.tools,
-                );
+                let mut agent = Agent::new(model, &mut desktop, ui, config, options)
+                    .with_commands(commander, commands.mode, &mut commands.tools)
+                    .with_record(crate::record::TaskRecord::from_config(&config.record, "app"));
                 let outcome = agent.run_words(&task);
-                let message = finished(&outcome, &agent.totals, &agent.timings, agent.completion.as_ref());
+                let mut message =
+                    finished(&outcome, &agent.totals, &agent.timings, agent.completion.as_ref());
+                // The task's id in the record, for whoever wants to look it up.
+                message["record"] = json!(agent.record_trace());
                 notify_finished(&config.approval, &outcome);
                 host.borrow_mut().send(message);
             }

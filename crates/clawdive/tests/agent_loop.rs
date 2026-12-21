@@ -4113,3 +4113,234 @@ fn a_checker_elsewhere_is_not_used_for_a_task_whose_own_model_is_on_this_machine
     agent.run("do the thing");
     assert_eq!(checker.calls(), 1);
 }
+
+// --- The task record: what a task did, written down as it happens -------------
+
+use clawdive::config::RecordDetail;
+use clawdive::record::{self, TaskRecord};
+
+/// The events of the last task recorded in `dir`, and the file's text.
+fn recorded(dir: &std::path::Path) -> (Vec<Value>, String) {
+    let (listed, events) = record::events(dir, None).unwrap();
+    (events, std::fs::read_to_string(dir.join(listed.file)).unwrap())
+}
+
+fn kinds(events: &[Value]) -> Vec<&str> {
+    events.iter().map(|event| event["event"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn a_task_leaves_a_record_of_every_call_action_and_result() {
+    let long = format!("Dear Sam, {} and the very end of it", "the notes are attached ".repeat(20));
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "type", "text": long, "note": "Write the mail"})),
+        call(json!({"action": "key", "keys": "cmd+return"})),
+        call(json!({"action": "done", "summary": "Wrote the mail; sending was declined."})),
+    ]);
+    let folder = tempfile::tempdir().unwrap();
+    let config = config();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).with_record(
+        TaskRecord::in_folder(Some(folder.path().to_path_buf()), RecordDetail::Actions, "terminal"),
+    );
+    let outcome = agent.run("send Sam the notes");
+    let trace = agent.record_trace().unwrap();
+    assert!(matches!(outcome, Outcome::Done { steps: 3, .. }));
+
+    let (events, text) = recorded(folder.path());
+    assert_eq!(
+        kinds(&events),
+        vec![
+            "task_started",
+            "screenshot",
+            "model_call",
+            "action",
+            "result",
+            "screenshot",
+            "model_call",
+            "action",
+            "approval",
+            "result",
+            "model_call",
+            "action",
+            "task_finished",
+        ]
+    );
+    assert!(events.iter().all(|event| event["trace"] == trace.as_str()));
+    // The start says what, from where, and with which model.
+    let start = &events[0]["body"];
+    assert_eq!(
+        (start["task"].as_str(), start["origin"].as_str()),
+        (Some("send Sam the notes"), Some("terminal"))
+    );
+    assert_eq!(start["models"]["main"], "scripted");
+    assert_eq!((start["confirm"].as_str(), start["detail"].as_str()), (Some("risky"), Some("actions")));
+    // A screenshot is there by its hash and size, and the picture is not.
+    let shot = &events[1];
+    assert_eq!(shot["surface"], "contextual");
+    assert!(shot["body"]["sha256"].as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(shot["body"]["sent"], true);
+    // A model call says which model and how long, and what it asked for.
+    assert_eq!(events[2]["surface"], "cognitive");
+    assert_eq!(events[2]["body"]["model"], "scripted");
+    assert_eq!(events[2]["body"]["actions_asked_for"], 1);
+    assert!(events[2]["body"].get("told").is_none() && events[2]["body"].get("answer").is_none());
+    // The action with the model's note; long text is cut, at this detail.
+    assert_eq!(events[3]["body"]["note"], "Write the mail");
+    assert!(events[3]["body"]["action"].as_str().unwrap().starts_with("type \"Dear Sam, the notes"));
+    assert!(!text.contains("the very end of it"));
+    // What the user was asked, and that they said no.
+    let asked = &events[8]["body"];
+    assert_eq!(
+        (asked["action"].as_str(), asked["allowed"].as_bool()),
+        (Some("press cmd+return"), Some(false))
+    );
+    assert_eq!(events[9]["body"]["ok"], false);
+    // The end, with the summary and the count of calls.
+    let end = &events[12]["body"];
+    assert_eq!(
+        (end["outcome"].as_str(), end["steps"].as_u64(), end["model_calls"].as_u64()),
+        (Some("done"), Some(3), Some(3))
+    );
+    assert_eq!(end["text"], "Wrote the mail; sending was declined.");
+    // A step's events share a span, and the next step has another.
+    assert_eq!(events[2]["span"], events[4]["span"]);
+    assert_ne!(events[2]["span"], events[6]["span"]);
+    // And the whole of it is as it was written.
+    let checked = record::check(folder.path(), None).unwrap();
+    assert!(checked.intact() && checked.open.is_empty(), "{checked:?}");
+    assert_eq!((checked.tasks, checked.events), (1, 13));
+}
+
+#[test]
+fn at_full_detail_the_record_holds_what_the_model_was_told_and_answered() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "type", "text": "milk and eggs"})),
+        call(json!({"action": "done", "summary": "Typed it."})),
+    ]);
+    let folder = tempfile::tempdir().unwrap();
+    let config = config();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default())
+        .with_record(TaskRecord::in_folder(Some(folder.path().to_path_buf()), RecordDetail::Full, "terminal"))
+        .run("write a list");
+    let (events, _) = recorded(folder.path());
+    let first_call = events.iter().find(|event| event["event"] == "model_call").unwrap();
+    assert!(first_call["body"]["told"].as_str().unwrap().contains("Task: write a list"));
+    assert_eq!(first_call["body"]["answer"]["calls"][0]["text"], "milk and eggs");
+    assert_eq!(events[0]["body"]["detail"], "full");
+}
+
+#[test]
+fn a_stored_password_is_in_no_record_at_either_detail() {
+    let password = "pass-that-no-record-may-hold-9Z";
+    let (_folder, vault) = vault_with("github-r", password);
+    for detail in [RecordDetail::Actions, RecordDetail::Full] {
+        let model = ScriptedModel::new(vec![fill("github-r", "password"), done()]);
+        let folder = tempfile::tempdir().unwrap();
+        let config = config();
+        let mut desktop = signing_in();
+        let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+        Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default())
+            .with_vault(vault.clone())
+            .with_record(TaskRecord::in_folder(Some(folder.path().to_path_buf()), detail, "terminal"))
+            .run("sign in");
+        let (events, text) = recorded(folder.path());
+        assert!(!text.contains(password) && !text.contains("no-record-may-hold"), "{text}");
+        // That it was filled in, and that the user allowed it, is there.
+        assert!(text.contains("fill in the password of the stored credential \\\"github-r\\\""), "{text}");
+        assert!(kinds(&events).contains(&"approval"));
+        let index = std::fs::read_to_string(folder.path().join(record::INDEX)).unwrap();
+        assert!(!index.contains(password));
+    }
+}
+
+#[test]
+fn a_task_nobody_watches_does_not_run_without_its_record() {
+    // The record's folder cannot be made: a file is in its place.
+    let folder = tempfile::tempdir().unwrap();
+    let blocked = folder.path().join("record");
+    std::fs::write(&blocked, "in the way").unwrap();
+    let attempt = |options: RunOptions, required: clawdive::config::RecordRequired| {
+        let mut config = config();
+        config.record.required = required;
+        let model = ScriptedModel::new(vec![call(json!({"action": "type", "text": "x"})), done()]);
+        let mut desktop = MockDesktop::new();
+        let mut ui = ScriptedUi::default();
+        let outcome = Agent::new(&model, &mut desktop, &mut ui, &config, options)
+            .with_record(TaskRecord::in_folder(Some(blocked.clone()), RecordDetail::Actions, "mcp"))
+            .run("do the thing");
+        (outcome, model.calls(), desktop.performed().len(), infos(&ui))
+    };
+    use clawdive::config::RecordRequired;
+    // Nobody watches: nothing is asked of the model and nothing is done.
+    let (outcome, calls, performed, _) = attempt(unwatched(), RecordRequired::Unwatched);
+    match outcome {
+        Outcome::Failed { error, steps: 0 } => {
+            assert!(error.contains("the record of this task could not be started"), "{error}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!((calls, performed), (0, 0));
+    // Somebody watches: the task runs, and the user is told there is no record.
+    let (outcome, _, performed, told) = attempt(RunOptions::default(), RecordRequired::Unwatched);
+    assert!(matches!(outcome, Outcome::Done { .. }));
+    assert_eq!(performed, 1);
+    assert!(told.iter().any(|line| line.starts_with("no record is kept of this task:")), "{told:?}");
+    // Required for every task: it does not run either.
+    let (outcome, calls, ..) = attempt(RunOptions::default(), RecordRequired::Always);
+    assert!(matches!(outcome, Outcome::Failed { steps: 0, .. }) && calls == 0);
+    // Never required: it runs, watched or not.
+    let (outcome, ..) = attempt(RunOptions::default(), RecordRequired::Never);
+    assert!(matches!(outcome, Outcome::Done { .. }));
+}
+
+#[test]
+fn commands_and_both_checks_are_in_the_record_by_what_they_found() {
+    let operator = ScriptedModel::new(vec![]);
+    for detail in [RecordDetail::Actions, RecordDetail::Full] {
+        let commander = ScriptedModel::new(vec![
+            call(json!({"actions": [run_command(&["echo", "hello", "Subject: your lab results"])]})),
+            call(json!({"action": "done", "summary": "Looked."})),
+        ]);
+        let guard = ScriptedModel::new(vec![judged(&[Some("health")])]);
+        let checker = ScriptedModel::new(vec![verdict("unclear", "Nothing shows what was looked for.")]);
+        let folder = tempfile::tempdir().unwrap();
+        let config = config();
+        let mut desktop = MockDesktop::new();
+        let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+        let mut tools = toolbox();
+        Agent::new(&operator, &mut desktop, &mut ui, &config, unwatched())
+            .with_commands(&commander, ToolMode::Native, &mut tools)
+            .with_privacy_check(&guard)
+            .with_checker(&checker)
+            .with_record(TaskRecord::in_folder(Some(folder.path().to_path_buf()), detail, "mcp"))
+            .run("look at my mail");
+        let (events, text) = recorded(folder.path());
+        let of = |kind: &str| events.iter().find(|event| event["event"] == kind).unwrap()["body"].clone();
+        // The privacy check: what it read, and what it did not clear.
+        let read = of("privacy_check");
+        assert_eq!((read["what"].as_str(), read["sources"][0].as_str()), (Some("command"), Some("echo")));
+        assert_eq!(read["not_cleared"][0], json!({"source": "echo", "why": "health", "unread": false}));
+        // The user's answer to it.
+        assert_eq!(of("approval")["allowed"], true);
+        // The command: that it printed, how much, and its hash.
+        let printed = of("command");
+        assert_eq!((printed["program"].as_str(), printed["succeeded"].as_bool()), (Some("echo"), Some(true)));
+        assert!(printed["sha256"].as_str().unwrap().starts_with("sha256:"));
+        // What it printed only where the record is to hold content. (The
+        // command line itself is an action, and is there at either detail.)
+        assert_eq!(printed.get("output").is_some(), detail == RecordDetail::Full, "{text}");
+        if detail == RecordDetail::Full {
+            assert!(printed["output"].as_str().unwrap().contains("hello Subject: your lab results"));
+        }
+        // The check of the result.
+        let looked = of("completion_check");
+        assert_eq!((looked["verdict"].as_str(), looked["by"].as_str()), (Some("unclear"), Some("scripted")));
+        assert_eq!(of("task_finished")["check"]["verdict"], "unclear");
+        assert_eq!(of("task_started")["models"]["guard"], "scripted");
+        assert!(record::check(folder.path(), None).unwrap().intact());
+    }
+}

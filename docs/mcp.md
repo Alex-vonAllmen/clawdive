@@ -79,6 +79,8 @@ A result carries the state (`running`, `done`, `step_limit`, `stopped`, `needs_i
 
 A task that ends as `done` has had that claim checked: one more model call, given only the task, the steps with their results and the last screen, says whether the evidence shows it. The result's `check` holds `verdict` (`confirmed`, `not_confirmed` or `unclear`), `note` and `by`. A task found not done was sent back to the agent once before that; a result that is still not confirmed has a summary beginning with "Not confirmed." `completion_check = "off"` under `[agent]` turns this off. See [completion-check.md](completion-check.md).
 
+Everything a task does is written into a record on the Mac: every model call, action and result, chained so that a change to it shows. The result's `record` is the task's id in it; the Mac's owner reads it with `clawdive record show ID`. The record itself is not handed out. A task whose record cannot be written does not run and ends as `failed`, with the reason. See [task-record.md](task-record.md).
+
 What the calling agent can and cannot do:
 
 - **It chooses the task's text, a dry run, and how long to wait. Nothing else.** The model, the approval gate and where prompts go come from your config. The tools take no argument that reaches them.

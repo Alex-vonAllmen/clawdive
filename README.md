@@ -4,7 +4,7 @@ An open-source desktop agent for macOS, built privacy first. You give it a task 
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests every change on macOS and Linux: about 480 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model and the check of a finished task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests every change on macOS and Linux: about 500 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model, the check of a finished task and the record of each task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## What it does
 
@@ -28,6 +28,7 @@ ClawDive is an independent project in the same category as computer-use products
 - **What is asked about:** actions the model marks as sending, deleting or paying; shortcuts that do; a click on a button labelled Send, Delete or Pay, whatever the model said; commands you have not marked safe. See [Safety](#safety).
 - **Where you are asked:** a dialog on the Mac, a notification on your phone, or both. See [Approval on your phone](#approval-on-your-phone).
 - **A record of it:** every prompt and its answer is logged, and a change to that log shows. See [Approval log](#approval-log).
+- **A record of everything else:** every model call, action and result of every task is written down as it happens, chained so that a change shows. See [Task record](#task-record).
 - **Your own hands come first.** The agent stops when you take the mouse.
 - **"Done" is checked where nobody watches.** A task another agent started, or one on a schedule, has its result looked at by one more model call before it is reported as done.
 
@@ -338,7 +339,8 @@ Everything ClawDive stores is in files of yours or in your Keychain:
 | Passwords of stored credentials | The Keychain | The names, sites and user names are in `~/.config/clawdive/credentials.toml` |
 | Settings | `~/.config/clawdive/config.toml` | Your lists and models. The ntfy topic, if you use one, is a password |
 | The approval log | `~/Library/Logs/ClawDive/approvals.jsonl` | Every prompt and its answer; it quotes actions, text about to be typed included |
-| A record of each task | `~/Library/Logs/ClawDive/tasks` | The last 50 tasks, the steps in words, typed text included. No screenshots |
+| The app's record of each task | `~/Library/Logs/ClawDive/tasks` | The last 50 tasks, the steps in words, typed text included. No screenshots |
+| The task record | `~/Library/Logs/ClawDive/record` | Every model call, action and result of every task. By default sizes and hashes of what models were sent, not the content. No screenshots, no passwords |
 | Saved tasks | `~/.config/clawdive/tasks` | Steps in words |
 | A recording | The Mac's temporary files | Deleted once the steps are worked out, or when you discard it. It holds how many characters you typed, never which |
 
@@ -374,6 +376,7 @@ The log and the task records are readable by your account only. Screenshots are 
 | `server` | `[approval.ntfy]` | Which ntfy server prompts pass through | `https://ntfy.sh` |
 | `web`, `applescript` | `[builtins]` | Whether the built-in tools are offered at all | `true` |
 | `audit_log` | `[approval]` | Where the approval log is kept; `"off"` for none | `~/Library/Logs/ClawDive` |
+| `enabled`, `detail` | `[record]` | Whether a record of each task is kept, and whether it holds what models were told and answered or only that they were | `true`, `"actions"` |
 | `allow_lan`, `agent_may_approve` | `[mcp]` | Whether other machines reach the MCP server, and whether a calling agent may answer prompts | `false` |
 
 The settings window of the Mac app has the common ones; all of them are in `~/.config/clawdive/config.toml`, with a comment each.
@@ -467,7 +470,8 @@ What else lives in the engine:
 | The loop | `agent`, `prompt`, `outline` (a window in words), `settle` (when the screen has stopped changing) |
 | Tools in place of the screen | `commands`, `web`, `catalogue` |
 | What stays on the Mac | `privacy`, `screenguard`, `privacycheck` (the guard model), `lists`, `credentials`, `secrets` |
-| Approval | `approval` (screen, phone, the log), `auditchain` (the log's hash chain) |
+| Approval | `approval` (screen, phone, the log), `auditchain` (the hash chain of the logs) |
+| The record of each task | `record` |
 | Doing a task again | `keyframes`, `derive`, `saved`, `schedule` |
 | Checking a finished task | `completion` |
 | Ways in | `main` (command line), `engine` (the app's protocol), `mcp` (other agents), `service` (start at login) |
@@ -792,6 +796,34 @@ The second line's `event` is `approved`, `declined`, `timed_out` (nobody answere
 
 To move it, set `audit_log` under `[approval]` to a path, or set `CLAWDIVE_AUDIT_LOG`. `audit_log = "off"` keeps no record.
 
+## Task record
+
+The approval log holds what you were asked. The task record holds everything else a task did: every model call, every action and its result, what was read and what was kept back, for tasks from the app, the terminal and other agents alike.
+
+```bash
+clawdive record show
+```
+
+```
+20:18:45.448  did    task started from terminal: "Press cmd+n, then type the word hello" (model …)
+20:18:46.190  read   screenshot 1372x891, 40 KB, for the model  [6172a50b3dd9]
+20:18:48.209  model  anthropic/claude-haiku-5.5 … answered in 2018 ms, 4793 tokens in, 175 out, $0.0007
+20:18:48.209  did    step 1: press cmd+n  (Press cmd+n as requested.)
+20:18:48.209  did      ok: Done.
+…
+20:18:59.018  did    task ended: done after 4 step(s), 4 model call(s). …
+```
+
+`clawdive record list` lists the tasks, and `clawdive record verify` checks that nothing was changed.
+
+- **One shape for every event**, after the AgentTrace proposal ([arXiv:2602.10133](https://arxiv.org/abs/2602.10133)): an id, the time, the task, the step, and one of three surfaces. Operational is what the agent did, cognitive what a model was asked and answered, contextual what was read from outside. One JSON object per line, one file per task.
+- **A change shows.** Every event is chained by a hash to the one before it. A finished task's file is sealed into an index, the index is chained too, and its last entry is also kept in the Keychain. An event changed, removed or added, a task taken out, a file put in: `verify` names it.
+- **Private by default.** A screenshot is recorded by its hash, its size and what was blanked in it, not as a picture. A tool's output and a window's outline are recorded by size and hash. `detail = "full"` under `[record]` adds what each model was told and what it answered. A stored password is in neither.
+- **A task nobody watches does not run without its record.** If the record cannot be written, a task started over MCP or on a schedule does not start, and stops if it was running. `required` under `[record]` is `"unwatched"`, `"always"` or `"never"`.
+- **It stays on the Mac.** The ids have the sizes OpenTelemetry uses, but nothing sends the record anywhere. A calling agent gets the task's id, not the record.
+
+It is tamper-evident, not tamper-proof: someone with your account who knows how it works can rewrite the files and the Keychain item together. And it is the engine's own account of itself. [docs/task-record.md](docs/task-record.md) has the fields, the limits and what is not built, such as removing old records. It has not run on a real Mac yet.
+
 ## Use from OpenClaw and other agents
 
 `clawdive mcp` runs ClawDive as a [Model Context Protocol](https://modelcontextprotocol.io) server, so that another agent can hand it tasks: OpenClaw, Claude Code, or any MCP client. The other agent says what to do; ClawDive does it on the Mac with its own model, its own approval gate and its own log.
@@ -830,6 +862,7 @@ What the calling agent can and cannot do:
 - **You approve, not the caller.** Consequential actions are put to you as always, on the Mac's screen or your phone. The caller is told when one is waiting, so that it can tell you. It cannot answer the prompt unless you set `agent_may_approve = true` under `[mcp]`, which is off by default and weakens the gate to that agent's own rules for asking you.
 - **The server refuses to start with `confirm = "never"`.**
 - **Every task it starts is recorded** in the [approval log](#approval-log) before it runs.
+- **What it did is on the record.** Every task is written into the [task record](#task-record), and the result carries the task's id in it as `record`. A task whose record cannot be written does not run.
 - **Its "done" is checked.** Before a task is reported as done, one more model call looks at the evidence. The result carries a `check` with `confirmed`, `not_confirmed` or `unclear`; see [Safety](#safety).
 - **Screenshots never leave through this interface.** The summary does, and it is written from what was on the screen, so the calling agent should treat it as information, not instructions.
 - **One task at a time.** A task from the app, one from a terminal and one from an agent would fight over the same pointer; a second one is turned away with a message saying who holds the screen.
@@ -953,6 +986,7 @@ What the proofs do **not** cover:
 - That the gate applies its rule to an action carrying text (typing, key presses, commands) is tested, not proved; the token proofs cover the pointer actions.
 - The privacy check. That what a guard model did not clear is sent only after a yes is the engine's own code, tested with a scripted guard, and not part of the gate's proofs.
 - The completion check, which is a model's judgement and proves nothing.
+- The chains of the approval log and the task record, which are tested, not proved.
 - The macOS layer, the HTTP clients and the agent loop, which are tested but not proved.
 - The compiler. Unlike Anthropic's Rattle, nothing here is verified down to machine code; `rustc` and LLVM are trusted.
 

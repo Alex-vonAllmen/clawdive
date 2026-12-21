@@ -115,6 +115,8 @@ struct Finished {
     dollars: Option<f64>,
     /// What a check of the result found, where one was made.
     check: Option<crate::completion::Completion>,
+    /// The task's id in the record of what it did, if one is kept.
+    record: Option<String>,
 }
 
 /// What is known about a task while it runs. Shared with its thread.
@@ -424,6 +426,7 @@ impl Drop for EndGuard {
                 model_calls: 0,
                 dollars: None,
                 check: None,
+                record: None,
             });
         }
         progress.waiting = None;
@@ -445,7 +448,7 @@ fn run_job(
     let started = Instant::now();
     let _guard = EndGuard { progress: progress.clone(), events: events.clone(), started };
 
-    let run = || -> Result<(Outcome, Totals, Option<crate::completion::Completion>)> {
+    let run = || -> Result<(Outcome, Totals, Option<crate::completion::Completion>, Option<String>)> {
         let model = llm::build(&config.model)?;
         let mut desktop = Cancellable { inner: open_desktop()?, cancel: cancel.clone() };
         let mut prompts = Prompts {
@@ -478,12 +481,14 @@ fn run_job(
         }
         let commander = commands.commander.as_deref().unwrap_or(model.as_ref());
         let mut agent = Agent::new(model.as_ref(), &mut desktop, &mut tracker, config, options)
-            .with_commands(commander, commands.mode, &mut commands.tools);
+            .with_commands(commander, commands.mode, &mut commands.tools)
+            .with_record(crate::record::TaskRecord::from_config(&config.record, "mcp"));
         let outcome = agent.run_words(task);
         let totals = agent.totals;
+        let recorded = agent.record_trace();
         let check = agent.completion.take();
         notify_finished(&config.approval, &outcome);
-        Ok((outcome, totals, check))
+        Ok((outcome, totals, check, recorded))
     };
     let result = run();
 
@@ -491,7 +496,7 @@ fn run_job(
     let mut progress = lock(progress);
     let stop = progress.stop.take();
     let finished = match result {
-        Ok((outcome, totals, check)) => {
+        Ok((outcome, totals, check, record)) => {
             let priced = totals.reported + totals.configured + totals.list_priced > 0;
             let (state, text, steps) = match outcome {
                 Outcome::Done { summary, steps } => ("done", summary, steps),
@@ -515,6 +520,7 @@ fn run_job(
                 model_calls: totals.calls,
                 dollars: priced.then_some(totals.dollars),
                 check,
+                record,
             }
         }
         Err(error) => Finished {
@@ -525,6 +531,7 @@ fn run_job(
             model_calls: 0,
             dollars: None,
             check: None,
+            record: None,
         },
     };
     eprintln!("clawdive: task ended: {} ({})", finished.state, finished.text);
@@ -580,6 +587,10 @@ fn tools(agent_may_approve: bool) -> Value {
             },
             "approvals": {"type": "object"},
             "summary": {"type": ["string", "null"], "description": "How the task ended."},
+            "record": {
+                "type": ["string", "null"],
+                "description": "The task's id in the record ClawDive keeps on the Mac of what each task did.",
+            },
             "check": {
                 "type": ["object", "null"],
                 "description": "Set when a finished task's result was checked by a model that saw only the \
@@ -1163,6 +1174,7 @@ impl Server {
                     }
                     None => Value::Null,
                 };
+                content["record"] = json!(finished.record);
                 let cost = finished.dollars.map(|dollars| format!(", ${dollars:.4}")).unwrap_or_default();
                 let took = format!("{} step(s), {:.1} s{cost}", finished.steps, finished.seconds);
                 let dry = if job.dry_run { " This was a dry run: nothing was performed." } else { "" };

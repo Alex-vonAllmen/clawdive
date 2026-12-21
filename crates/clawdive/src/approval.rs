@@ -27,7 +27,7 @@ use anyhow::{anyhow, Context, Result};
 use clawdive_core::action::{Action, Step};
 use clawdive_core::policy::Reason;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -380,43 +380,10 @@ impl AuditLog {
     /// Adds an entry, chained to the one before it, and returns the
     /// chain's new head. `None` if the log is turned off.
     fn append(&self, record: &Value) -> Result<Option<Head>> {
-        use std::io::Read;
         let Some(path) = &self.path else { return Ok(None) };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).read(true).append(true);
-        #[cfg(unix)]
-        {
-            // The log quotes actions, text to be typed included.
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path).with_context(|| format!("opening {}", path.display()))?;
-        // One writer at a time: an entry follows on the one before it, so
-        // two written at once would both follow on the same one.
-        file.lock().with_context(|| format!("locking {}", path.display()))?;
-        let mut so_far = String::new();
-        file.read_to_string(&mut so_far).with_context(|| format!("reading {}", path.display()))?;
-        if !so_far.is_empty() && !so_far.ends_with('\n') {
-            // A line cut short by a crash. It stays, on a line of its own.
-            file.write_all(b"\n").with_context(|| format!("writing {}", path.display()))?;
-            so_far.push('\n');
-        }
-        let (previous, seq) = auditchain::next_after(&so_far);
-        let mut record = record.clone();
-        if let Some(fields) = record.as_object_mut() {
-            fields.insert("seq".into(), json!(seq));
-        }
-        let body = record.to_string();
-        let chain = auditchain::link(&previous, &body);
-        let line =
-            auditchain::seal(&body, &chain).context("an entry of the approval log is not an object")?;
-        writeln!(file, "{line}").with_context(|| format!("writing {}", path.display()))?;
-        file.sync_data().with_context(|| format!("saving {}", path.display()))?;
-        drop(file);
-        let head = Head { seq, chain };
+        // The log quotes actions, text to be typed included: the file is
+        // the user's alone.
+        let head = auditchain::append_to(path, record)?;
         if let Some(anchor) = &self.anchor {
             // The entry is written whether or not the anchor can be: a log
             // without its anchor is still a log, and `verify` says so.

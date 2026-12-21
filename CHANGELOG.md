@@ -16,9 +16,11 @@
 
 **"Done" is checked where nobody watches.** A task another agent starts through MCP, and a scheduled one, has its result looked at by one more model call before it is reported as done: given the task, the steps with their results and the last screen, it says whether the evidence shows the task was carried out. A task found not done goes back to the agent once; if the check still says so, the result is reported as "Not confirmed", and the MCP result carries a `check` field. `completion_check` under `[agent]` is `"unwatched"`, `"always"` or `"off"`, and `[models.checker]` names another model for it. See [docs/completion-check.md](docs/completion-check.md).
 
+**A record of everything a task did.** Every model call, action and result of every task is written down as it happens, one file per task, in one shape for every event (after the AgentTrace proposal, arXiv:2602.10133). Events are chained by a hash, finished tasks are sealed into an index whose end is also kept in the Keychain, and `clawdive record verify` names what was changed. By default the record holds sizes and hashes of what models were sent, not the content; `detail = "full"` under `[record]` adds it. A task nobody watches does not run without its record. `clawdive record list` and `show` read it. See [docs/task-record.md](docs/task-record.md).
+
 **The README leads with privacy.** What leaves the Mac at each stage, where each model runs, and every privacy setting are in one section. The long setup texts moved to [docs/mcp.md](docs/mcp.md), [docs/voice.md](docs/voice.md) and [docs/command-line-tools.md](docs/command-line-tools.md).
 
-None of the seven features has run on a real Mac yet.
+None of the eight features has run on a real Mac yet.
 
 ## 0.2.0
 

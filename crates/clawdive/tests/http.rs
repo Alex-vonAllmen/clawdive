@@ -311,12 +311,136 @@ fn clawdive() -> Command {
     // Tests that are not about the approval log keep it off, so nothing is
     // written to the developer's own log.
     command.env("CLAWDIVE_AUDIT_LOG", "off");
+    // Nor is a record kept of what the tasks here do; the tests of the
+    // record name a folder of their own for it.
+    command.env("CLAWDIVE_RECORD", "off");
     // Nor is the developer's own Keychain asked for keys.
     command.env("CLAWDIVE_KEYCHAIN", "off");
     // These tests are about the screen stage unless they say otherwise;
     // the built-in tools would put a command-line stage in front of it.
     command.env("CLAWDIVE_BUILTINS", "off");
     command
+}
+
+#[test]
+fn binary_keeps_a_record_of_a_task_and_can_show_and_check_it() {
+    let (address, _seen) = serve(vec![
+        (200, openai_reply(json!({"action": "type", "text": "milk", "note": "Write the list"}))),
+        (200, openai_reply(json!({"action": "done", "summary": "Typed the list."}))),
+    ]);
+    let folder = tempfile::tempdir().unwrap();
+    let kept = folder.path().join("record");
+    let (_config_kept, config) = nothing_listed_is_asked_about();
+    let with_record = || {
+        let mut command = clawdive();
+        command.env("CLAWDIVE_RECORD", &kept);
+        command
+    };
+    let output = with_record()
+        .args(["run", "--config", &config, "--base-url", &address, "--model", "fake"])
+        .arg("write a grocery list")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    // The run says where its record is.
+    let said = stderr.lines().find(|line| line.starts_with("record: ")).expect("a line naming the record");
+    let trace = said.split_whitespace().nth(1).unwrap();
+    assert_eq!(trace.len(), 32);
+
+    // The list of tasks.
+    let listed = with_record().args(["record", "list", "--config", &config]).output().unwrap();
+    let lines = String::from_utf8_lossy(&listed.stdout);
+    assert!(lines.contains("done") && lines.contains("terminal") && lines.contains(&trace[..8]), "{lines}");
+    assert!(lines.contains("write a grocery list"), "{lines}");
+    assert!(String::from_utf8_lossy(&listed.stderr).contains("1 tasks recorded"));
+
+    // What the task did, for a person and as stored.
+    let shown = with_record().args(["record", "show", "--config", &config]).output().unwrap();
+    let lines = String::from_utf8_lossy(&shown.stdout);
+    assert!(lines.contains("task started from terminal: \"write a grocery list\""), "{lines}");
+    assert!(lines.contains("step 1: type \"milk\"  (Write the list)"), "{lines}");
+    assert!(lines.contains("screenshot ") && lines.contains("for the model"), "{lines}");
+    assert!(lines.contains("task ended: done after 2 step(s), 2 model call(s). Typed the list."), "{lines}");
+    let stored =
+        with_record().args(["record", "show", &trace[..6], "--json", "--config", &config]).output().unwrap();
+    let events: Vec<Value> = String::from_utf8_lossy(&stored.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["event"], "task_started");
+    assert!(events.iter().all(|event| event["trace"] == trace));
+
+    // As it was written: the check passes.
+    let checked = with_record().args(["record", "verify", "--config", &config]).output().unwrap();
+    let lines = String::from_utf8_lossy(&checked.stdout);
+    assert!(checked.status.success(), "{lines}");
+    assert!(lines.contains("1 tasks, ") && lines.contains("the record is as it was written"), "{lines}");
+
+    // One word changed in the task's file: the check says so and fails.
+    let file = std::fs::read_dir(&kept)
+        .unwrap()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .find(|path| path.file_name().is_some_and(|name| name != "index.jsonl"))
+        .unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("milk", "wine")).unwrap();
+    let checked = with_record().args(["record", "verify", "--config", &config]).output().unwrap();
+    let lines = String::from_utf8_lossy(&checked.stdout);
+    assert!(!checked.status.success());
+    assert!(lines.contains("CHANGED: task ") && lines.contains("the record has been changed"), "{lines}");
+
+    // Turned off: nothing is kept, and the commands say so.
+    let off = clawdive().args(["record", "list", "--config", &config]).output().unwrap();
+    assert!(!off.status.success());
+    assert!(String::from_utf8_lossy(&off.stderr).contains("no record of tasks is kept"));
+}
+
+#[test]
+fn mcp_names_the_record_of_a_task_and_does_not_run_one_it_cannot_record() {
+    let folder = tempfile::tempdir().unwrap();
+    let kept = folder.path().join("record");
+    let (_config_kept, config) = nothing_listed_is_asked_about();
+    let hello = |client: &mut McpClient| {
+        client.request(
+            "initialize",
+            json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+        );
+        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    };
+    let (model, _seen) =
+        serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Nothing to do."}])))]);
+    let mut client = McpClient::start(&model, &["--config", &config], &[("CLAWDIVE_RECORD", kept.as_path())]);
+    hello(&mut client);
+    let answer =
+        client.request("tools/call", json!({"name": "run_task", "arguments": {"task": "look around"}}));
+    let content = &answer["result"]["structuredContent"];
+    assert_eq!(content["state"], "done", "{answer}");
+    let trace = content["record"].as_str().unwrap().to_string();
+    assert_eq!(trace.len(), 32);
+    let listed = clawdive::record::tasks(&kept).unwrap();
+    assert_eq!(
+        (listed.len(), listed[0].trace.as_str(), listed[0].origin.as_str()),
+        (1, trace.as_str(), "mcp")
+    );
+    assert!(clawdive::record::check(&kept, None).unwrap().intact());
+
+    // A record that cannot be written: a file is where its folder would be.
+    // The task is one nobody watches, so it does not run.
+    let blocked = folder.path().join("blocked");
+    std::fs::write(&blocked, "in the way").unwrap();
+    let (model, seen) =
+        serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Nothing to do."}])))]);
+    let mut client =
+        McpClient::start(&model, &["--config", &config], &[("CLAWDIVE_RECORD", blocked.as_path())]);
+    hello(&mut client);
+    let answer =
+        client.request("tools/call", json!({"name": "run_task", "arguments": {"task": "look around"}}));
+    let content = &answer["result"]["structuredContent"];
+    assert_eq!(content["state"], "failed", "{answer}");
+    assert!(content["summary"].as_str().unwrap().contains("the record of this task could not be started"));
+    assert_eq!(content["record"], Value::Null);
+    assert_eq!(seen.try_iter().count(), 0, "the model was not asked");
 }
 
 #[test]
@@ -1287,6 +1411,29 @@ fn engine_checks_the_result_of_a_task_the_host_says_nobody_watches() {
     assert_eq!(finished["outcome"], "done");
     assert_eq!(finished["check"], Value::Null);
     assert_eq!(seen.try_iter().count(), 1);
+}
+
+#[test]
+fn engine_records_a_task_from_the_app_and_names_the_record_when_it_ends() {
+    let (address, _seen) =
+        serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Looked."}])))]);
+    let folder = tempfile::tempdir().unwrap();
+    let kept = folder.path().join("record");
+    let mut host = EngineHost::start_with(
+        &["--base-url", &address, "--model", "fake"],
+        &[("CLAWDIVE_RECORD", kept.as_path())],
+    );
+    assert_eq!(host.recv()["type"], "ready");
+    let finished = host.run("look", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done");
+    let trace = finished["record"].as_str().unwrap();
+    let listed = clawdive::record::tasks(&kept).unwrap();
+    assert_eq!((listed[0].trace.as_str(), listed[0].origin.as_str()), (trace, "app"));
+    assert_eq!(listed[0].outcome.as_deref(), Some("done"));
+    assert!(clawdive::record::check(&kept, None).unwrap().intact());
 }
 
 #[test]

@@ -121,6 +121,12 @@ enum Command {
         #[command(subcommand)]
         command: ApprovalCommand,
     },
+    /// The record of what each task did: every model call, action and
+    /// result, kept on this Mac so that a change to it shows.
+    Record {
+        #[command(subcommand)]
+        command: RecordCommand,
+    },
     /// Saved tasks: tasks kept as a name and steps, to be carried out
     /// again. Made from a recording of you doing the task, or written by
     /// hand.
@@ -505,6 +511,35 @@ enum ServiceCommand {
 }
 
 #[derive(Subcommand)]
+enum RecordCommand {
+    /// List the recorded tasks, the most recent last.
+    List {
+        /// How many of the most recent tasks to show.
+        #[arg(long, default_value_t = 20)]
+        last: usize,
+        #[command(flatten)]
+        settings: Settings,
+    },
+    /// Show what one task did, step by step. Without an id, the last task.
+    Show {
+        /// The task's id, or the start of it, as `record list` shows it.
+        task: Option<String>,
+        /// Print the events as they are stored, one JSON object per line.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        settings: Settings,
+    },
+    /// Check that the record has not been changed: that every event
+    /// follows on the one before it, that each finished task ends as it
+    /// was sealed, and that the index ends where the Keychain says it does.
+    Verify {
+        #[command(flatten)]
+        settings: Settings,
+    },
+}
+
+#[derive(Subcommand)]
 enum ApprovalCommand {
     /// Print a fresh, random topic and how to use it.
     NewTopic,
@@ -826,12 +861,11 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
             )));
         }
     }
-    let mut agent = Agent::new(model.as_ref(), desktop.as_mut(), ui, config, options).with_commands(
-        commander,
-        commands.mode,
-        &mut commands.tools,
-    );
+    let mut agent = Agent::new(model.as_ref(), desktop.as_mut(), ui, config, options)
+        .with_commands(commander, commands.mode, &mut commands.tools)
+        .with_record(clawdive::record::TaskRecord::from_config(&config.record, "terminal"));
     let outcome = agent.run_words(task);
+    let recorded = agent.record_trace();
     let (totals, timings) = (agent.totals, agent.timings);
     approval::notify_finished(&config.approval, &outcome);
 
@@ -842,6 +876,9 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
     }
     if totals.calls > 0 {
         eprintln!("{}", timings.summary(totals.calls));
+    }
+    if let Some(trace) = recorded {
+        eprintln!("record: {} (clawdive record show {})", trace, &trace[..trace.len().min(8)]);
     }
     Ok(outcome)
 }
@@ -1267,6 +1304,80 @@ fn command_transcribe(file: &std::path::Path, settings: &Settings) -> Result<Exi
     let name = file.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     println!("{}", clawdive::voice::transcribe(&config, &audio, name)?);
     Ok(ExitCode::SUCCESS)
+}
+
+fn command_record(command: &RecordCommand) -> Result<ExitCode> {
+    use clawdive::record;
+    let folder = |settings: &Settings| -> Result<Option<std::path::PathBuf>> {
+        let config = settings.resolve()?;
+        let dir = record::record_dir(&config.record);
+        if dir.is_none() {
+            eprintln!("no record of tasks is kept: it is turned off under [record]");
+        }
+        Ok(dir)
+    };
+    match command {
+        RecordCommand::List { last, settings } => {
+            let Some(dir) = folder(settings)? else { return Ok(ExitCode::from(1)) };
+            let tasks = record::tasks(&dir)?;
+            eprintln!("{} ({} tasks recorded)", dir.display(), tasks.len());
+            for task in tasks.iter().skip(tasks.len().saturating_sub(*last)) {
+                println!(
+                    "{}  {:<10}  {:<8}  {}  {}",
+                    task.at.get(..19).unwrap_or(&task.at),
+                    task.outcome.as_deref().unwrap_or("open"),
+                    task.origin,
+                    task.trace.get(..8).unwrap_or(&task.trace),
+                    record::cut(&record::task_words(&dir, task), 70)
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RecordCommand::Show { task, json, settings } => {
+            let Some(dir) = folder(settings)? else { return Ok(ExitCode::from(1)) };
+            let (listed, events) = record::events(&dir, task.as_deref())?;
+            eprintln!("{}", dir.join(&listed.file).display());
+            for event in &events {
+                if *json {
+                    println!("{event}");
+                } else {
+                    println!("{}", record::line(event));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RecordCommand::Verify { settings } => {
+            let Some(dir) = folder(settings)? else { return Ok(ExitCode::from(1)) };
+            let keychain = clawdive::secrets::keychain_in_use().then(clawdive::secrets::Keychain::login);
+            let anchor = keychain.as_ref().and_then(record::anchor_in);
+            let checked = record::check(&dir, anchor.as_ref())?;
+            eprintln!("{}", dir.display());
+            println!("{} tasks, {} events", checked.tasks, checked.events);
+            for remark in &checked.remarks {
+                println!("note: {remark}");
+            }
+            if !checked.open.is_empty() {
+                let ids: Vec<&str> =
+                    checked.open.iter().map(|trace| trace.get(..8).unwrap_or(trace)).collect();
+                println!(
+                    "note: {} task(s) were never sealed, because they were cut short or are running now: {}. \
+                     Nothing vouches for the end of their record",
+                    ids.len(),
+                    ids.join(", ")
+                );
+            }
+            for problem in &checked.problems {
+                println!("CHANGED: {problem}");
+            }
+            if checked.intact() {
+                println!("the record is as it was written");
+                Ok(ExitCode::SUCCESS)
+            } else {
+                println!("the record has been changed since it was written");
+                Ok(ExitCode::from(1))
+            }
+        }
+    }
 }
 
 fn command_approval(command: &ApprovalCommand) -> Result<ExitCode> {
@@ -2319,6 +2430,22 @@ fn command_doctor(settings: &Settings) -> Result<ExitCode> {
         );
     }
 
+    // The record of what each task does: where it is, and that it can be
+    // written, since a task nobody watches does not run without it.
+    if let Some(config) = config.as_ref() {
+        match clawdive::record::record_dir(&config.record) {
+            None => println!("note  task record: turned off; no record is kept of what tasks do"),
+            Some(dir) => check(
+                "task record",
+                std::fs::create_dir_all(&dir)
+                    .and_then(|()| tempfile::tempfile_in(&dir).map(|_| ()))
+                    .with_context(|| format!("{} cannot be written to", dir.display()))
+                    .and_then(|()| clawdive::record::tasks(&dir))
+                    .map(|tasks| format!("{} ({} tasks recorded)", dir.display(), tasks.len())),
+            ),
+        }
+    }
+
     // The guard model, where there is one: tried on made-up text, so that
     // a model too small for the job shows here and not in a task.
     if let Some((config, guard)) = config.as_ref().and_then(|c| Some((c, c.models.guard.as_ref()?))) {
@@ -2407,6 +2534,7 @@ fn main() -> ExitCode {
             command_mcp(settings, *dry_run, trace_dir.clone(), *wait_secs, &transport)
         }
         Command::Approval { command } => command_approval(command),
+        Command::Record { command } => command_record(command),
         Command::Task { command } => command_task(command),
         Command::Credential { command } => command_credential(command),
         Command::Sites { command } => command_sites(command),
