@@ -4,7 +4,7 @@ An open-source desktop agent for macOS, built privacy first. You give it a task 
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests every change on macOS and Linux: about 500 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model, the check of a finished task and the record of each task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests every change on macOS and Linux: about 510 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model, the check of a finished task and the record of each task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## What it does
 
@@ -376,6 +376,7 @@ The log and the task records are readable by your account only. Screenshots are 
 | `server` | `[approval.ntfy]` | Which ntfy server prompts pass through | `https://ntfy.sh` |
 | `web`, `applescript` | `[builtins]` | Whether the built-in tools are offered at all | `true` |
 | `audit_log` | `[approval]` | Where the approval log is kept; `"off"` for none | `~/Library/Logs/ClawDive` |
+| `updates` | `[app]` | Whether the app asks GitHub for a newer release by itself | `"off"` |
 | `enabled`, `detail` | `[record]` | Whether a record of each task is kept, and whether it holds what models were told and answered or only that they were | `true`, `"actions"` |
 | `allow_lan`, `agent_may_approve` | `[mcp]` | Whether other machines reach the MCP server, and whether a calling agent may answer prompts | `false` |
 
@@ -383,9 +384,10 @@ The settings window of the Mac app has the common ones; all of them are in `~/.c
 
 ### What ClawDive itself sends
 
-Nothing. There is no telemetry, no crash report, no licence check, and the app does not look for updates. The only connections it opens are these:
+Nothing. There is no telemetry, no crash report and no licence check, and unless you switch it on the app does not look for updates. The only connections it opens are these:
 
 - to the model servers in your config,
+- to GitHub, when you choose Check for Updates or have switched on the daily look: one request for the project's latest release, and the download if you install it. The request says which version of ClawDive is asking, and nothing else,
 - to the ntfy server, if you set up approval on your phone,
 - to the web addresses a task reads with `fetch` and `download`, which your list of sites governs and which can reach public addresses only, never this Mac or your local network.
 
@@ -586,7 +588,7 @@ open build/ClawDive.app
 - **Menu-bar icon.** A pointer with rays when idle, with motion lines while a task runs, and a warning triangle when something is wrong. Its menu's first line says what.
 - **Stopping.** Press Escape twice quickly, or choose Stop Task in the ClawDive menu.
 - **Settings.** Settings… in the menu opens a window for the shortcut, when to ask, the models for the screen and for commands, the command-line tools ClawDive may use, approval on your phone, and what is kept on the Mac. It changes the same `~/.config/clawdive/config.toml` the command line uses, keeps what else is in that file, and shows the engine's reason when a change is refused. The first time ClawDive finds tools you have not been asked about, the window opens on them by itself; nothing is used until you switch it on.
-- **Updates.** When the app on disk is replaced by a newer build, the running one notices within a few seconds and restarts with it, as soon as no task is running and none of its windows is open. Until then its menu offers Restart to Update. It does not fetch new versions by itself.
+- **Version and updates.** Settings shows the version in use. Check for Updates… in the menu asks GitHub for the latest release and, if there is a newer one, shows what it says about itself and offers to install it. Left alone, the app does not look: under Settings, "Look for a newer version" is "Only when I ask" unless you choose once a day (`updates` under `[app]`: `"off"`, `"check"` or `"install"`). An update is checked against the release's checksums, the app in use is kept beside it as `ClawDive.previous.app`, and the app restarts with the new one as soon as no task is running and none of its windows is open. One thing to know: macOS ties Screen Recording and Accessibility to who signed an app. The releases are not signed with an identity yet, so today an update means granting both again, and ClawDive says so and asks before it installs one; it never does that by itself. `clawdive update check` does the same from a terminal. See [docs/updates.md](docs/updates.md). The same restart happens when you build a newer app over the one in use.
 - **What a task did.** The menu's Show Last Task opens a record of the most recent task: each step with the model's reason, what came of it, and how the task ended. The records are text files under `~/Library/Logs/ClawDive/tasks`, readable by you only, and the last 50 tasks are kept. They hold the task as you gave it and the actions as shown on the screen, typed text included, and no screenshots.
 - **Permissions.** Grant Screen Recording and Accessibility to ClawDive itself, not to your terminal, then quit and reopen it. The menu's Check Permissions shows what is granted. Each rebuild changes the app's signature, and the earlier grants stop applying although their switches in System Settings still show as on. Check Permissions has a Reset button that removes the old entries so that macOS asks again; `tccutil reset ScreenCapture dev.clawdive.app` and `tccutil reset Accessibility dev.clawdive.app` do the same from a terminal. Signing with a stable identity avoids this, and a certificate you make yourself is enough: Keychain Access > Certificate Assistant > Create a Certificate, named `ClawDive Dev`, identity type Self-Signed Root, certificate type Code Signing. The build script then signs with it, and on macOS 27 a rebuilt app kept both grants.
 - **API key.** An app started from Finder does not see variables set in a shell. Put the key in `~/.config/clawdive/env` as a `NAME=value` line, for example `ANTHROPIC_API_KEY=...`, and keep that file private (`chmod 600`). If you signed in with `ant auth login` instead of using a key, the app has to be able to find `ant`, which Finder's short `PATH` usually does not include: put your shell's `PATH` in that file with `printf 'PATH=%s\n' "$PATH" > ~/.config/clawdive/env`. The rest of the configuration is the same `~/.config/clawdive/config.toml` the command line uses.

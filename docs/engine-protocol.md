@@ -28,6 +28,8 @@ The engine's first line is one of:
 
 `shortcut` is the keyboard shortcut the user chose for the host's task window (`[app] shortcut` in the config file), in the same parsed form as a `key` action in a `perform` request. A host that has a task window should register it; one that has none can ignore it.
 
+`build` is the version with the commit it was built from, such as `0.2.0 (fc8bfad71)`, for the host to show. `updates` is `[app] updates` from the config file: `"off"`, `"check"` or `"install"`. A host that offers updates looks for a newer release only when the user asks, or once a day where this is not `"off"`, and does both by running the engine's own commands, `clawdive update check --json` and `clawdive update install --json --app PATH` (see [updates.md](updates.md)); it does not ask anyone itself.
+
 The message also carries `voice_shortcut`, in the same form or `null`, for a task that is spoken instead of typed, and `voice`, which says how speech becomes text:
 
 ```json

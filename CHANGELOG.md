@@ -18,9 +18,11 @@
 
 **A record of everything a task did.** Every model call, action and result of every task is written down as it happens, one file per task, in one shape for every event (after the AgentTrace proposal, arXiv:2602.10133). Events are chained by a hash, finished tasks are sealed into an index whose end is also kept in the Keychain, and `clawdive record verify` names what was changed. By default the record holds sizes and hashes of what models were sent, not the content; `detail = "full"` under `[record]` adds it. A task nobody watches does not run without its record. `clawdive record list` and `show` read it. See [docs/task-record.md](docs/task-record.md).
 
+**Version and updates in the app.** Settings shows the version in use. Check for Updates… in the menu asks GitHub for the latest release and offers to install a newer one; "Look for a newer version" in Settings (`updates` under `[app]`) has the app look once a day, and either tell you or install it. It is off unless you switch it on. A download is checked against the release's checksums and the app in use is kept beside the new one. An update that is signed differently from the app in use is never installed unasked, because macOS would want the app's permissions granted again. `clawdive update check` and `update install` do the same from a terminal. See [docs/updates.md](docs/updates.md).
+
 **The README leads with privacy.** What leaves the Mac at each stage, where each model runs, and every privacy setting are in one section. The long setup texts moved to [docs/mcp.md](docs/mcp.md), [docs/voice.md](docs/voice.md) and [docs/command-line-tools.md](docs/command-line-tools.md).
 
-None of the eight features has run on a real Mac yet.
+None of the nine features has run on a real Mac yet.
 
 ## 0.2.0
 

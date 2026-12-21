@@ -22,6 +22,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Shown once a newer build of the app is on disk.
     private let updateItem = NSMenuItem(
         title: "Restart to Update", action: #selector(restartToUpdate), keyEquivalent: "")
+    /// Looks for a newer release when the user asks. Its title names the
+    /// release once one is known.
+    private let checkUpdatesItem = NSMenuItem(
+        title: "Check for Updates…", action: #selector(checkForUpdatesFromMenu), keyEquivalent: "")
+    /// Whether the app looks for a newer release by itself: "off", "check"
+    /// or "install", as the engine reports it from the config file.
+    private var updatesMode = "off"
+    /// Set while a look for a release, or its installation, is under way.
+    private var updating = false
+    private var updateCheckTimer: Timer?
+    private static let lastUpdateCheckKey = "lastUpdateCheck"
+    private static let toldUpdateKey = "updateToldAbout"
     private let composer = Composer()
     private let overlay = StatusOverlay()
     private var hotKey: HotKey?
@@ -102,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let model = SettingsModel(
             cli: { [weak self] in self?.engineCLI() }, envFile: envFileURL, layout: KeyMap.currentLayout())
         model.onSaved = { [weak self] in self?.restartEngine() }
+        model.onCheckForUpdates = { [weak self] in self?.checkForUpdates(byUser: true) }
         return model
     }()
     private var envFileURL: URL {
@@ -713,6 +726,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let permissions = NSMenuItem(title: "Check Permissions…", action: #selector(showPermissions), keyEquivalent: "")
         permissions.target = self
         menu.addItem(permissions)
+        checkUpdatesItem.target = self
+        menu.addItem(checkUpdatesItem)
         menu.addItem(NSMenuItem(title: "Quit ClawDive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
     }
@@ -819,6 +834,206 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         alert.addButton(withTitle: "OK")
         alert.runModal()
+    }
+
+    // MARK: Updates
+
+    /// Looks for a newer release by itself, where the user switched that
+    /// on: a minute after the start, and then once a day.
+    private func scheduleUpdateChecks() {
+        updateCheckTimer?.invalidate()
+        updateCheckTimer = nil
+        guard updatesMode != "off" else { return }
+        let timer = Timer(timeInterval: 60 * 60, repeats: true) { [weak self] _ in self?.checkForUpdatesIfDue() }
+        RunLoop.main.add(timer, forMode: .common)
+        updateCheckTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.checkForUpdatesIfDue() }
+    }
+
+    private func checkForUpdatesIfDue() {
+        guard updatesMode != "off" else { return }
+        let last = UserDefaults.standard.object(forKey: Self.lastUpdateCheckKey) as? Date
+        guard UpdateSchedule.isDue(last: last, now: Date()) else { return }
+        checkForUpdates(byUser: false)
+    }
+
+    @objc private func checkForUpdatesFromMenu() {
+        checkForUpdates(byUser: true)
+    }
+
+    /// Has the engine ask for the latest release. `byUser` says that the
+    /// user asked just now, and is told whatever comes of it; a look the
+    /// app makes by itself speaks up only when there is something newer.
+    private func checkForUpdates(byUser: Bool) {
+        guard !updating else { return }
+        guard let cli = engineCLI() else {
+            if byUser {
+                overlay.show("The engine was not found", for: 5)
+            }
+            return
+        }
+        updating = true
+        if byUser {
+            overlay.show("Looking for a newer version…", kind: .working)
+        }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let asked = cli.run(["update", "check", "--json"], timeout: 40)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.updating = false
+                UserDefaults.standard.set(Date(), forKey: Self.lastUpdateCheckKey)
+                guard let found = UpdateFinding(output: asked.stdout) else {
+                    let why = UpdateFinding.problem(output: asked.stdout) ?? asked.problem
+                    self.settings.updateNote = "Could not look for a newer version: \(why)"
+                    if byUser {
+                        self.overlay.show("Could not look for a newer version", detail: why, kind: .problem, for: 10)
+                    }
+                    return
+                }
+                self.act(on: found, byUser: byUser)
+            }
+        }
+    }
+
+    private func act(on found: UpdateFinding, byUser: Bool) {
+        guard found.newer else {
+            settings.updateNote = "Up to date: this is \(found.current), and the latest release is \(found.latest)."
+            checkUpdatesItem.title = "Check for Updates…"
+            if byUser {
+                overlay.show(
+                    "ClawDive is up to date",
+                    detail: "This is \(found.current). The latest release is \(found.latest).", kind: .done, for: 6)
+            }
+            return
+        }
+        settings.updateNote = "ClawDive \(found.latest) is available. This is \(found.current)."
+        checkUpdatesItem.title = "Update to \(found.latest)…"
+        if byUser {
+            offer(found)
+            return
+        }
+        if updatesMode == "install", found.installable {
+            if waitingFor == nil {
+                install(found, acceptNewSignature: false, byUser: false)
+            } else {
+                // Something is going on. The next look, in an hour, tries again.
+                UserDefaults.standard.removeObject(forKey: Self.lastUpdateCheckKey)
+            }
+            return
+        }
+        tellOnce(
+            found, detail: "Choose \"Update to \(found.latest)…\" in the menu to see what is new and install it.")
+    }
+
+    /// Says that a release is there, once for each release and not again
+    /// with every daily look.
+    private func tellOnce(_ found: UpdateFinding, detail: String) {
+        guard UserDefaults.standard.string(forKey: Self.toldUpdateKey) != found.latest else { return }
+        UserDefaults.standard.set(found.latest, forKey: Self.toldUpdateKey)
+        overlay.show("ClawDive \(found.latest) is available", detail: detail, kind: .notice, for: 10)
+    }
+
+    /// Shows what was found and lets the user install it.
+    private func offer(_ found: UpdateFinding) {
+        let canInstall = found.installable && Bundle.main.bundleURL.pathExtension == "app"
+        let alert = NSAlert()
+        alert.messageText = "ClawDive \(found.latest) is available"
+        var text = "This is \(found.current)."
+        if !found.notes.isEmpty {
+            text += "\n\n" + String(found.notes.prefix(1200))
+        }
+        if !canInstall {
+            let why = found.notInstallable.isEmpty ? "" : ": \(found.notInstallable)"
+            text += "\n\nClawDive cannot install it by itself\(why). The release's page has the download."
+        }
+        alert.informativeText = text
+        let choices = (canInstall ? ["Install"] : []) + ["Open the Release's Page", "Later"]
+        for choice in choices {
+            alert.addButton(withTitle: choice)
+        }
+        let answer = runModal(alert)
+        let order: [NSApplication.ModalResponse] = [
+            .alertFirstButtonReturn, .alertSecondButtonReturn, .alertThirdButtonReturn,
+        ]
+        let index = order.firstIndex(of: answer) ?? choices.count - 1
+        switch choices.indices.contains(index) ? choices[index] : "Later" {
+        case "Install":
+            install(found, acceptNewSignature: false, byUser: true)
+        case "Open the Release's Page":
+            if let url = URL(string: found.page), url.scheme == "https" {
+                NSWorkspace.shared.open(url)
+            }
+        default:
+            break
+        }
+    }
+
+    /// Has the engine download the release, check it and put it in place
+    /// of this app. The watch for a newer build then restarts the app
+    /// with it, as after any build that replaces the one in use.
+    private func install(_ found: UpdateFinding, acceptNewSignature: Bool, byUser: Bool) {
+        guard !updating, let cli = engineCLI() else { return }
+        guard !taskRunning else {
+            if byUser {
+                overlay.show(
+                    "A task is running", detail: "Install the update when it has ended.", kind: .notice, for: 6)
+            }
+            return
+        }
+        updating = true
+        if byUser {
+            overlay.show("Downloading ClawDive \(found.latest)…", kind: .working)
+        }
+        let arguments = UpdateSchedule.installArguments(
+            app: Bundle.main.bundlePath, acceptNewSignature: acceptNewSignature)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let ran = cli.run(arguments, timeout: 900)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.updating = false
+                let outcome = UpdateOutcome(output: ran.stdout)
+                if let installed = outcome?.installed {
+                    self.settings.updateNote = "ClawDive \(installed) is installed and starts when the app is idle."
+                    self.checkUpdatesItem.title = "Check for Updates…"
+                    var detail = "It restarts by itself as soon as nothing is in its way."
+                    if outcome?.keepsPermissions == false {
+                        detail += " macOS will ask for Screen Recording and Accessibility again."
+                    }
+                    self.overlay.show("ClawDive \(installed) is installed", detail: detail, kind: .done, for: 8)
+                    return
+                }
+                let why = outcome?.error ?? ran.problem
+                if outcome?.signedDifferently == true {
+                    if byUser {
+                        self.offerDespiteSignature(found, why: why)
+                    } else {
+                        self.tellOnce(
+                            found,
+                            detail: "It is signed differently from this app, so it was not installed by itself. "
+                                + "Choose \"Update to \(found.latest)…\" in the menu.")
+                    }
+                    return
+                }
+                self.settings.updateNote = "ClawDive \(found.latest) could not be installed: \(why)"
+                if byUser {
+                    self.overlay.show("The update was not installed", detail: why, kind: .problem, for: 12)
+                }
+            }
+        }
+    }
+
+    /// An update signed by someone else costs the app its permissions. The
+    /// user is told what that means before it is installed all the same.
+    private func offerDespiteSignature(_ found: UpdateFinding, why: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "ClawDive \(found.latest) is signed differently from this app"
+        alert.informativeText = why.prefix(1).uppercased() + why.dropFirst() + "."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Install Anyway")
+        if runModal(alert) == .alertSecondButtonReturn {
+            install(found, acceptNewSignature: true, byUser: true)
+        }
     }
 
     // MARK: Settings
@@ -966,6 +1181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setMood(.idle)
             modelName = message["model"] as? String ?? "model unknown"
             setState("Ready · \(modelName)")
+            // The version in use, for the settings window, and whether to
+            // look for a newer one without being asked.
+            settings.version = message["build"] as? String ?? (message["version"] as? String ?? "")
+            updatesMode = message["updates"] as? String ?? "off"
+            scheduleUpdateChecks()
             offerToolsOnce()
             // The shortcut from the config file, `[app] shortcut`.
             if let wire = message["shortcut"] as? JSONObject {

@@ -127,6 +127,12 @@ enum Command {
         #[command(subcommand)]
         command: RecordCommand,
     },
+    /// Look for a newer release of ClawDive, or install it. Nothing is
+    /// asked of anyone until you run this, or switch it on in the app.
+    Update {
+        #[command(subcommand)]
+        command: UpdateCommand,
+    },
     /// Saved tasks: tasks kept as a name and steps, to be carried out
     /// again. Made from a recording of you doing the task, or written by
     /// hand.
@@ -508,6 +514,31 @@ enum ServiceCommand {
     Restart,
     /// Show whether the server runs, and the end of its log.
     Status,
+}
+
+#[derive(Subcommand)]
+enum UpdateCommand {
+    /// Ask GitHub for the latest release and say whether it is newer than
+    /// this copy.
+    Check {
+        /// Print the finding as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download the latest release's app, check it, and put it in place
+    /// of the app at this path. The app in use is kept beside it.
+    Install {
+        /// The app to replace, such as /Applications/ClawDive.app.
+        #[arg(long, value_name = "PATH")]
+        app: PathBuf,
+        /// Install it even if it is signed differently from the app in
+        /// use, which means granting the app its permissions again.
+        #[arg(long)]
+        accept_new_signature: bool,
+        /// Print the outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1304,6 +1335,83 @@ fn command_transcribe(file: &std::path::Path, settings: &Settings) -> Result<Exi
     let name = file.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     println!("{}", clawdive::voice::transcribe(&config, &audio, name)?);
     Ok(ExitCode::SUCCESS)
+}
+
+fn command_update(command: &UpdateCommand) -> Result<ExitCode> {
+    use clawdive::update;
+    let current = env!("CLAWDIVE_VERSION");
+    let client = update::client()?;
+    match command {
+        UpdateCommand::Check { json } => {
+            let found = match update::check(&client, current) {
+                Ok(found) => found,
+                Err(error) if *json => {
+                    println!("{}", serde_json::json!({"current": current, "error": format!("{error:#}")}));
+                    return Ok(ExitCode::from(1));
+                }
+                Err(error) => return Err(error),
+            };
+            if *json {
+                println!("{}", found.described());
+            } else if found.newer {
+                println!("ClawDive {} is available; this is {}.", found.release.version, found.current);
+                println!("{}", found.release.page);
+                if let Some(why) = found.not_installable() {
+                    println!("It cannot be installed from here: {why}.");
+                }
+            } else {
+                println!(
+                    "This is ClawDive {}. The latest release is {}: there is nothing newer.",
+                    found.current, found.release.version
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        UpdateCommand::Install { app, accept_new_signature, json } => {
+            let outcome = update::check(&client, current)
+                .map_err(update::NotInstalled::Failed)
+                .and_then(|found| update::install(&client, &found, app, *accept_new_signature));
+            match outcome {
+                Ok(installed) => {
+                    if *json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "installed": installed.version,
+                                "previous": installed.previous.display().to_string(),
+                                "keeps_permissions": installed.keeps_permissions,
+                            })
+                        );
+                    } else {
+                        println!("ClawDive {} is in place at {}.", installed.version, app.display());
+                        println!("The app that was there is kept as {}.", installed.previous.display());
+                        if !installed.keeps_permissions {
+                            println!(
+                                "It is signed differently from the one before: grant Screen Recording and \
+                                 Accessibility again when it asks."
+                            );
+                        }
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error) => {
+                    let differently = matches!(error, update::NotInstalled::SignedDifferently { .. });
+                    if *json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"error": error.to_string(), "signed_differently": differently})
+                        );
+                    } else {
+                        eprintln!("error: {error}");
+                        if differently {
+                            eprintln!("To install it anyway, add --accept-new-signature.");
+                        }
+                    }
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
+    }
 }
 
 fn command_record(command: &RecordCommand) -> Result<ExitCode> {
@@ -2535,6 +2643,7 @@ fn main() -> ExitCode {
         }
         Command::Approval { command } => command_approval(command),
         Command::Record { command } => command_record(command),
+        Command::Update { command } => command_update(command),
         Command::Task { command } => command_task(command),
         Command::Credential { command } => command_credential(command),
         Command::Sites { command } => command_sites(command),

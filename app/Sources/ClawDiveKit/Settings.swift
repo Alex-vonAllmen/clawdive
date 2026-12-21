@@ -161,6 +161,9 @@ public struct SettingsSnapshot: Equatable {
     public var commanderModel = ""
 
     public var shortcut = "ctrl+alt+c"
+    /// Whether the app looks for a newer release by itself: "off",
+    /// "check" or "install".
+    public var updates = "off"
     /// How far one task may go: steps, and dollars (0 for no limit).
     public var maxSteps = 40
     public var maxCost = 0.0
@@ -260,6 +263,7 @@ public struct SettingsSnapshot: Equatable {
         }
 
         shortcut = text(section("app"), "shortcut", shortcut)
+        updates = text(section("app"), "updates", updates)
         let agent = section("agent")
         confirm = text(agent, "confirm", confirm)
         maxSteps = (agent["max_steps"] as? NSNumber)?.intValue ?? maxSteps
@@ -340,6 +344,7 @@ public struct SettingsSnapshot: Equatable {
         if downloadAsks != old.downloadAsks { set["builtins.download_asks"] = downloadAsks }
         if builtinAppleScript != old.builtinAppleScript { set["builtins.applescript"] = builtinAppleScript }
         if shortcut != old.shortcut { set["app.shortcut"] = shortcut }
+        if updates != old.updates { set["app.updates"] = updates }
         if confirm != old.confirm { set["agent.confirm"] = confirm }
         if maxSteps != old.maxSteps { set["agent.max_steps"] = max(maxSteps, 1) }
         if maxCost != old.maxCost { set["agent.max_cost"] = max(maxCost, 0) }

@@ -4379,3 +4379,226 @@ fn binary_runs_a_scheduled_task_when_it_is_due_and_only_once() {
     assert!(!task(&["schedule", "Morning report", "--at", "25:00"]).status().unwrap().success());
     assert!(!task(&["schedule", "No such task", "--at", "08:00"]).status().unwrap().success());
 }
+
+// --- Updates: looking for a newer release, and installing it -------------------
+
+/// A stand-in for the project's releases: `/latest` describes release
+/// `version`, whose files are `app` and a list of checksums that names
+/// `sum` for it. Returns the address and the paths that were asked for.
+fn serve_release(version: &str, app: Vec<u8>, sum: String) -> (String, mpsc::Receiver<String>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("binding a local port");
+    let address = format!("http://{}", server.server_addr().to_ip().expect("an IP address"));
+    let (sender, asked) = mpsc::channel();
+    let described = json!({
+        "tag_name": format!("v{version}"),
+        "html_url": format!("{address}/releases/v{version}"),
+        "published_at": "2027-01-10T09:00:00Z",
+        "body": "Faster, and it remembers more.",
+        "assets": [
+            {"name": "ClawDive-macos.zip", "browser_download_url": format!("{address}/files/ClawDive-macos.zip")},
+            {"name": "SHA256SUMS", "browser_download_url": format!("{address}/files/SHA256SUMS")},
+        ],
+    })
+    .to_string();
+    thread::spawn(move || {
+        while let Ok(Some(request)) = server.recv_timeout(Duration::from_secs(20)) {
+            let path = request.url().to_string();
+            let _ = sender.send(path.clone());
+            let response = match path.as_str() {
+                "/latest" => tiny_http::Response::from_data(described.clone().into_bytes()),
+                "/files/ClawDive-macos.zip" => tiny_http::Response::from_data(app.clone()),
+                "/files/SHA256SUMS" => {
+                    tiny_http::Response::from_data(format!("{sum}  ClawDive-macos.zip\n").into_bytes())
+                }
+                _ => tiny_http::Response::from_data(Vec::new()).with_status_code(404),
+            };
+            let _ = request.respond(response);
+        }
+    });
+    (address, asked)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn update_check_asks_for_the_latest_release_and_says_whether_it_is_newer() {
+    // A later release than this copy.
+    let (address, asked) = serve_release("99.1.0", b"zip".to_vec(), sha256_hex(b"zip"));
+    let output = clawdive()
+        .env("CLAWDIVE_UPDATE_URL", format!("{address}/latest"))
+        .args(["update", "check", "--json"])
+        .output()
+        .unwrap();
+    let found: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{found}");
+    assert_eq!((found["latest"].as_str(), found["newer"].as_bool()), (Some("99.1.0"), Some(true)));
+    assert!(found["current"].as_str().unwrap().starts_with(env!("CARGO_PKG_VERSION")));
+    assert_eq!(found["notes"], "Faster, and it remembers more.");
+    assert_eq!(found["installable"], cfg!(target_os = "macos"));
+    // One request, for the description of the release, and nothing else.
+    assert_eq!(asked.try_iter().collect::<Vec<_>>(), vec!["/latest"]);
+
+    // For a person.
+    let output = clawdive()
+        .env("CLAWDIVE_UPDATE_URL", format!("{address}/latest"))
+        .args(["update", "check"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("ClawDive 99.1.0 is available; this is "), "{said}");
+
+    // An older release: nothing newer.
+    let (address, _asked) = serve_release("0.0.1", Vec::new(), String::new());
+    let output = clawdive()
+        .env("CLAWDIVE_UPDATE_URL", format!("{address}/latest"))
+        .args(["update", "check"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("The latest release is 0.0.1: there is nothing newer."), "{said}");
+
+    // Nobody there: an error, and as JSON one the app can show.
+    let output = clawdive()
+        .env("CLAWDIVE_UPDATE_URL", "http://127.0.0.1:9/latest")
+        .args(["update", "check", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let found: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(found["error"].as_str().unwrap().contains("could not be looked up"), "{found}");
+}
+
+/// A folder with a stand-in `ClawDive.app` in it whose engine says it is
+/// `version`, and the same app as a zip, made the way a release's is.
+#[cfg(unix)]
+fn zipped_app(folder: &std::path::Path, version: &str) -> Option<Vec<u8>> {
+    use std::os::unix::fs::PermissionsExt;
+    let app = folder.join("ClawDive.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    let engine = app.join("Contents/MacOS/clawdive-engine");
+    std::fs::write(&engine, format!("#!/bin/sh\necho \"clawdive {version} (abc123def)\"\n")).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let zip = folder.join("app.zip");
+    let made = if cfg!(target_os = "macos") {
+        Command::new("/usr/bin/ditto").args(["-c", "-k", "--keepParent"]).arg(&app).arg(&zip).status()
+    } else {
+        Command::new("zip").current_dir(folder).args(["-q", "-r", "app.zip", "ClawDive.app"]).status()
+    };
+    // A machine without the tool to make the archive cannot run this test.
+    made.ok().filter(|status| status.success())?;
+    Some(std::fs::read(zip).unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn update_install_checks_the_download_and_asks_before_a_differently_signed_app_takes_the_place() {
+    let made = tempfile::tempdir().unwrap();
+    let Some(zip) = zipped_app(made.path(), "99.1.0") else { return };
+    // The app in use: a folder that looks like one, with a mark to tell it by.
+    let home = tempfile::tempdir().unwrap();
+    let installed = home.path().join("ClawDive.app");
+    std::fs::create_dir_all(installed.join("Contents/MacOS")).unwrap();
+    std::fs::write(installed.join("Contents/MacOS/mark"), "the old one").unwrap();
+    let install = |address: &str, extra: &[&str]| {
+        let output = clawdive()
+            .env("CLAWDIVE_UPDATE_URL", format!("{address}/latest"))
+            .args(["update", "install", "--json", "--app", installed.to_str().unwrap()])
+            .args(extra)
+            .output()
+            .unwrap();
+        let told: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+        (output.status.success(), told)
+    };
+    let old_is_there = || installed.join("Contents/MacOS/mark").exists();
+    // Installing is for macOS; elsewhere it is refused before anything is fetched.
+    if !cfg!(target_os = "macos") {
+        let (address, asked) = serve_release("99.1.0", zip, String::new());
+        let (ok, told) = install(&address, &[]);
+        assert!(!ok && told["error"].as_str().unwrap().contains("the app is for macOS"), "{told}");
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), vec!["/latest"]);
+        assert!(old_is_there());
+        return;
+    }
+
+    // A download that does not match the release's checksum is not installed.
+    let (address, _asked) = serve_release("99.1.0", zip.clone(), "0".repeat(64));
+    let (ok, told) = install(&address, &[]);
+    assert!(
+        !ok && told["error"].as_str().unwrap().contains("does not match the release's checksum"),
+        "{told}"
+    );
+    assert!(old_is_there());
+
+    // An app that says it is another version than the release names.
+    let (address, _asked) = serve_release("99.2.0", zip.clone(), sha256_hex(&zip));
+    let (ok, told) = install(&address, &[]);
+    assert!(!ok && told["error"].as_str().unwrap().contains("the release says 99.2.0"), "{told}");
+    assert!(old_is_there());
+
+    // The right app, signed with no identity: not installed unasked.
+    let (address, _asked) = serve_release("99.1.0", zip.clone(), sha256_hex(&zip));
+    let (ok, told) = install(&address, &[]);
+    assert!(!ok, "{told}");
+    assert_eq!(told["signed_differently"], true);
+    assert!(told["error"].as_str().unwrap().contains("both have to be granted again"), "{told}");
+    assert!(old_is_there());
+
+    // With the user's word for it, the new app takes the place and the old
+    // one is kept beside it.
+    let (address, _asked) = serve_release("99.1.0", zip.clone(), sha256_hex(&zip));
+    let (ok, told) = install(&address, &["--accept-new-signature"]);
+    assert!(ok, "{told}");
+    assert_eq!(
+        (told["installed"].as_str(), told["keeps_permissions"].as_bool()),
+        (Some("99.1.0"), Some(false))
+    );
+    assert!(!old_is_there() && installed.join("Contents/MacOS/clawdive-engine").exists());
+    let previous = home.path().join("ClawDive.previous.app");
+    assert_eq!(told["previous"], previous.to_str().unwrap());
+    assert_eq!(std::fs::read_to_string(previous.join("Contents/MacOS/mark")).unwrap(), "the old one");
+    // Nothing of the download is left lying beside the app.
+    let left: Vec<String> = std::fs::read_dir(home.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_release_is_downloaded_checked_and_unpacked() {
+    use clawdive::update;
+    let made = tempfile::tempdir().unwrap();
+    let Some(zip) = zipped_app(made.path(), "99.1.0") else { return };
+    let (address, asked) = serve_release("99.1.0", zip.clone(), sha256_hex(&zip));
+    let client = update::client().unwrap();
+    let described: Value =
+        serde_json::from_str(&client.get_text(&format!("{address}/latest"), &[]).unwrap()).unwrap();
+    let release = update::release(&described, &format!("{address}/latest")).unwrap();
+    assert_eq!(release.version, "99.1.0");
+    let work = tempfile::tempdir().unwrap();
+    let archive = update::fetch(&client, &release, work.path()).unwrap();
+    assert_eq!(std::fs::read(&archive).unwrap(), zip);
+    let app = update::unpack(&archive, work.path()).unwrap();
+    let engine = app.join("Contents/MacOS/clawdive-engine");
+    let says = Command::new(&engine).arg("--version").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&says.stdout).trim(), "clawdive 99.1.0 (abc123def)");
+    assert_eq!(
+        asked.try_iter().collect::<Vec<_>>(),
+        vec!["/latest", "/files/SHA256SUMS", "/files/ClawDive-macos.zip"]
+    );
+
+    // A checksum that does not fit: the download is thrown away.
+    let (address, _asked) = serve_release("99.1.0", zip, "f".repeat(64));
+    let described: Value =
+        serde_json::from_str(&client.get_text(&format!("{address}/latest"), &[]).unwrap()).unwrap();
+    let release = update::release(&described, &format!("{address}/latest")).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let error = update::fetch(&client, &release, work.path()).unwrap_err().to_string();
+    assert!(error.contains("does not match the release's checksum"), "{error}");
+    assert!(!work.path().join(update::APP_FILE).exists());
+}

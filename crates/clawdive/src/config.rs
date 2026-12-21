@@ -422,11 +422,32 @@ pub struct AppConfig {
     /// The shortcut that opens the task window listening, for a task that
     /// is spoken instead of typed. Empty for none.
     pub voice_shortcut: String,
+    /// Whether the app looks for a newer release by itself.
+    pub updates: Updates,
+}
+
+/// Whether the app looks for a newer release by itself, and what it does
+/// when it finds one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Updates {
+    /// It does not look. Nothing is asked of GitHub unless the user
+    /// chooses Check for Updates.
+    Off,
+    /// It looks once a day and says when there is a newer release.
+    Check,
+    /// It looks once a day and installs a newer release when the app is
+    /// idle, where macOS keeps the app's permissions across the update.
+    Install,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        AppConfig { shortcut: "ctrl+alt+c".into(), voice_shortcut: "ctrl+alt+v".into() }
+        AppConfig {
+            shortcut: "ctrl+alt+c".into(),
+            voice_shortcut: "ctrl+alt+v".into(),
+            updates: Updates::Off,
+        }
     }
 }
 
@@ -1348,6 +1369,12 @@ shortcut = "ctrl+alt+c"
 # The same window, opened listening: say the task instead of typing it, look
 # at what was understood, press Return. "" for none.
 voice_shortcut = "ctrl+alt+v"
+# Whether the app looks for a newer release by itself. "off": it does not;
+# nothing is asked of GitHub unless you choose Check for Updates in the menu.
+# "check": it looks once a day and tells you. "install": it also installs
+# the newer release once it is idle, where macOS keeps the app's permissions
+# across the update, and tells you otherwise.
+updates = "off"
 
 # Dictating a task in the Mac app. "apple" uses macOS's own speech
 # recognition. With on_device_only it is done on this Mac or not at all:

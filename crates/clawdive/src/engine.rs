@@ -738,6 +738,15 @@ pub fn serve(
         "type": "ready",
         "protocol": PROTOCOL_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
+        // The version with the commit it was built from, for the host to
+        // show, and whether the host is to look for a newer release by
+        // itself: "off", "check" or "install".
+        "build": env!("CLAWDIVE_VERSION"),
+        "updates": match config.app.updates {
+            crate::config::Updates::Off => "off",
+            crate::config::Updates::Check => "check",
+            crate::config::Updates::Install => "install",
+        },
         "model": model.describe(),
         "max_steps": config.agent.max_steps,
         // The shortcut the user chose for the host's task window, in the

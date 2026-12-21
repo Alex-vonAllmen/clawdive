@@ -1231,3 +1231,74 @@ final class WindowOutlineTests: XCTestCase {
         _ = WindowOutline.inFront()
     }
 }
+
+final class UpdateTests: XCTestCase {
+    func testWhatTheEngineFoundIsRead() {
+        let found = UpdateFinding(output: """
+            {"current":"0.2.0 (fc8bfad71)","latest":"0.3.0","newer":true,"page":"https://github.com/x/y/releases/tag/v0.3.0",
+             "published":"2027-01-10T09:00:00Z","notes":"Faster.","installable":false,"not_installable":"the release has no app in it"}
+            """)
+        XCTAssertEqual(found?.current, "0.2.0 (fc8bfad71)")
+        XCTAssertEqual(found?.latest, "0.3.0")
+        XCTAssertEqual(found?.newer, true)
+        XCTAssertEqual(found?.notes, "Faster.")
+        XCTAssertEqual(found?.installable, false)
+        XCTAssertEqual(found?.notInstallable, "the release has no app in it")
+
+        // Nothing newer, and nothing to say about installing.
+        let same = UpdateFinding(output: #"{"current":"0.3.0","latest":"0.3.0","newer":false,"not_installable":null}"#)
+        XCTAssertEqual(same?.newer, false)
+        XCTAssertEqual(same?.notInstallable, "")
+
+        // A look that failed says why, and is not a finding.
+        let failed = #"{"current":"0.2.0","error":"the latest release could not be looked up: timed out"}"#
+        XCTAssertNil(UpdateFinding(output: failed))
+        XCTAssertEqual(UpdateFinding.problem(output: failed), "the latest release could not be looked up: timed out")
+        XCTAssertNil(UpdateFinding(output: "not json"))
+        XCTAssertNil(UpdateFinding.problem(output: ""))
+    }
+
+    func testHowAnInstallationEndedIsRead() {
+        let done = UpdateOutcome(output: #"{"installed":"0.3.0","previous":"/Applications/ClawDive.previous.app","keeps_permissions":true}"#)
+        XCTAssertEqual(done?.installed, "0.3.0")
+        XCTAssertEqual(done?.keepsPermissions, true)
+        XCTAssertNil(done?.error)
+
+        let held = UpdateOutcome(output: #"{"error":"the update is not signed with an identity","signed_differently":true}"#)
+        XCTAssertNil(held?.installed)
+        XCTAssertEqual(held?.signedDifferently, true)
+        XCTAssertEqual(held?.error, "the update is not signed with an identity")
+
+        XCTAssertNil(UpdateOutcome(output: "{}"))
+        XCTAssertNil(UpdateOutcome(output: ""))
+    }
+
+    func testALookIsDueOnceADay() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertTrue(UpdateSchedule.isDue(last: nil, now: now))
+        XCTAssertFalse(UpdateSchedule.isDue(last: now.addingTimeInterval(-3600), now: now))
+        XCTAssertTrue(UpdateSchedule.isDue(last: now.addingTimeInterval(-24 * 3600), now: now))
+        // A clock that was set back does not put the next look off for ever.
+        XCTAssertTrue(UpdateSchedule.isDue(last: now.addingTimeInterval(3600), now: now))
+    }
+
+    func testTheAppToReplaceIsNamedAndADifferentSignatureIsAcceptedOnlyWhenSaid() {
+        XCTAssertEqual(
+            UpdateSchedule.installArguments(app: "/Applications/ClawDive.app", acceptNewSignature: false),
+            ["update", "install", "--json", "--app", "/Applications/ClawDive.app"])
+        XCTAssertEqual(
+            UpdateSchedule.installArguments(app: "/A B/ClawDive.app", acceptNewSignature: true).last,
+            "--accept-new-signature")
+    }
+
+    func testTheSettingTravelsWithTheSnapshot() throws {
+        let saved = SettingsSnapshot()
+        XCTAssertEqual(saved.updates, "off")
+        var draft = saved
+        draft.updates = "check"
+        let arguments = try XCTUnwrap(draft.arguments(changingFrom: saved))
+        let index = try XCTUnwrap(arguments.firstIndex(of: "--json"))
+        let set = try XCTUnwrap(Wire.decode(arguments[index + 1]))
+        XCTAssertEqual(set["app.updates"] as? String, "check")
+    }
+}

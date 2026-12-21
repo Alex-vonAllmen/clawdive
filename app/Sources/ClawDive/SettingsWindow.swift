@@ -49,6 +49,12 @@ final class SettingsModel: ObservableObject {
     /// Why the last key press could not be a shortcut, if it could not.
     @Published var shortcutNote = ""
     private var shortcutMonitor: Any?
+    /// The version of the app in use, as the engine reports it.
+    @Published var version = ""
+    /// What the last look for a newer release found, in a line.
+    @Published var updateNote = ""
+    /// Called when the user asks to look for a newer release now.
+    var onCheckForUpdates: (() -> Void)?
 
     /// Called after a successful save, so that the app can restart the
     /// engine with the new settings.
@@ -529,6 +535,25 @@ struct SettingsView: View {
                         + "Escape leaves it as it is."
                     : model.shortcutNote)
             }
+            Section("Version and updates") {
+                LabeledContent("This is ClawDive") {
+                    Text(model.version.isEmpty ? "version unknown" : model.version)
+                        .textSelection(.enabled)
+                }
+                Picker("Look for a newer version", selection: $model.draft.updates) {
+                    Text("Only when I ask").tag("off")
+                    Text("Once a day, and tell me").tag("check")
+                    Text("Once a day, and install it").tag("install")
+                }
+                Button("Check for Updates Now") { model.onCheckForUpdates?() }
+                if !model.updateNote.isEmpty {
+                    hint(model.updateNote)
+                }
+                hint("Looking means one request to GitHub for ClawDive's latest release. Nothing is asked of "
+                    + "anyone while this is set to \"Only when I ask\". An update is installed by itself only if "
+                    + "it is signed by the same identity as this app, so that macOS keeps its permissions; "
+                    + "otherwise you are told and can install it from the menu.")
+            }
             Section("Saying a task instead of typing it") {
                 TextField("Language", text: $model.draft.voiceLanguage, prompt: Text("the Mac's own, or de-CH, en-GB…"))
                 if model.draft.voiceEngine == "apple" {
@@ -741,6 +766,37 @@ struct SettingsView: View {
         TextEditor(text: model.listBinding(setting)).font(.system(.body, design: .monospaced))
     }
 
+    /// The forms a line of the lists of sites can take, each with what it
+    /// covers.
+    private static let siteExamples: [(entry: String, covers: String)] = [
+        ("wikipedia.org", "the site and all of its subdomains, such as en.wikipedia.org"),
+        ("en.wikipedia.org", "that subdomain and what is under it, not de.wikipedia.org"),
+        ("github.com/rust-lang", "only addresses on github.com that begin with /rust-lang"),
+        ("https://docs.rs/serde", "a whole address works too: its site and path are what count"),
+        ("*", "every site. Under \"Never used\" it leaves only the first list"),
+    ]
+
+    private var siteExamples: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("What a line can be").font(.caption).foregroundStyle(.secondary)
+            ForEach(0..<Self.siteExamples.count, id: \.self) { index in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(Self.siteExamples[index].entry)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(width: 160, alignment: .leading)
+                    Text(Self.siteExamples[index].covers)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Text("A * stands for every site only when it is alone on its line. *.example.com is read as "
+                + "example.com, which covers its subdomains already; a * anywhere else is not accepted.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var lists: some View {
         Form {
             Section("Web sites") {
@@ -751,11 +807,13 @@ struct SettingsView: View {
                 LabeledContent("Never used") {
                     listEditor("sites.block").frame(height: 54)
                 }
-                hint("One site per line. A site stands for its subdomains too, and may go on with the start of a "
-                    + "path: wikipedia.org, github.com/rust-lang. Where both lists match, the more specific entry "
-                    + "decides. This covers the fetch and download tools, addresses ClawDive types, and the page "
-                    + "a browser shows: on a blocked page ClawDive does nothing, and the page is blanked in the "
-                    + "screenshot. A prompt about a site has a button that puts it on the first list.")
+                siteExamples
+                hint("One site per line. Where both lists match, the more specific entry decides: with "
+                    + "github.com under \"Never used\" and github.com/rust-lang under \"Used without asking\", "
+                    + "only that part of GitHub is used. The lists cover the fetch and download tools, addresses "
+                    + "ClawDive types, and the page a browser shows: on a blocked page ClawDive does nothing, and "
+                    + "the page is blanked in the screenshot. A prompt about a site has a button that puts it on "
+                    + "the first list.")
             }
             Section("Apps") {
                 unlistedPicker("An app that is on none of the lists", selection: $model.draft.appsUnlisted)

@@ -565,5 +565,6 @@ Not started, and not next. The engine, the gate, the model adapters, the MCP ser
 ### Housekeeping
 
 - The repository's description on GitHub is not set.
+- Updates from within the app are built (`[app] updates`, Check for Updates in the menu, `clawdive update`): a look at GitHub's latest release on request or once a day, a download checked against the release's checksums, and an exchange of the app that keeps the old one. Not run on a real Mac. What it needs to be of real use is the next point: a release signed with a stable identity. Without one macOS wants the app's permissions granted again after every update, so ClawDive asks before installing and never installs one by itself. See [docs/updates.md](docs/updates.md).
 - Releases: v0.1.0 is published with the command-line program for both kinds of Mac, without the app. The app is merged since, and the version in the tree is 0.2.0: pushing the tag `v0.2.0` publishes a release with the app in it. Nothing is signed with an Apple Developer ID or notarized. A stable signing identity lets macOS keep the permissions across updates: with a self-made certificate, a rebuilt app on macOS 27 kept its Screen Recording and Accessibility grants, where an ad-hoc signed one lost them at every build.
 - The names `clawdive` and `clawdive-core` are free on crates.io but nothing is published there.
