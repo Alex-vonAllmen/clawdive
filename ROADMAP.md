@@ -84,7 +84,7 @@ Across these runs the first decision took 1.2 to 2.6 seconds with the small mode
 |---|---|---|
 | Commander | text only, fast | built; `[models.commander]`, else the main model |
 | Operator | vision | built; `[model]` |
-| Privacy check | runs on the Mac | layers 1 and 2 built without a model (app list, text shapes); the local model of layer 3 is not. See "Keeping sensitive data on the Mac" |
+| Privacy check | runs on the Mac | layers 1 and 2 built without a model (app list, text shapes); layer 3, a local model that reads for content, is built and not yet run on a real Mac. See "Keeping sensitive data on the Mac" |
 | Voice | speech to text for dictated tasks, and speech back if replies are spoken | speech to text built: macOS's own recognition, kept on the device, or a transcription model under `[models.voice]`. Spoken replies are not built |
 
 ### Built in since: fetch, download, applescript
@@ -102,7 +102,7 @@ Open on these:
 
 ### Still open
 
-- Secrets in command output are blanked by shape before the output goes to the model (keys and tokens, private keys, passwords as name and value, one-time codes, card numbers, and the user's own patterns). It does not understand content: a password in a sentence or a private message passes. Closing that gap needs the local model described under "Keeping sensitive data on the Mac", which for text is a far lighter job than for screenshots.
+- Secrets in command output are blanked by shape before the output goes to the model (keys and tokens, private keys, passwords as name and value, one-time codes, card numbers, and the user's own patterns). It does not understand content: a password in a sentence or a private message passes. The local guard model described under "Keeping sensitive data on the Mac" now reads a tool's output too, where the user has set one up.
 - The same blanking runs over text read in a screenshot, where the desktop can read it (the Mac app). See "Keeping sensitive data on the Mac".
 - The Mac app asks the tools question in its settings window, which opens by itself the first time tools are found. Like the rest of that window it has not been seen on a Mac.
 - How well a small model uses a tool it has only a usage summary for. In the live run it read the tool's help once and then guessed a subcommand that was not in the summary.
@@ -266,10 +266,11 @@ Not worth taking: the sandbox and the virtual machines, which solve a problem Cl
 
 If any layer fails or times out, the screenshot is not sent.
 
-**Status: layers 1 and 2 are built, and both have been seen working in the Mac app. Layer 1: the windows of a password manager were left out and the user was told. Layer 2: a line holding a token was blacked out before the screenshot left. Its first try failed, because the first read of text by a newly installed app takes about 45 seconds on the test Mac and the engine waited 10; the app now makes that read as it starts. Layer 3 is not built.**
+**Status: layers 1 and 2 are built, and both have been seen working in the Mac app. Layer 1: the windows of a password manager were left out and the user was told. Layer 2: a line holding a token was blacked out before the screenshot left. Its first try failed, because the first read of text by a newly installed app takes about 45 seconds on the test Mac and the engine waited 10; the app now makes that read as it starts. Layer 3 is built and has not run on a real Mac.**
 
 - Layer 1. `private_apps` under `[privacy]`, password managers by default. The engine gets the list of windows from the desktop and blacks out the private ones in the image before it is prepared for the model; the Mac app also leaves them out of the capture itself. The agent refuses to click into such a window, to type while such an app is in front, and to open one. A desktop that cannot list its windows gets no screenshot sent.
 - Layer 2. `redact_screen`. The Mac app reads the text in its last capture with the Vision framework and the engine blacks out each line that matches one of the secret shapes used for command output. A desktop that says it can read but fails gets no screenshot sent. The command line cannot read text in an image and sends it unread, which `clawdive doctor` says.
+- Layer 3. `[models.guard]` names a model on the Mac, and `[privacy.guard]` says how it is used. It reads the text of a screenshot split by the app whose window each line is in, the outline of the front window, and what a tool printed, before any of it goes to a model elsewhere. What it calls private is put to the user through the usual approval channels, or held back unasked; a no makes that app private for the rest of the task, so the task goes on in the others. Only new lines are read, and a source the user decided about is not read again. What the guard could not read is not cleared. `clawdive doctor` tries the guard on made-up text. Three small open-weights models got eighteen made-up cases right when run on a hosted service as stand-ins; see [docs/privacy-check.md](docs/privacy-check.md).
 - The model is told what the black rectangles are, and the user sees a line saying what was kept back.
 
 **Open questions.**
@@ -282,7 +283,10 @@ If any layer fails or times out, the screenshot is not sent.
 - **Speed.** Layer 3 adds a local model call to a step. It should run only when the screen shows something new, and its verdict should be remembered per app and window.
 - **The model still has to see enough to work.** Blacking out a region is compatible with that; a task inside an excluded app is not, and needs a local model for the whole task.
 - **Where it lives.** Capture and text recognition are in the Swift app. The rule that no image reaches a model adapter without having passed the gate belongs in the Rust engine, enforced by a type as the approval gate is, so that it can be checked.
-- The one local model tried so far could not have its reasoning turned off and took far too long per call (see Local models). Layer 3 depends on solving that.
+- The one local model tried so far could not have its reasoning turned off and took far too long per call (see Local models). Layer 3 needs a model that answers at once: in its trial, two of five models took 10 and 25 seconds a case on a hosted service.
+- Layer 3 on a real Mac: how a real screen's text splits by window, how long a real local model takes per reading, and how often it asks about things that are not private. None of it is measured.
+- Layer 3 is set in the config file only; the app's settings window does not have it. The pictures of a recording are not read by it.
+- Layer 3 remembers a verdict per app for the task, not per window, and re-reads an app once 40 characters are new. Whether that is too often or too seldom needs real use.
 
 ### Approval away from the screen
 

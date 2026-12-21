@@ -256,6 +256,13 @@ pub fn origin(url: &str) -> Option<&str> {
     (end > after_scheme).then(|| &url[..end])
 }
 
+/// Whether the server at `url` is this machine itself: `localhost` or a
+/// loopback address. What is sent there does not leave the machine, as far
+/// as the address can tell; a program listening there may pass it on.
+pub fn on_this_machine(url: &str) -> bool {
+    host(url).is_some_and(|host| bypasses_proxy(host, ""))
+}
+
 /// The host of a URL, without scheme, port or path.
 pub fn host(url: &str) -> Option<&str> {
     let origin = origin(url)?;

@@ -2311,6 +2311,44 @@ fn command_doctor(settings: &Settings) -> Result<ExitCode> {
         );
     }
 
+    // The guard model, where there is one: tried on made-up text, so that
+    // a model too small for the job shows here and not in a task.
+    if let Some((config, guard)) = config.as_ref().and_then(|c| Some((c, c.models.guard.as_ref()?))) {
+        if !config.privacy.guard.enabled {
+            println!("note  privacy check: [models.guard] is set, but enabled = false under [privacy.guard]");
+        } else {
+            use clawdive::privacycheck::{try_out, Reader};
+            check(
+                "privacy check",
+                llm::build(guard).and_then(|model| {
+                    try_out(Reader::Own(model), &config.privacy.guard).map_err(|error| anyhow::anyhow!(error))
+                }),
+            );
+            // From a desktop that cannot read the text in a screenshot,
+            // the guard has nothing to read, and nothing is sent unread.
+            let reads_screen = config.privacy.guard.checks.contains(&clawdive::config::GuardCheck::Screen);
+            let can_read = open_desktop(Typing::Keys)
+                .and_then(|mut desktop| {
+                    desktop.capture()?;
+                    desktop.read_text()
+                })
+                .is_ok_and(|lines| lines.is_some());
+            if reads_screen && !can_read {
+                println!(
+                    "note  privacy check: this desktop cannot read the text in a screenshot, so from here no \
+                     screenshot is sent to a model elsewhere while the check covers the screen; the Mac app \
+                     can read it"
+                );
+            }
+            if !config.privacy.guard.always && clawdive::llm::http::on_this_machine(&config.model.base_url) {
+                println!(
+                    "note  privacy check: the main model is on this Mac, so screenshots are not checked; \
+                     always = true under [privacy.guard] checks them all the same"
+                );
+            }
+        }
+    }
+
     if let Some(config) = config.as_ref() {
         let tools = clawdive::commands::ToolBox::from_config(&config.tools);
         use clawdive::commands::CommandRunner;

@@ -50,6 +50,9 @@ pub struct Guarded {
     /// The site of the web page in the front window, if the user's lists
     /// keep the agent off it. Its window is part of `blank`.
     pub page: Option<String>,
+    /// How many lines of text outside any app's window the privacy check
+    /// kept back: a notification, a name on the desktop. Part of `blank`.
+    pub withheld: usize,
 }
 
 /// The parts of `area` that `cover` leaves visible: up to four rectangles.
@@ -90,6 +93,14 @@ impl ScreenGuard {
     /// is read on the screen.
     pub fn also_blank(&mut self, password: &crate::credentials::Secret) {
         self.filled.also_blank(password);
+    }
+
+    /// Treats `app` as private from now on: the privacy check found
+    /// something private in it, and it was not let through.
+    pub fn also_private(&mut self, app: &str) {
+        if !self.is_private(app) {
+            self.private_apps.push(app.to_string());
+        }
     }
 
     /// The apps whose windows must not be in a screenshot.
@@ -204,6 +215,11 @@ impl Guarded {
         for (label, count) in &self.secrets {
             parts.push(if *count == 1 { format!("1 {label}") } else { format!("{count} × {label}") });
         }
+        match self.withheld {
+            0 => {}
+            1 => parts.push("1 line the privacy check kept back".to_string()),
+            lines => parts.push(format!("{lines} lines the privacy check kept back")),
+        }
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
@@ -227,6 +243,9 @@ impl Guarded {
         }
         if !self.secrets.is_empty() {
             parts.push("text that looks like a password, key or other secret".to_string());
+        }
+        if self.withheld > 0 {
+            parts.push("text that a privacy check on the user's Mac kept back".to_string());
         }
         (!parts.is_empty()).then(|| {
             format!(

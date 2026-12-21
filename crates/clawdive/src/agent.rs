@@ -6,11 +6,12 @@
 use crate::commands::CommandRunner;
 use crate::config::{Config, Settle, ToolMode, UserInput};
 use crate::credentials::{Credential, Secret, Vault};
-use crate::desktop::{prepare_look, Area, Desktop, Frame, Shot, Window};
+use crate::desktop::{prepare_look, Area, Desktop, Frame, Shot, TextLine, Window};
 use crate::lists::{is_browser, Lists, Ruling};
 use crate::llm::pricing::{CallUsage, Totals};
 use crate::llm::{images_to_skip, AssistantTurn, Model, Part, Request, ToolResult, Turn};
 use crate::outline::Outline;
+use crate::privacycheck::{Kind as Reads, PrivacyCheck, Reader, Section};
 use crate::prompt;
 use crate::saved::SavedTask;
 use crate::screenguard::{Guarded, ScreenGuard};
@@ -99,6 +100,9 @@ pub struct Timings {
     /// The first reply of the command-line stage: how long it took to learn
     /// whether the task needs the screen. Part of `model`.
     pub decision: Duration,
+    /// The privacy check: a model on this machine reading what is about to
+    /// be sent. Not part of `model`.
+    pub check: Duration,
 }
 
 fn seconds(duration: Duration) -> String {
@@ -129,6 +133,9 @@ impl Timings {
         parts.push(format!("screenshots {}", seconds(self.capture)));
         parts.push(format!("actions {}", seconds(self.action)));
         parts.push(format!("pauses {}", seconds(self.settle)));
+        if !self.check.is_zero() {
+            parts.push(format!("privacy check {}", seconds(self.check)));
+        }
         if !self.user.is_zero() {
             parts.push(format!("waiting for you {}", seconds(self.user)));
         }
@@ -197,6 +204,48 @@ pub struct Agent<'a> {
     /// Whether the user has been told that the desktop cannot say which
     /// app an action goes to.
     told_no_apps: bool,
+    /// A model on this machine that reads what is about to be sent to a
+    /// model elsewhere. `None` without `[models.guard]`.
+    check: Option<PrivacyCheck<'a>>,
+    /// Set when the user was asked whether something may be sent: they
+    /// used the mouse to answer, which is not taking the Mac over.
+    asked_meanwhile: bool,
+}
+
+/// Text on the screen that is in no app's window, as a source for the
+/// privacy check.
+const BESIDE_WINDOWS: &str = "the desktop";
+/// All text on the screen, where the desktop cannot say which window a
+/// line is in.
+const WHOLE_SCREEN: &str = "the screen";
+
+/// The app whose window shows `line`: the frontmost window around the
+/// line's middle. A window that is not an ordinary app window counts only
+/// if it is small, so that an overlay that spans the screen does not claim
+/// every line. `ordinary` says which of the two it was.
+fn owner_of<'w>(line: &TextLine, windows: &'w [Window], screen: Size) -> Option<(&'w str, bool)> {
+    let (x, y) = (line.area.x + i64::from(line.area.w) / 2, line.area.y + i64::from(line.area.h) / 2);
+    let half = u64::from(screen.w) * u64::from(screen.h) / 2;
+    windows
+        .iter()
+        .find(|window| {
+            let area = window.area;
+            x >= area.x
+                && x < area.right()
+                && y >= area.y
+                && y < area.bottom()
+                && (window.ordinary || u64::from(area.w) * u64::from(area.h) < half)
+        })
+        .map(|window| (window.app.as_str(), window.ordinary))
+}
+
+/// Whether a window with this owner shows notifications, which carry text
+/// from other apps.
+fn shows_notifications(owner: &str) -> bool {
+    matches!(
+        apps::plain(owner).as_str(),
+        "notification center" | "notification centre" | "notificationcenter" | "mitteilungszentrale"
+    )
 }
 
 /// How far the pointer has to be from where it was last known to be for
@@ -406,6 +455,15 @@ impl<'a> Agent<'a> {
         if ConfirmMode::from(config.agent.confirm) == ConfirmMode::Never {
             lists.nobody_is_asked();
         }
+        // A guard model that cannot be set up is not a reason to send
+        // unchecked: the check stays, and counts everything as not read.
+        let check = config.models.guard.as_ref().filter(|_| config.privacy.guard.enabled).map(|guard| {
+            let model = match crate::llm::build(guard) {
+                Ok(model) => Reader::Own(model),
+                Err(error) => Reader::Missing(format!("the guard model is not available: {error:#}")),
+            };
+            PrivacyCheck::new(model, &config.privacy.guard)
+        });
         Agent {
             model,
             desktop,
@@ -431,6 +489,93 @@ impl<'a> Agent<'a> {
             assigned: Vec::new(),
             filled: Vec::new(),
             told_no_apps: false,
+            check,
+            asked_meanwhile: false,
+        }
+    }
+
+    /// Has `model` read what is about to be sent, in place of the guard
+    /// model the configuration names.
+    pub fn with_privacy_check(mut self, model: &'a dyn Model) -> Agent<'a> {
+        self.check = Some(PrivacyCheck::new(Reader::Lent(model), &self.config.privacy.guard));
+        self
+    }
+
+    /// Whether what goes to the model of a stage leaves this machine: the
+    /// model for commands and outlines if `commander`, the main one
+    /// otherwise.
+    fn leaves_the_mac(&self, commander: bool) -> bool {
+        let to = match (commander, &self.config.models.commander) {
+            (true, Some(commander)) => commander,
+            _ => &self.config.model,
+        };
+        !crate::llm::http::on_this_machine(&to.base_url)
+    }
+
+    /// Whether the privacy check reads this kind of thing before it goes
+    /// to the model of a stage.
+    fn checks(&self, kind: Reads, commander: bool) -> bool {
+        self.check
+            .as_ref()
+            .is_some_and(|check| check.reads(kind) && (check.always() || self.leaves_the_mac(commander)))
+    }
+
+    /// Has the privacy check read `sections`, which are about to go to the
+    /// model `to`, and settles what it did not clear: the user is asked,
+    /// or it is kept here without a question, as the settings say. The
+    /// check remembers the outcome for each source; the caller looks it up.
+    ///
+    /// Nobody is asked where the user chose that, or where this run asks
+    /// nobody. What is not let through is kept here.
+    fn vet(&mut self, kind: Reads, sections: &[Section], to: &str) {
+        let Some(check) = self.check.as_mut() else { return };
+        let before = check.time;
+        let found = check.read(kind, sections);
+        self.timings.check += check.time.saturating_sub(before);
+        let unasked = check.holds_unasked() || self.confirm_mode() == ConfirmMode::Never;
+        for item in found {
+            let about = match kind {
+                Reads::Screen => format!("what {} shows on the screen", item.source),
+                Reads::Outline => format!("the contents of the {} window", item.source),
+                Reads::Command => format!("what {} printed", item.source),
+            };
+            let said = if item.unread {
+                format!("which the privacy check could not read ({})", item.why)
+            } else {
+                format!("which the privacy check calls private ({})", item.why)
+            };
+            let allowed = !unasked && {
+                let step = Step {
+                    action: Action::Send { what: format!("{about}, {said},"), to: to.to_string() },
+                    declared_consequential: false,
+                    note: None,
+                    lands_on: None,
+                    off_site: None,
+                    off_app: None,
+                };
+                let asked = Instant::now();
+                let answer = self.ui.confirm(&step, Reason::Private);
+                self.timings.user += asked.elapsed();
+                self.asked_meanwhile = true;
+                answer
+            };
+            let Some(check) = self.check.as_mut() else { return };
+            if allowed {
+                check.clear(&item.source);
+                self.ui.report(&Report::Info(format!("sent because you allowed it: {about}, {said}")));
+            } else {
+                check.hold(&item.source, &item.why);
+                self.ui.report(&Report::Info(format!("kept on this Mac: {about}, {said}")));
+            }
+            self.trace(&format!("privacy check\t{}\t{about}, {said}", if allowed { "sent" } else { "kept" }));
+        }
+    }
+
+    /// The model that works from outlines, for messages.
+    fn outline_model(&self) -> String {
+        match self.commander {
+            Some((commander, _)) => commander.describe(),
+            None => self.model.describe(),
         }
     }
 
@@ -488,7 +633,28 @@ impl<'a> Agent<'a> {
         for password in &self.filled {
             redactor.also_blank(password);
         }
-        Some(Outline::of(&tree, &redactor))
+        let outline = Outline::of(&tree, &redactor);
+        // What the window says, read on this machine before it is sent. An
+        // app that is not let through is private for the rest of the task.
+        if self.checks(Reads::Outline, true) && !tree.app.trim().is_empty() {
+            let section = Section {
+                source: tree.app.clone(),
+                lines: outline.text.lines().map(str::to_string).collect(),
+            };
+            let to = self.outline_model();
+            self.vet(Reads::Outline, &[section], &to);
+            if self.check.as_ref().is_some_and(|check| check.held(&tree.app).is_some()) {
+                self.guard.also_private(&tree.app);
+                self.desktop.keep_out(self.guard.private_apps());
+                return withheld(format!(
+                    "The app in front is {}. A privacy check on the user's Mac kept what it shows from being \
+                     sent, so nothing of it is shown to you and nothing is done in it. Bring another app to \
+                     the front with \"open_app\", or say in \"done\" that the task needs this app.",
+                    tree.app
+                ));
+            }
+        }
+        Some(outline)
     }
 
     /// Has the agent use `vault` for stored credentials, in place of the
@@ -628,8 +794,12 @@ impl<'a> Agent<'a> {
 
     fn shoot(&mut self, label: &str) -> Result<Shot> {
         let started = Instant::now();
+        // The privacy check and a question to the user are booked under
+        // their own names, not as time taken by the screenshot.
+        let (user, check) = (self.timings.user, self.timings.check);
         let shot = self.shoot_untimed(label);
-        self.timings.capture += started.elapsed();
+        let elsewhere = self.timings.user.saturating_sub(user) + self.timings.check.saturating_sub(check);
+        self.timings.capture += started.elapsed().saturating_sub(elsewhere);
         shot
     }
 
@@ -647,17 +817,97 @@ impl<'a> Agent<'a> {
         // What must not leave this machine is found before the image is
         // prepared for the model, and painted over in it.
         let mut guarded = Guarded::default();
+        let screen = look.raw.screen;
         let mut windows: Option<Vec<Window>> = None;
         if self.guard.wants_windows() {
-            let list = self.desktop.windows().ok_or_else(|| {
+            windows = Some(self.desktop.windows().ok_or_else(|| {
                 anyhow!(
                     "this desktop cannot say where the windows of your private apps are, so no \
                      screenshot is sent. Set private_apps = [] under [privacy] to do without that \
                      protection"
                 )
+            })?);
+        }
+        // Text is read off the picture to blank secrets in it, and for the
+        // privacy check to read. A picture that is not sent, while the task
+        // is worked on from outlines, needs neither.
+        let sent = self.outline.is_none();
+        let checked = sent && self.checks(Reads::Screen, false);
+        let mut lines: Option<Vec<TextLine>> = None;
+        if sent && (self.guard.wants_text() || checked) {
+            // A desktop that cannot read text sends the screenshot unread.
+            // One that can but failed has not checked it: it is not sent.
+            lines = self.desktop.read_text().map_err(|error| {
+                anyhow!(
+                    "the text on the screen could not be checked for secrets, so no screenshot is \
+                     sent ({error:#}). Set redact_screen = false under [privacy] to do without that check"
+                )
             })?;
-            self.guard.windows(&list, look.raw.screen, &mut guarded);
-            windows = Some(list);
+        }
+        // A model on this machine reads the text, app by app. What it does
+        // not clear, and the user does not let through, is kept out: an
+        // app's windows as those of a private app, a line elsewhere by
+        // itself.
+        if checked {
+            let Some(lines) = &lines else {
+                return Err(anyhow!(
+                    "this desktop cannot read the text in a screenshot, so the privacy check cannot read it \
+                     and no screenshot is sent. The Mac app can. To send screenshots unchecked from here, \
+                     take \"screen\" out of checks under [privacy.guard]"
+                ));
+            };
+            if windows.is_none() {
+                windows = self.desktop.windows();
+            }
+            // Where each line belongs: the source, whether that is an
+            // ordinary app window, and the line's place.
+            let mut placed: Vec<(String, bool, Area)> = Vec::new();
+            let mut sections: Vec<Section> = Vec::new();
+            for line in lines {
+                let (source, ordinary) = match &windows {
+                    None => (WHOLE_SCREEN.to_string(), false),
+                    Some(list) => match owner_of(line, list, screen) {
+                        // Left out of the picture already.
+                        Some((app, _)) if self.guard.is_private(app) => continue,
+                        // The menu bar and the Dock say nothing of the user.
+                        Some((app, _)) if is_part_of_the_system(app) && !shows_notifications(app) => continue,
+                        Some((app, ordinary)) => (app.to_string(), ordinary),
+                        None => (BESIDE_WINDOWS.to_string(), false),
+                    },
+                };
+                match sections.iter_mut().find(|section| section.source == source) {
+                    Some(section) => section.lines.push(line.text.clone()),
+                    None => sections.push(Section { source: source.clone(), lines: vec![line.text.clone()] }),
+                }
+                placed.push((source, ordinary, line.area));
+            }
+            let to = self.model.describe();
+            self.vet(Reads::Screen, &sections, &to);
+            if let Some(check) = &self.check {
+                if let Some(why) = check.held(WHOLE_SCREEN) {
+                    return Err(anyhow!(
+                        "the privacy check did not clear what is on the screen ({why}), and this desktop \
+                         cannot say which window it is in, so no screenshot is sent"
+                    ));
+                }
+                for (source, ordinary, area) in &placed {
+                    if check.held(source).is_none() {
+                        continue;
+                    }
+                    if *ordinary {
+                        self.guard.also_private(source);
+                        // Left out of the captures that follow, too,
+                        // where the desktop can do that.
+                        self.desktop.keep_out(self.guard.private_apps());
+                    } else {
+                        guarded.blank.push(*area);
+                        guarded.withheld += 1;
+                    }
+                }
+            }
+        }
+        if let Some(list) = windows.as_ref().filter(|_| self.guard.wants_windows()) {
+            self.guard.windows(list, screen, &mut guarded);
         }
         // A page of a site the user's lists keep the agent off does not
         // leave this machine either, however the browser got there: its
@@ -666,26 +916,16 @@ impl<'a> Agent<'a> {
         if self.lists.sites_matter() {
             let place = self.desktop.page_address().and_then(|address| sites::place(&address));
             if let Some(place) = place.filter(|place| matches!(self.lists.site(place), Ruling::Refuse(_))) {
-                let whole = Area { x: 0, y: 0, w: look.raw.screen.w, h: look.raw.screen.h };
+                let whole = Area { x: 0, y: 0, w: screen.w, h: screen.h };
                 let windows = windows.or_else(|| self.desktop.windows());
                 let front = windows.as_ref().and_then(|list| list.iter().find(|window| window.ordinary));
                 guarded.blank.push(front.and_then(|window| window.area.within(whole)).unwrap_or(whole));
                 guarded.page = Some(place.site());
             }
         }
-        // Text is read off the picture to blank secrets in it. A picture that
-        // is not sent, while the task is worked on from outlines, needs none.
-        if self.guard.wants_text() && self.outline.is_none() {
-            // A desktop that cannot read text sends the screenshot unread.
-            // One that can but failed has not checked it: it is not sent.
-            let lines = self.desktop.read_text().map_err(|error| {
-                anyhow!(
-                    "the text on the screen could not be checked for secrets, so no screenshot is \
-                     sent ({error:#}). Set redact_screen = false under [privacy] to do without that check"
-                )
-            })?;
-            if let Some(lines) = lines {
-                self.guard.text(&lines, &mut guarded);
+        if self.guard.wants_text() {
+            if let Some(lines) = &lines {
+                self.guard.text(lines, &mut guarded);
             }
         }
         let shot = prepare_look(look, &self.config.screen, &guarded.blank)?;
@@ -1658,7 +1898,42 @@ impl<'a> Agent<'a> {
                                             "kept on this Mac, blanked in what the model sees: {kept}"
                                         )));
                                     }
-                                    let text = cleaned.text;
+                                    let mut text = cleaned.text;
+                                    // And a model on this machine reads
+                                    // it, where the user has one for
+                                    // that. A public web page is not
+                                    // the user's to keep back.
+                                    let public =
+                                        runner.tools().iter().find(|tool| &tool.name == program).is_some_and(
+                                            |tool| {
+                                                matches!(
+                                                    tool.builtin,
+                                                    Some(
+                                                        crate::commands::Builtin::Fetch
+                                                            | crate::commands::Builtin::Download
+                                                    )
+                                                )
+                                            },
+                                        );
+                                    if !public && self.checks(Reads::Command, true) {
+                                        let section = Section {
+                                            source: program.clone(),
+                                            lines: text.lines().map(str::to_string).collect(),
+                                        };
+                                        self.vet(Reads::Command, &[section], &commander.describe());
+                                        if self
+                                            .check
+                                            .as_ref()
+                                            .is_some_and(|check| check.held(program).is_some())
+                                        {
+                                            text = format!(
+                                                "The command ran. A privacy check on the user's Mac kept what \
+                                                 it printed from being sent to you, and the same goes for \
+                                                 what {program} prints from here on in this task. Work \
+                                                 without it, or say in \"done\" that the task needs it."
+                                            );
+                                        }
+                                    }
                                     let short = text.lines().next().unwrap_or_default().to_string();
                                     (short, text, !output.succeeded())
                                 }
@@ -2373,6 +2648,12 @@ impl<'a> Agent<'a> {
             } else {
                 Feedback { text, is_error, follow_up: Vec::new() }
             };
+            // Answering a question about what may be sent took the user's
+            // hand to the mouse. That is not taking the Mac over.
+            if std::mem::take(&mut self.asked_meanwhile) {
+                last_pointer = None;
+                self.desktop.user_input_seen();
+            }
             // A task whose actions have stopped having any effect is stuck.
             // Going on would spend the rest of its steps on the same thing.
             let limit = self.config.agent.stall_steps;

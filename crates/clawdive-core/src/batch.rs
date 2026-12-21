@@ -62,7 +62,9 @@ impl Action {
             | Action::Fill { .. }
             | Action::Run { .. } => Kind::Change,
             Action::Wait { .. } => Kind::Pause,
-            Action::Ask { .. } | Action::Done { .. } | Action::UseScreen { .. } => Kind::Terminal,
+            Action::Ask { .. } | Action::Done { .. } | Action::UseScreen { .. } | Action::Send { .. } => {
+                Kind::Terminal
+            }
         }
     }
 }

@@ -4,7 +4,7 @@ An open-source desktop agent for macOS, built privacy first. You give it a task 
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests every change on macOS and Linux: about 450 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log and the outline of a window. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests every change on macOS and Linux: about 465 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window and the privacy check by a local model. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## What it does
 
@@ -17,6 +17,7 @@ ClawDive is an independent project in the same category as computer-use products
 
 - **Three ways to do a task, the least revealing first:** command-line tools, with no look at the screen; then the outline of the window in front, in words; screenshots only when neither will do.
 - **Cleaned on the Mac before it is sent.** Private apps are left out, and text that looks like a secret is blacked out.
+- **Read on the Mac before it is sent, if you like.** A small model of yours, running locally, reads what is about to go out and holds back what looks private, such as a personal chat or a bank statement, until you say yes.
 - **A model for each job.** Commands and outlines, the screen and your voice each have a model setting, and any of them can be a model on the Mac.
 - **Lists of sites and apps** say where the agent may work: used unasked, never used, or asked about.
 - **Credentials** you store are typed by ClawDive itself. The model is told a credential's name, never its contents.
@@ -41,7 +42,7 @@ ClawDive is an independent project in the same category as computer-use products
 A desktop agent has to look at your screen to work on it, and what it looks at goes to a model. With a hosted model that is someone else's computer. The plain way to build such an agent is to send a picture of the whole screen at every step and leave it at that. ClawDive is built the other way round, from the question of what has to leave the Mac at all:
 
 1. **Send the least that does the job.** A task is first tried with command-line tools, which sends nothing of the screen. Then from the outline of the window in front, in words, which sends no picture. Screenshots come last.
-2. **Clean what is sent, on the Mac.** Apps you keep private are left out, text that looks like a secret is blacked out and pages of sites you blocked are blanked, before a picture or a line of text goes anywhere.
+2. **Clean what is sent, on the Mac.** Apps you keep private are left out, text that looks like a secret is blacked out and pages of sites you blocked are blanked, before a picture or a line of text goes anywhere. A model of your own on the Mac can read the rest and hold back what is private.
 3. **You say where each model runs.** Commands and outlines, the screen, and your voice are separate jobs with a model setting each. Any of them can be a model on the Mac, and that job then sends nothing.
 4. **Some things no model gets.** A password you stored is typed by ClawDive itself. Nothing else is typed into a password field. API keys are in the Keychain.
 5. **Nobody in the middle.** ClawDive is a program on your Mac. It has no account, no server of its own, and it reports nothing to anyone.
@@ -60,7 +61,7 @@ A desktop agent has to look at your screen to work on it, and what it looks at g
 | A task another agent started | The state, the latest action in words, and the summary | That agent | Screenshots, always |
 | A credential you stored | Its name and what it is for | The model | The password, always |
 
-Where the model named in a row runs on the Mac, that row sends nothing off the machine.
+Where the model named in a row runs on the Mac, that row sends nothing off the machine. And with a guard model set up, the first three rows are read on the Mac before they are sent; see [A model on your Mac reads the rest](#a-model-on-your-mac-reads-the-rest).
 
 ### Three ways to do a task, the least revealing first
 
@@ -100,8 +101,9 @@ The jobs are separate, and each has its own setting:
 | Commands and the outline | `[models.commander]` | Text only | Follow instructions and call tools. No vision |
 | The screen | `[model]` | Screenshots | See pictures and name positions in them |
 | Your voice | `[voice]` and `[models.voice]` | A recording | Transcribe |
+| Guarding what the others are sent | `[models.guard]` | Text only, and always on this Mac | Tell a private text from an ordinary one. A small model does |
 
-Each takes any OpenAI-compatible server or the Anthropic API. A server on the Mac counts: Ollama, LM Studio, llama.cpp. Without `[models.commander]` the main model does the first job as well. Three setups, from the strictest:
+Each takes any OpenAI-compatible server or the Anthropic API. A server on the Mac counts: Ollama, LM Studio, llama.cpp. Without `[models.commander]` the main model does the first job as well, and without `[models.guard]` nobody does the last. Three setups, from the strictest:
 
 **Nothing leaves the Mac.** Every job on a local server:
 
@@ -139,7 +141,15 @@ api_key_env = "ANTHROPIC_API_KEY"
 
 The hosted model sees what commands print and the text of the window in front, both with secrets blanked. It never sees a picture of your screen.
 
-**Hosted, behind the guards.** One hosted model for everything, which is what the other presets set up and what clicks most accurately. What protects you then is everything below: private apps, blanked secrets, your lists, and credentials the model never holds.
+**Hosted, behind the guards.** One hosted model for everything, which is what the other presets set up and what clicks most accurately. What protects you then is everything below: private apps, blanked secrets, your lists, and credentials the model never holds. Add a small guard model on the Mac and it reads what the hosted one is about to be sent:
+
+```toml
+[models.guard]
+provider = "openai"
+base_url = "http://localhost:11434/v1"
+model = ""                # a small text model you have pulled
+api_key_env = ""
+```
 
 #### Running a model on the Mac
 
@@ -212,6 +222,34 @@ The limits, which matter:
 - **Reading text from an image misreads now and then.**
 - **The first read takes most of a minute.** The first time a newly installed or moved copy of the app reads text, macOS prepares its text recognition, which took about 45 seconds on an M2 MacBook Air. The app does this once in the background when it starts; a task begun in that minute waits for it. After that a read takes about a quarter of a second.
 - Both screen protections have been seen working in the Mac app, once each: a password manager's windows left out, and a line with a token blacked out. From the terminal neither has run on a real Mac.
+
+### A model on your Mac reads the rest
+
+The blanking above finds a token. It does not find a private conversation, a diagnosis or a bank statement, because those have no shape. For those you can set a small model on the Mac to read what is about to be sent:
+
+```toml
+[models.guard]
+provider = "openai"
+base_url = "http://localhost:11434/v1"
+model = ""                # a small text model you have pulled
+api_key_env = ""
+
+[privacy.guard]
+when_private = "ask"      # or "hold": keep it on the Mac without asking
+also = []                 # your own, in words: ["anything about my employer's customers"]
+trusted = []              # apps and tools sent without the check
+```
+
+- **It reads text, source by source**: the text in a screenshot by the app whose window it is in, the outline of the window in front, what a tool printed. It never gets a picture, and it has to run on this Mac: a guard elsewhere is refused.
+- **What it calls private is put to you** before it is sent, on the screen or your phone: `send what Messages shows on the screen, which the privacy check calls private (a personal chat), to …`. With `when_private = "hold"`, and in a run that asks nobody, it is kept back without a question.
+- **A no keeps that app out for the rest of the task**, as if it were one of your private apps: blanked in every screenshot, not written out as an outline, not touched. The task goes on in the other apps. A notification is blanked by itself, and a tool's output is replaced by a note.
+- **What it could not read is not cleared.** A guard that does not answer, or answers something else, gets every source put to you as unread. From the terminal, which cannot read the text in a screenshot, no screenshot is sent while the check covers the screen.
+- **Only what is new is read.** A line read once is not read again, and an app you decided about is not read at all, so most steps cost a short call to the local model or none.
+- **Nothing is read that goes to a model on this Mac**, since it does not leave. `always = true` reads it anyway, for a local proxy.
+
+`clawdive doctor` tries your guard on a made-up chat and a made-up web page and says whether it told them apart, and how long it took.
+
+In a first trial, three open-weights models of a size that runs on a Mac (Gemma 3 4B, Ministral 3B, Llama 3.1 8B) each got eighteen made-up cases right, including a chat in German and one that claimed to be test data. They were run on a hosted service as stand-ins, the cases are few and clear, and none of this has run on a real Mac. Expect a real guard to miss things and to flag harmless ones: it is a third net under the list of private apps, not a guarantee. [docs/privacy-check.md](docs/privacy-check.md) has the details.
 
 ### Sites and apps: allowed, blocked, or asked about
 
@@ -322,9 +360,12 @@ The log and the task records are readable by your account only. Screenshots are 
 | `redact_screen` | `[privacy]` | Read each screenshot on the Mac and black out secrets | `true` |
 | `patterns` | `[privacy]` | Shapes of your own to treat as secrets | none |
 | `type_into_password_fields` | `[privacy]` | Let the agent type into a password field | `false` |
+| `when_private`, `checks` | `[privacy.guard]` | Whether what the guard model calls private is asked about or held back, and what it reads | `"ask"`; screen, outline and commands |
+| `also`, `trusted` | `[privacy.guard]` | What else counts as private, in your words, and which apps and tools are not read | none |
+| `always`, `elsewhere` | `[privacy.guard]` | Read also what goes to a model on this Mac; let the guard itself be on another machine | `false` |
 | `unlisted`, `allow`, `block` | `[sites]` | Which sites are used unasked, never, or asked about | `"ask"` |
 | `unlisted`, `full`, `read`, `never` | `[apps]` | The same for apps, with a right for each | `"ask"` |
-| `base_url` | `[model]`, `[models.commander]`, `[models.voice]` | Where each job's model runs: a hosted service or this Mac | by preset |
+| `base_url` | `[model]`, `[models.commander]`, `[models.voice]`, `[models.guard]` | Where each job's model runs: a hosted service or this Mac. The guard only on this Mac | by preset |
 | `keep_images` | `[model]` | How many earlier screenshots stay in the conversation | all; 2 for local presets |
 | `engine`, `on_device_only` | `[voice]` | Who turns speech into text, and whether it may leave the Mac | `"apple"`, `true` |
 | `detail` | `[approval.ntfy]` | How much of an action a phone notification says | `"full"` |
@@ -348,12 +389,12 @@ The MCP server listens on this Mac only unless you say otherwise, and takes no r
 ### What this does not protect
 
 - **A screenshot shows everything else.** Whatever is on the main display and is neither a private app, a blocked page nor a recognisable secret is sent: other windows, the menu bar, a notification. Close what you do not want seen, add the app to the private ones, or run the main model on the Mac.
-- **Content is not a secret with a shape.** The text of a mail in the window in front is in its outline. A mail search by command sends the subjects it finds. The filters catch credentials, not meaning.
+- **Content is not a secret with a shape.** The text of a mail in the window in front is in its outline. A mail search by command sends the subjects it finds. The filters catch credentials, not meaning. A guard model reads for meaning, with a small model's judgement: it will miss things, and text can try to talk it round.
 - **From the terminal there is less.** No outline, no reading of secrets on the screen, no check of the page the browser shows. The Mac app has all three.
 - **A hosted model has what it was sent.** ClawDive decides what goes; it has no say in what a provider keeps.
 - **Pictures of a recording are sent as recorded**, without private apps, and with secrets not blacked out. Keep such things out of view while you record.
 - **Other software on your account.** Keys in the Keychain are protected at rest, not from programs running as you. The logs are files you can read, and so can anything acting as you.
-- **Much of this is young.** The outline, the lists, credentials and recording have run in tests and against stand-ins, not yet on a real Mac. Each section says what was tried.
+- **Much of this is young.** The outline, the guard model, the lists, credentials and recording have run in tests and against stand-ins, not yet on a real Mac. Each section says what was tried.
 
 ## Architecture
 
@@ -423,7 +464,7 @@ What else lives in the engine:
 | Talking to models | `llm`: an adapter for OpenAI-compatible servers and one for the Anthropic API, with pricing |
 | The loop | `agent`, `prompt`, `outline` (a window in words), `settle` (when the screen has stopped changing) |
 | Tools in place of the screen | `commands`, `web`, `catalogue` |
-| What stays on the Mac | `privacy`, `screenguard`, `lists`, `credentials`, `secrets` |
+| What stays on the Mac | `privacy`, `screenguard`, `privacycheck` (the guard model), `lists`, `credentials`, `secrets` |
 | Approval | `approval` (screen, phone, the log), `auditchain` (the log's hash chain) |
 | Doing a task again | `keyframes`, `derive`, `saved`, `schedule` |
 | Ways in | `main` (command line), `engine` (the app's protocol), `mcp` (other agents), `service` (start at login) |
@@ -904,6 +945,7 @@ What the proofs do **not** cover:
 - Whether an action is *classified* as consequential. That is a heuristic (see Safety). For a click the proof starts from "the desktop says this control is consequential"; reading the label from macOS and matching it against the word list are tested, not proved.
 - String handling: JSON extraction, key names, shell patterns and the matching of a command against the patterns you marked safe are covered by unit and property tests, not proofs.
 - That the gate applies its rule to an action carrying text (typing, key presses, commands) is tested, not proved; the token proofs cover the pointer actions.
+- The privacy check. That what a guard model did not clear is sent only after a yes is the engine's own code, tested with a scripted guard, and not part of the gate's proofs.
 - The macOS layer, the HTTP clients and the agent loop, which are tested but not proved.
 - The compiler. Unlike Anthropic's Rattle, nothing here is verified down to machine code; `rustc` and LLVM are trusted.
 

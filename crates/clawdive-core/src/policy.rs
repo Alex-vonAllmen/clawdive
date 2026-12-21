@@ -57,6 +57,9 @@ pub enum Reason {
     /// A stored credential is to be filled in, outside a saved task the
     /// user assigned it to.
     Credential,
+    /// Something is about to be sent to a model that the privacy check on
+    /// this machine did not clear.
+    Private,
 }
 
 impl fmt::Display for Reason {
@@ -76,6 +79,7 @@ impl fmt::Display for Reason {
             Reason::Credential => {
                 "a stored credential is filled in unasked only by a saved task you gave it to"
             }
+            Reason::Private => "the privacy check on this Mac did not clear what would be sent",
         })
     }
 }

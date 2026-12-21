@@ -688,9 +688,11 @@ impl Desktop for MacDesktop {
             }
             Action::OpenApp { app } => self.open_app(app),
             // These never reach the desktop; the agent handles them.
-            Action::Wait { .. } | Action::Ask { .. } | Action::Done { .. } | Action::UseScreen { .. } => {
-                Ok(())
-            }
+            Action::Wait { .. }
+            | Action::Ask { .. }
+            | Action::Done { .. }
+            | Action::UseScreen { .. }
+            | Action::Send { .. } => Ok(()),
             // Commands are run by the command runner, never from here.
             Action::Run { .. } => Err(anyhow!("a command is not an action on the desktop")),
             // What a fill types is not in the action; see `fill`.

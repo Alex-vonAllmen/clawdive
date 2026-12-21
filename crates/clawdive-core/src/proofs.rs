@@ -24,7 +24,7 @@ fn any_mode() -> ConfirmMode {
 }
 
 fn any_reason() -> Reason {
-    match kani::any::<u8>() % 12 {
+    match kani::any::<u8>() % 13 {
         0 => Reason::DeclaredByModel,
         1 => Reason::DeleteShortcut,
         2 => Reason::SendShortcut,
@@ -36,6 +36,7 @@ fn any_reason() -> Reason {
         8 => Reason::Site,
         9 => Reason::App,
         10 => Reason::Credential,
+        11 => Reason::Private,
         _ => Reason::EveryAction,
     }
 }

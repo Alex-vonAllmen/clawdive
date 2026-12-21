@@ -549,6 +549,10 @@ pub struct ModelsConfig {
     /// says `engine = "model"`. Only `base_url`, `model`, `api_key_env`
     /// and `timeout_secs` are used.
     pub voice: Option<ModelConfig>,
+    /// The guard: a model on this Mac that reads what is about to be sent
+    /// to a model elsewhere and says whether it is private. It reads text
+    /// only. Without this section there is no such check.
+    pub guard: Option<ModelConfig>,
 }
 
 /// What turns a dictated task into text.
@@ -601,6 +605,68 @@ pub struct PrivacyConfig {
     /// Let the agent type into password fields. Off by default: a password
     /// the agent could type would have had to pass through the model.
     pub type_into_password_fields: bool,
+    /// How the guard model under `[models.guard]` is used.
+    pub guard: GuardConfig,
+}
+
+/// What happens to something the guard model calls private.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenPrivate {
+    /// The user is asked whether it may be sent after all.
+    Ask,
+    /// It is kept on the Mac without a question.
+    Hold,
+}
+
+/// Something the guard model reads before it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardCheck {
+    /// The text in a screenshot, app by app. Needs a desktop that can read
+    /// text in a capture.
+    Screen,
+    /// The outline of the window in front.
+    Outline,
+    /// What a command-line tool printed.
+    Commands,
+}
+
+/// How the guard model is used: `[privacy.guard]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GuardConfig {
+    /// Use the guard model, where `[models.guard]` names one.
+    pub enabled: bool,
+    /// What happens to something it calls private.
+    pub when_private: WhenPrivate,
+    /// What it reads.
+    pub checks: Vec<GuardCheck>,
+    /// Things of the user's own to count as private, in plain words.
+    pub also: Vec<String>,
+    /// Apps and tools whose content is sent without this check.
+    pub trusted: Vec<String>,
+    /// Check also what goes to a model on this Mac. Off by default: what
+    /// stays on the machine needs no check. On for a local address that
+    /// passes requests on to a server elsewhere.
+    pub always: bool,
+    /// Let the guard model itself be on another machine. Off by default:
+    /// what it reads has then left the Mac before it was judged.
+    pub elsewhere: bool,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        GuardConfig {
+            enabled: true,
+            when_private: WhenPrivate::Ask,
+            checks: vec![GuardCheck::Screen, GuardCheck::Outline, GuardCheck::Commands],
+            also: Vec::new(),
+            trusted: Vec::new(),
+            always: false,
+            elsewhere: false,
+        }
+    }
 }
 
 /// The apps kept private unless the user says otherwise: password managers,
@@ -627,6 +693,7 @@ impl Default for PrivacyConfig {
             private_apps: DEFAULT_PRIVATE_APPS.iter().map(|app| (*app).to_string()).collect(),
             redact_screen: true,
             type_into_password_fields: false,
+            guard: GuardConfig::default(),
         }
     }
 }
@@ -940,6 +1007,41 @@ impl Config {
         if let Some(commander) = &self.models.commander {
             if commander.base_url.trim().is_empty() || commander.model.trim().is_empty() {
                 bail!("[models.commander] needs base_url and model, like [model]");
+            }
+        }
+        if let Some(guard) = &self.models.guard {
+            if guard.base_url.trim().is_empty() || guard.model.trim().is_empty() {
+                bail!("[models.guard] needs base_url and model, like [model]");
+            }
+            if !(guard.base_url.starts_with("http://") || guard.base_url.starts_with("https://")) {
+                bail!("models.guard.base_url must start with http:// or https:// (got {:?})", guard.base_url);
+            }
+            // What the guard reads is what must not leave: it has to run
+            // here, unless the user says in so many words that it need not.
+            if !self.privacy.guard.elsewhere && !crate::llm::http::on_this_machine(&guard.base_url) {
+                bail!(
+                    "[models.guard] has to be a model on this Mac (localhost), because it reads what must \
+                     not leave it; {:?} is not. If that server is yours, set elsewhere = true under \
+                     [privacy.guard]",
+                    guard.base_url
+                );
+            }
+        }
+        let guard = &self.privacy.guard;
+        if guard.also.len() > 20 {
+            bail!("privacy.guard.also takes at most 20 entries");
+        }
+        for words in &guard.also {
+            if words.trim().is_empty() || words.chars().count() > 200 || words.chars().any(char::is_control) {
+                bail!("privacy.guard.also: {words:?} must be a few words, 200 characters at most");
+            }
+        }
+        if guard.trusted.len() > 200 {
+            bail!("privacy.guard.trusted takes at most 200 entries");
+        }
+        for name in &guard.trusted {
+            if name.trim().is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+                bail!("privacy.guard.trusted: {name:?} is not the name of an app or a tool");
             }
         }
         if self
@@ -1292,6 +1394,28 @@ redact_screen = true
 # would have passed through the model. Fill those in yourself, or let your
 # password manager. true lifts this.
 type_into_password_fields = false
+
+# A model on this Mac can read what is about to be sent to a model elsewhere:
+# the text on the screen app by app, the outline of a window, what a tool
+# printed. Where it finds something private (a personal conversation, health,
+# money, identity papers) you are asked before it is sent, and a no keeps
+# that app out of the task. It reads text, so a small model does. It has to
+# run on this Mac. Nothing is checked that goes to a model on this Mac.
+#
+# [models.guard]
+# provider = "openai"
+# base_url = "http://localhost:11434/v1"
+# model = ""                   # a small model you have pulled
+# api_key_env = ""
+# timeout_secs = 30
+#
+# [privacy.guard]
+# when_private = "ask"         # or "hold": keep it on the Mac without asking
+# checks = ["screen", "outline", "commands"]
+# also = []                    # your own, in words: ["anything about my employer's customers"]
+# trusted = []                 # apps and tools sent without the check: ["Notes", "gh"]
+# always = false               # check also what goes to a model on this Mac
+# elsewhere = false            # let the guard itself be on another machine
 "#,
             base_url = m.base_url,
             api_key_env = m.api_key_env,
@@ -1325,6 +1449,48 @@ mod tests {
         Preset::Lmstudio,
         Preset::Llamacpp,
     ];
+
+    #[test]
+    fn the_guard_model_has_to_be_on_this_machine() {
+        let with = |guard: &str, extra: &str| -> Config {
+            let mut config: Config = toml::from_str(&format!(
+                "[models.guard]\nprovider = \"openai\"\nbase_url = \"{guard}\"\nmodel = \"small\"\n{extra}"
+            ))
+            .unwrap();
+            config.model = Preset::Anthropic.model_config();
+            config
+        };
+        // A server elsewhere would be sent what must not leave.
+        let error = with("https://api.example.com/v1", "").validate().unwrap_err().to_string();
+        assert!(error.contains("[models.guard] has to be a model on this Mac"), "{error}");
+        // Unless the user says that the server is theirs.
+        with("https://api.example.com/v1", "\n[privacy.guard]\nelsewhere = true\n").validate().unwrap();
+        // On this machine, under any of its names.
+        for local in ["http://localhost:11434/v1", "http://127.0.0.1:8080", "http://[::1]:1234/v1"] {
+            with(local, "").validate().unwrap_or_else(|error| panic!("{local}: {error}"));
+        }
+        assert!(with("localhost:11434", "").validate().is_err());
+        assert!(with("http://localhost:11434/v1", "").models.guard.is_some());
+
+        // The settings, and what they default to.
+        let config = with(
+            "http://localhost:11434/v1",
+            "\n[privacy.guard]\nwhen_private = \"hold\"\nchecks = [\"commands\"]\nalso = [\"Project Heron\"]\n\
+             trusted = [\"Notes\"]\nalways = true\n",
+        );
+        config.validate().unwrap();
+        let guard = &config.privacy.guard;
+        assert_eq!((guard.when_private, guard.always, guard.enabled), (WhenPrivate::Hold, true, true));
+        assert_eq!(guard.checks, vec![GuardCheck::Commands]);
+        let defaults = GuardConfig::default();
+        assert_eq!(defaults.when_private, WhenPrivate::Ask);
+        assert_eq!(defaults.checks, vec![GuardCheck::Screen, GuardCheck::Outline, GuardCheck::Commands]);
+        assert!(!defaults.always && !defaults.elsewhere && defaults.also.is_empty());
+        assert!(toml::from_str::<Config>("[privacy.guard]\nwhen_private = \"send\"\n").is_err());
+        let mut wordy = with("http://localhost:11434/v1", "");
+        wordy.privacy.guard.also = vec!["x".repeat(201)];
+        assert!(wordy.validate().is_err());
+    }
 
     #[test]
     fn templates_parse_back_to_the_preset() {

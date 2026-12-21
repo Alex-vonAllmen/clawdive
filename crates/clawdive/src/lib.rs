@@ -43,6 +43,7 @@ pub mod llm;
 pub mod mcp;
 pub mod outline;
 pub mod privacy;
+pub mod privacycheck;
 pub mod prompt;
 pub mod saved;
 pub mod schedule;

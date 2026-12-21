@@ -127,6 +127,16 @@ pub enum Action {
         /// Which part of it.
         part: FillPart,
     },
+    /// Send to a model what the privacy check on this machine did not
+    /// clear. Never part of a model's reply: the engine puts it to the
+    /// user, as a question, before anything is sent.
+    Send {
+        /// What would be sent, in words: "what Messages shows on the
+        /// screen", with what the check said about it.
+        what: String,
+        /// The model it would go to.
+        to: String,
+    },
 }
 
 /// A part of a stored credential.
@@ -193,7 +203,11 @@ impl Action {
     pub fn touches_desktop(&self) -> bool {
         !matches!(
             self,
-            Action::Wait { .. } | Action::Ask { .. } | Action::Done { .. } | Action::UseScreen { .. }
+            Action::Wait { .. }
+                | Action::Ask { .. }
+                | Action::Done { .. }
+                | Action::UseScreen { .. }
+                | Action::Send { .. }
         )
     }
 
@@ -231,6 +245,7 @@ impl Action {
             Action::Done { summary, .. } => format!("done: {}", truncate(summary, 200)),
             Action::Run { program, args } => format!("run {}", truncate(&command_line(program, args), 160)),
             Action::UseScreen { reason } => format!("continue on the screen: {}", truncate(reason, 200)),
+            Action::Send { what, to } => format!("send {} to {}", truncate(what, 400), truncate(to, 80)),
         }
     }
 

@@ -3515,3 +3515,377 @@ fn actions_from_the_outline_that_change_nothing_hand_the_task_to_screenshots() {
     assert_eq!(image_count(&model.requests.borrow()[2]), 1);
     assert!(texts(&model, 2).contains("the last actions changed nothing on the screen"));
 }
+
+// --- The privacy check: a model on this machine reads what is to be sent ------
+
+/// A guard's answer.
+fn says(text: &str) -> Result<AssistantTurn, LlmError> {
+    Ok(AssistantTurn { text: text.into(), ..AssistantTurn::default() })
+}
+
+/// A guard's answer for each section in turn: why it is private, or
+/// `None` if it is not.
+fn judged(sections: &[Option<&str>]) -> Result<AssistantTurn, LlmError> {
+    let answers: Vec<Value> = sections
+        .iter()
+        .enumerate()
+        .map(|(index, why)| json!({"section": index + 1, "private": why.is_some(), "why": why.unwrap_or("")}))
+        .collect();
+    says(&json!({"answers": answers}).to_string())
+}
+
+/// What the guard was given to read in a request.
+fn read_by(guard: &ScriptedModel, request: usize) -> String {
+    texts(guard, request)
+}
+
+fn line(text: &str, x: i64, y: i64) -> TextLine {
+    TextLine { text: text.into(), area: Area { x, y, w: 400, h: 24 } }
+}
+
+/// Whether the screenshot is black at a place given in screen points, on
+/// the mock's 1512x982 screen.
+fn black_at(image: &image::RgbImage, x: u32, y: u32) -> bool {
+    is_black(image, x * image.width() / 1512, y * image.height() / 982)
+}
+
+/// Messages on the left with a personal chat, Safari on the right, and a
+/// line in the Dock.
+fn chat_beside_a_browser() -> MockDesktop {
+    let mut desktop = MockDesktop::new();
+    desktop.windows = Some(vec![
+        Window {
+            app: "Dock".into(),
+            area: Area { x: 300, y: 900, w: 900, h: 82 },
+            covers: false,
+            ordinary: false,
+        },
+        app_window("Messages", 0, 0, 700, 880),
+        app_window("Safari", 700, 0, 812, 880),
+    ]);
+    desktop.text = Some(vec![
+        line("Mum: the biopsy came back", 100, 300),
+        line("Call me tonight", 100, 340),
+        line("Weather for Bern", 900, 300),
+        line("Finder", 400, 930),
+    ]);
+    desktop
+}
+
+fn run_guarded(
+    config: &Config,
+    model: &ScriptedModel,
+    guard: &ScriptedModel,
+    desktop: &mut MockDesktop,
+    ui: &mut ScriptedUi,
+) -> Outcome {
+    Agent::new(model, desktop, ui, config, RunOptions::default())
+        .with_privacy_check(guard)
+        .run("do the thing")
+}
+
+#[test]
+fn the_privacy_check_reads_the_screen_by_app_and_a_no_keeps_that_app_out() {
+    let guard = ScriptedModel::new(vec![judged(&[Some("a personal chat"), None])]);
+    let model = ScriptedModel::new(vec![call(json!({"action": "click", "x": 300, "y": 300})), done()]);
+    let mut desktop = chat_beside_a_browser();
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    let outcome = run_guarded(&config(), &model, &guard, &mut desktop, &mut ui);
+    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+
+    // It was given the text by app, without the Dock's.
+    let read = read_by(&guard, 0);
+    assert!(
+        read.contains("=== Section 1: Messages ===\nMum: the biopsy came back\nCall me tonight\n"),
+        "{read}"
+    );
+    assert!(
+        read.contains("=== Section 2: Safari ===\nWeather for Bern\n") && !read.contains("Finder"),
+        "{read}"
+    );
+    assert!(guard.systems.borrow()[0].contains("privacy check"));
+    assert_eq!(guard.tool_counts.borrow()[0], 0);
+    // The user was asked, in so many words, before anything was sent.
+    assert_eq!(ui.confirmations.len(), 1);
+    assert_eq!(ui.confirmations[0].1, Reason::Private);
+    assert_eq!(
+        ui.prompts[0],
+        "send what Messages shows on the screen, which the privacy check calls private (a personal chat), \
+         to scripted"
+    );
+    // After the no, Messages is blanked like a private app, and Safari is not.
+    let (caption, image) = &screenshots(&model, 0)[0];
+    assert!(black_at(image, 300, 310) && black_at(image, 50, 50) && !black_at(image, 1000, 310));
+    assert!(caption.contains("the windows of Messages"), "{caption}");
+    assert!(infos(&ui).contains(
+        &"kept on this Mac: what Messages shows on the screen, which the privacy check calls private (a \
+          personal chat)"
+            .to_string()
+    ));
+    // And the agent keeps out of it: the click into its window was not made.
+    assert!(desktop.performed().is_empty());
+    // The same screen again is not read again, and nobody is asked again.
+    assert_eq!(guard.calls(), 1);
+}
+
+#[test]
+fn a_yes_sends_the_screen_and_holds_for_the_rest_of_the_task() {
+    let guard = ScriptedModel::new(vec![judged(&[Some("a personal chat"), None])]);
+    let model = ScriptedModel::new(vec![call(json!({"action": "key", "keys": "cmd+f"})), done()]);
+    let mut desktop = chat_beside_a_browser();
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run_guarded(&config(), &model, &guard, &mut desktop, &mut ui);
+    let (caption, image) = &screenshots(&model, 0)[0];
+    assert!(!black_at(image, 300, 310));
+    assert!(caption.ends_with("The current screen:"), "{caption}");
+    assert_eq!((guard.calls(), ui.confirmations.len(), model.calls()), (1, 1, 2));
+    assert!(infos(&ui)
+        .iter()
+        .any(|info| info.starts_with("sent because you allowed it: what Messages shows")));
+}
+
+#[test]
+fn nobody_is_asked_where_the_user_chose_that_and_the_app_is_kept_out() {
+    // Kept back without a question.
+    let mut holding = config();
+    holding.privacy.guard.when_private = clawdive::config::WhenPrivate::Hold;
+    // A run that asks nobody about anything.
+    let mut unasked = config();
+    unasked.agent.confirm = Confirm::Never;
+    for config in [holding, unasked] {
+        let guard = ScriptedModel::new(vec![judged(&[Some("a personal chat"), None])]);
+        let model = ScriptedModel::new(vec![done()]);
+        let mut desktop = chat_beside_a_browser();
+        let mut ui = ScriptedUi::default();
+        run_guarded(&config, &model, &guard, &mut desktop, &mut ui);
+        assert!(ui.confirmations.is_empty());
+        let (_, image) = &screenshots(&model, 0)[0];
+        assert!(black_at(image, 300, 310) && !black_at(image, 1000, 310));
+    }
+}
+
+#[test]
+fn what_the_check_could_not_read_is_put_to_the_user_too() {
+    let guard = ScriptedModel::new(vec![says("Looks fine to me!")]);
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = chat_beside_a_browser();
+    let mut ui = ScriptedUi { confirm_answers: [true, false].into(), ..ScriptedUi::default() };
+    run_guarded(&config(), &model, &guard, &mut desktop, &mut ui);
+    assert_eq!(
+        ui.prompts,
+        vec![
+            "send what Messages shows on the screen, which the privacy check could not read (its answer could \
+             not be understood), to scripted",
+            "send what Safari shows on the screen, which the privacy check could not read (its answer could \
+             not be understood), to scripted",
+        ]
+    );
+    let (_, image) = &screenshots(&model, 0)[0];
+    assert!(!black_at(image, 300, 310) && black_at(image, 1000, 310));
+}
+
+#[test]
+fn a_screen_the_check_cannot_read_or_place_is_not_sent() {
+    // A desktop that cannot read the text in a screenshot.
+    let guard = ScriptedModel::new(vec![]);
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = MockDesktop::new();
+    desktop.windows = Some(vec![app_window("Safari", 0, 0, 1512, 982)]);
+    match run_guarded(&config(), &model, &guard, &mut desktop, &mut ScriptedUi::default()) {
+        Outcome::Failed { error, .. } => {
+            assert!(error.contains("cannot read the text in a screenshot"), "{error}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!((model.calls(), guard.calls()), (0, 0));
+
+    // One that reads the text but cannot say which window a line is in:
+    // what is private cannot be cut out, so nothing is sent.
+    let mut config = config();
+    config.privacy.private_apps = Vec::new();
+    let guard = ScriptedModel::new(vec![judged(&[Some("a bank statement")])]);
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = MockDesktop::new();
+    desktop.windows = None;
+    desktop.text = Some(vec![line("Balance: CHF 12,402.15", 100, 100)]);
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    match run_guarded(&config, &model, &guard, &mut desktop, &mut ui) {
+        Outcome::Failed { error, .. } => {
+            assert!(error.contains("did not clear what is on the screen (a bank statement)"), "{error}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(read_by(&guard, 0).contains("=== Section 1: the screen ===\nBalance"));
+    assert_eq!(model.calls(), 0);
+}
+
+#[test]
+fn what_goes_to_a_model_on_this_machine_is_not_checked_unless_asked_for() {
+    let mut local = config();
+    local.model.base_url = "http://localhost:11434/v1".into();
+    let guard = ScriptedModel::new(vec![]);
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = chat_beside_a_browser();
+    run_guarded(&local, &model, &guard, &mut desktop, &mut ScriptedUi::default());
+    assert_eq!((guard.calls(), model.calls()), (0, 1));
+
+    local.privacy.guard.always = true;
+    let guard = ScriptedModel::new(vec![judged(&[None, None])]);
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = chat_beside_a_browser();
+    run_guarded(&local, &model, &guard, &mut desktop, &mut ScriptedUi::default());
+    assert_eq!(guard.calls(), 1);
+
+    // Apps the user trusts are not read, and a check that is switched off
+    // or does not cover the screen reads nothing.
+    let mut trusting = config();
+    trusting.privacy.guard.trusted = vec!["Messages".into(), "safari".into()];
+    let mut off = config();
+    off.privacy.guard.enabled = false;
+    let mut elsewhere = config();
+    elsewhere.privacy.guard.checks = vec![clawdive::config::GuardCheck::Commands];
+    for config in [trusting, off, elsewhere] {
+        let guard = ScriptedModel::new(vec![]);
+        let model = ScriptedModel::new(vec![done()]);
+        let mut desktop = chat_beside_a_browser();
+        run_guarded(&config, &model, &guard, &mut desktop, &mut ScriptedUi::default());
+        assert_eq!((guard.calls(), model.calls()), (0, 1));
+    }
+}
+
+#[test]
+fn a_notification_the_check_calls_private_is_blanked_by_itself() {
+    let guard = ScriptedModel::new(vec![judged(&[Some("a personal message"), None])]);
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = MockDesktop::new();
+    desktop.windows = Some(vec![
+        Window {
+            app: "Notification Center".into(),
+            area: Area { x: 1100, y: 40, w: 400, h: 90 },
+            covers: false,
+            ordinary: false,
+        },
+        app_window("Safari", 0, 0, 1512, 982),
+    ]);
+    desktop.text =
+        Some(vec![line("Anna: are you coming tonight?", 1110, 70), line("Weather for Bern", 200, 500)]);
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    run_guarded(&config(), &model, &guard, &mut desktop, &mut ui);
+    assert!(
+        ui.prompts[0].starts_with("send what Notification Center shows on the screen"),
+        "{}",
+        ui.prompts[0]
+    );
+    let (caption, image) = &screenshots(&model, 0)[0];
+    // The line is black. The browser behind it is not, nor the rest of
+    // the notification's window.
+    assert!(black_at(image, 1300, 82) && !black_at(image, 400, 510) && !black_at(image, 1300, 120));
+    assert!(caption.contains("text that a privacy check on the user's Mac kept back"), "{caption}");
+    assert!(infos(&ui).contains(
+        &"kept on this Mac, blanked in the screenshot: 1 line the privacy check kept back".to_string()
+    ));
+}
+
+#[test]
+fn the_privacy_check_reads_a_windows_outline_before_it_is_sent() {
+    let private = || judged(&[Some("private mail")]);
+    // Not let through: the task goes on with screenshots, in which the
+    // app is blanked, and nothing of the outline reaches the model.
+    let guard = ScriptedModel::new(vec![private()]);
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = outlined(compose_window());
+    desktop.windows = Some(vec![app_window("Mail", 0, 0, 800, 982)]);
+    desktop.text = Some(Vec::new());
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    run_guarded(&config(), &model, &guard, &mut desktop, &mut ui);
+    assert!(
+        read_by(&guard, 0).contains("Section 1: Mail ===\n")
+            && read_by(&guard, 0).contains("sam@example.com")
+    );
+    assert!(guard.systems.borrow()[0].contains("the contents of the window in front"));
+    assert_eq!(
+        ui.prompts,
+        vec![
+            "send the contents of the Mail window, which the privacy check calls private (private mail), to \
+              scripted"
+        ]
+    );
+    assert!(!texts(&model, 0).contains("sam@example.com"));
+    let (caption, image) = &screenshots(&model, 0)[0];
+    assert!(black_at(image, 400, 500) && !black_at(image, 1200, 500));
+    assert!(caption.contains("the windows of Mail"), "{caption}");
+
+    // Let through: the outline is sent, and the window is not read again
+    // while it shows nothing new.
+    let guard = ScriptedModel::new(vec![private()]);
+    let model = ScriptedModel::new(vec![call(json!({"action": "click", "ref": "e3"})), done()]);
+    let mut desktop = outlined(compose_window());
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run_guarded(&config(), &model, &guard, &mut desktop, &mut ui);
+    assert!(texts(&model, 0).contains("sam@example.com"));
+    assert_eq!(image_count(&model.requests.borrow()[0]), 0);
+    assert_eq!((guard.calls(), ui.confirmations.len()), (1, 1));
+
+    // Nothing private: sent without a question.
+    let guard = ScriptedModel::new(vec![judged(&[None])]);
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = outlined(compose_window());
+    run_guarded(&config(), &model, &guard, &mut desktop, &mut ScriptedUi::default());
+    assert!(texts(&model, 0).contains("sam@example.com"));
+}
+
+#[test]
+fn the_privacy_check_reads_what_a_tool_printed_before_it_is_sent() {
+    let run_twice = || {
+        ScriptedModel::new(vec![
+            call(json!({"actions": [run_command(&["echo", "hello", "Subject: your lab results"])]})),
+            call(json!({"actions": [run_command(&["echo", "hello", "Subject: lunch on Friday"])]})),
+            call(json!({"action": "done", "summary": "Looked."})),
+        ])
+    };
+    let private = || judged(&[Some("health")]);
+    let with_guard = |commander: &ScriptedModel, guard: &ScriptedModel, ui: &mut ScriptedUi| {
+        let config = config();
+        let operator = ScriptedModel::new(vec![]);
+        let mut desktop = MockDesktop::new();
+        let mut tools = toolbox();
+        Agent::new(&operator, &mut desktop, ui, &config, RunOptions::default())
+            .with_commands(commander, ToolMode::Native, &mut tools)
+            .with_privacy_check(guard)
+            .run("do the thing")
+    };
+
+    // Not let through: the model is told that it was kept back, here and
+    // for what the tool prints afterwards, without a second question.
+    let (commander, guard) = (run_twice(), ScriptedModel::new(vec![private()]));
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    with_guard(&commander, &guard, &mut ui);
+    assert!(
+        read_by(&guard, 0).contains("Section 1: echo ===\n") && read_by(&guard, 0).contains("lab results")
+    );
+    assert_eq!(
+        ui.prompts,
+        vec!["send what echo printed, which the privacy check calls private (health), to scripted"]
+    );
+    for request in [1, 2] {
+        let told = result_text(&commander, request);
+        assert!(told.contains("A privacy check on the user's Mac kept what it printed"), "{told}");
+        assert!(!told.contains("lab results") && !told.contains("lunch"), "{told}");
+    }
+    assert_eq!(guard.calls(), 1);
+
+    // Let through: the output is sent, and the tool is not read again.
+    let (commander, guard) = (run_twice(), ScriptedModel::new(vec![private()]));
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    with_guard(&commander, &guard, &mut ui);
+    assert!(result_text(&commander, 1).contains("lab results"));
+    assert!(result_text(&commander, 2).contains("lunch on Friday"));
+    assert_eq!((guard.calls(), ui.confirmations.len()), (1, 1));
+
+    // Nothing private in either: both are read, nobody is asked.
+    let (commander, guard) = (run_twice(), ScriptedModel::new(vec![judged(&[None]), judged(&[None])]));
+    let mut ui = ScriptedUi::default();
+    with_guard(&commander, &guard, &mut ui);
+    assert!(result_text(&commander, 1).contains("lab results"));
+    assert_eq!(guard.calls(), 2);
+}

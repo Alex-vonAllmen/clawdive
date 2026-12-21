@@ -299,6 +299,14 @@ A request about an action on a web site or in an app that the user's lists do no
 
 `site` and `app` are each there only when they apply. A yes holds for the rest of the task; the engine remembers it. A host can offer the user to put the site or the app on the list for good, by running the engine's own commands, `clawdive sites allow -- SITE` and `clawdive apps allow --right RIGHT -- NAME`. Pass the name after `--`: an app's name can be text the model chose, and must not be read as an option.
 
+A `confirm` is not always about an action on the desktop. Where the user has set up a guard model (`[models.guard]`), the engine asks in the same way before it sends a model something the guard did not clear:
+
+```json
+{"type": "confirm", "id": 5, "action": "send what Messages shows on the screen, which the privacy check calls private (a personal chat), to anthropic:claude-opus-5-5", "reason": "the privacy check on this Mac did not clear what would be sent", "note": null}
+```
+
+It may arrive right after a `capture` or a `read_text`, before any `perform`. A yes sends it; anything else keeps it on the Mac, and the engine then asks for later captures without that app (`without_apps`).
+
 When the user has set up approval on their phone as well, the engine asks there at the same time and takes the first answer. If the phone answers first, the engine sends a `cancel` event for this request.
 
 A prompt that nobody answers within `[approval] timeout_secs` (five minutes unless changed) is declined: the engine sends `cancel` for the request and records it as timed out.

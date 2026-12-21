@@ -12,9 +12,11 @@
 
 **The window's outline before any screenshot.** A task that needs the screen is first tried from the window in front as macOS describes it, in words: buttons, fields and text, which the model acts on by name. No picture is sent for a task done that way, and a model that cannot see pictures can do it. Private apps, blocked pages, hidden fields and secrets are kept out of the outline. The task goes on with screenshots when the outline does not show what it needs. `outline = false` under `[agent]` turns it off; only the Mac app can read an outline. See [docs/outline.md](docs/outline.md).
 
+**A model on the Mac reads what is about to be sent.** With `[models.guard]` set to a small local model, the text of a screenshot (app by app), the outline of a window and what a tool printed are read on the Mac before they go to a model elsewhere. What the guard calls private, such as a personal chat or a bank statement, is put to you first, or held back unasked with `when_private = "hold"`. A no keeps that app out for the rest of the task. What the guard could not read is not cleared. The guard has to run on this Mac. `clawdive doctor` tries it on made-up text. See [docs/privacy-check.md](docs/privacy-check.md).
+
 **The README leads with privacy.** What leaves the Mac at each stage, where each model runs, and every privacy setting are in one section. The long setup texts moved to [docs/mcp.md](docs/mcp.md), [docs/voice.md](docs/voice.md) and [docs/command-line-tools.md](docs/command-line-tools.md).
 
-None of the five features has run on a real Mac yet.
+None of the six features has run on a real Mac yet.
 
 ## 0.2.0
 

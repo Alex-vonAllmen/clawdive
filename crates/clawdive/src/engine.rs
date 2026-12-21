@@ -305,7 +305,8 @@ pub fn wire_action(action: &Action, frame: &Frame, typing: Typing) -> Result<Val
         | Action::Ask { .. }
         | Action::Done { .. }
         | Action::Run { .. }
-        | Action::UseScreen { .. } => {
+        | Action::UseScreen { .. }
+        | Action::Send { .. } => {
             bail!("this action is handled by the engine and is never sent to the host")
         }
     })

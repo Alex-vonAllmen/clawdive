@@ -1167,6 +1167,79 @@ fn engine_works_from_the_window_outline_when_the_host_can_read_one() {
 }
 
 #[test]
+fn engine_has_a_model_on_this_machine_read_the_screen_before_it_is_sent() {
+    // The guard is a second server. It is given the text on the screen by
+    // app, and calls what Messages shows private.
+    let verdict = json!({"answers": [
+        {"section": 1, "private": true, "why": "a personal chat"},
+        {"section": 2, "private": false, "why": ""},
+    ]})
+    .to_string();
+    let (guard, read) = serve(vec![(
+        200,
+        json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": verdict}}]}),
+    )]);
+    let (address, seen) = serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Looked."}])))]);
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    // Both servers are on this machine, where nothing would be checked:
+    // `always` has it checked all the same.
+    std::fs::write(
+        &config,
+        format!(
+            "[model]\nprovider = \"openai\"\nbase_url = \"{address}\"\nmodel = \"fake\"\n\n\
+             [models.guard]\nprovider = \"openai\"\nbase_url = \"{guard}\"\nmodel = \"small\"\n\n\
+             [privacy.guard]\nalways = true\n\n[approval]\naudit_log = \"off\"\n"
+        ),
+    )
+    .unwrap();
+    let mut host = EngineHost::start(&["--config", config.to_str().unwrap()]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["windows", "read_text"]}));
+    host.windows = json!([
+        {"app": "Messages", "x": 0, "y": 0, "w": 600, "h": 800, "layer": 0, "covers": true},
+        {"app": "Safari", "x": 600, "y": 0, "w": 680, "h": 800, "layer": 0, "covers": true},
+    ]);
+    let finished = host.run("look", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("read_text") => json!({"ok": true, "lines": [
+            {"text": "Mum: the biopsy came back", "x": 100, "y": 200, "w": 300, "h": 30},
+            {"text": "Weather for Bern", "x": 800, "y": 200, "w": 300, "h": 30},
+        ]}),
+        // The user says no.
+        Some("confirm") => json!({"ok": true, "approved": false}),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done", "{finished}");
+
+    // The guard was sent words, and nothing else.
+    let read = read.try_iter().next().unwrap().body;
+    let text = read.to_string();
+    assert!(text.contains("=== Section 1: Messages ===\\nMum: the biopsy came back"), "{text}");
+    assert!(text.contains("=== Section 2: Safari ===\\nWeather for Bern"), "{text}");
+    assert!(!text.contains("image_url") && read.get("tools").is_none(), "{text}");
+    // The user was asked before anything left.
+    let asked = host.of_type("confirm");
+    assert_eq!(asked.len(), 1);
+    let action = asked[0]["action"].as_str().unwrap();
+    assert!(
+        action.starts_with(
+            "send what Messages shows on the screen, which the privacy check calls private (a personal chat), to "
+        ),
+        "{action}"
+    );
+    assert_eq!(asked[0]["reason"], "the privacy check on this Mac did not clear what would be sent");
+    // After the no, what reached the model has Messages blanked and Safari not.
+    let request = seen.try_iter().next().unwrap();
+    let image = image_sent(&request.body);
+    let black = |x: u32, y: u32| image.get_pixel(x, y).0.iter().all(|channel| *channel < 24);
+    assert!(black(100, 100) && black(290, 390) && !black(400, 100));
+    assert!(!request.body.to_string().contains("biopsy"));
+    let infos: Vec<&str> = host.of_type("info").iter().filter_map(|m| m["text"].as_str()).collect();
+    assert!(infos.iter().any(|text| text.starts_with("kept on this Mac: what Messages shows")), "{infos:?}");
+}
+
+#[test]
 fn engine_stops_between_actions_when_the_host_says_stop() {
     let (address, _seen) = serve(vec![(
         200,

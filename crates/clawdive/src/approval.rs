@@ -66,6 +66,7 @@ fn kind_of(action: &Action) -> &'static str {
         Action::Done { .. } => "finishing",
         Action::Run { .. } => "running a command",
         Action::UseScreen { .. } => "moving to the screen",
+        Action::Send { .. } => "sending something the privacy check did not clear",
     }
 }
 
