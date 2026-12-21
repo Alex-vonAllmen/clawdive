@@ -10,6 +10,7 @@ use crate::desktop::{prepare_look, Area, Desktop, Frame, Shot, Window};
 use crate::lists::{is_browser, Lists, Ruling};
 use crate::llm::pricing::{CallUsage, Totals};
 use crate::llm::{images_to_skip, AssistantTurn, Model, Part, Request, ToolResult, Turn};
+use crate::outline::Outline;
 use crate::prompt;
 use crate::saved::SavedTask;
 use crate::screenguard::{Guarded, ScreenGuard};
@@ -21,7 +22,7 @@ use clawdive_core::apps::{self, Right};
 use clawdive_core::batch::{self, Held, Kind};
 use clawdive_core::budget::Budget;
 use clawdive_core::extract;
-use clawdive_core::geometry::{in_stop_corner, CoordSpace, ScreenPoint};
+use clawdive_core::geometry::{in_stop_corner, CoordSpace, ScreenPoint, Size};
 use clawdive_core::policy::{authorize_in, Authorization, ConfirmMode, Facts, Reason};
 use clawdive_core::sites;
 use serde_json::Value;
@@ -178,6 +179,13 @@ pub struct Agent<'a> {
     /// The approval gate's mode for the stretch of a saved task that is
     /// running, where that differs from the configured one.
     confirm_override: Option<ConfirmMode>,
+    /// The outline of the front window that the model was last given, while
+    /// the task is worked on from outlines. `None` while it is worked on
+    /// from screenshots.
+    outline: Option<Outline>,
+    /// Set when the stage that works from outlines gives the task over to
+    /// the one that works from screenshots: what to tell that stage.
+    handover: Option<String>,
     /// Where the user's credentials are kept. `None` if that cannot be told.
     vault: Option<Vault>,
     /// The credentials the saved task that is running may have filled in
@@ -257,6 +265,78 @@ struct Beyond {
     site: Option<String>,
     /// An app, and a use of it that its place on the list does not cover.
     app: Option<OffApp>,
+}
+
+/// Turns the names in a model's actions into places on the screen: an
+/// action with `"ref": "e12"` gets the position of that element in
+/// `outline`. The error is for the model.
+///
+/// From outlines a position cannot be given any other way. A model that
+/// does not see the screen has no positions of its own, and one it made up
+/// would be a click somewhere at random.
+fn place_names(arguments: &mut Value, outline: &Outline) -> std::result::Result<(), String> {
+    let actions: Vec<&mut Value> = match arguments.get_mut("actions") {
+        Some(Value::Array(actions)) => actions.iter_mut().collect(),
+        Some(_) => return Ok(()),
+        None => vec![arguments],
+    };
+    for action in actions {
+        let Some(object) = action.as_object_mut() else { continue };
+        let kind = object.get("action").and_then(Value::as_str).unwrap_or_default().to_string();
+        let aimed = matches!(kind.as_str(), "click" | "scroll" | "move" | "drag");
+        let named = object.get("ref").and_then(Value::as_str).map(str::to_string);
+        match named {
+            Some(name) => {
+                let target = outline.target(&name).ok_or_else(|| {
+                    format!(
+                        "There is no {name:?} in the outline you were given last. Names hold for the latest \
+                         outline only: read it again and use a name from it. If what you need is not in it, \
+                         send \"use_screen\"."
+                    )
+                })?;
+                object.insert("x".into(), Value::from(target.at.x));
+                object.insert("y".into(), Value::from(target.at.y));
+                object.remove("ref");
+            }
+            None if aimed => {
+                return Err(format!(
+                "A \"{kind}\" needs \"ref\", the name of an element in the outline, such as \"e12\". You do \
+                     not see the screen, so a position of your own would land at random. If what you need is \
+                     not in the outline, send \"use_screen\"."
+            ))
+            }
+            None => {}
+        }
+        if kind == "drag" {
+            return Err(
+                "Dragging is not possible from the outline. Send \"use_screen\" if the task needs it."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What the stage that works from screenshots is told when the one that
+/// worked from outlines gives the task over.
+fn handover_note(done: &[String], reason: &str) -> String {
+    let mut note = String::from(
+        "The task was first worked on from an outline of the window in front, without a screenshot.",
+    );
+    if done.is_empty() {
+        note.push_str(" Nothing was done that way.");
+    } else {
+        note.push_str(
+            " This was done that way, and need not be done again unless the screen shows otherwise:\n",
+        );
+        for line in done {
+            note.push_str(&format!("- {line}\n"));
+        }
+    }
+    if !reason.trim().is_empty() {
+        note.push_str(&format!("\nWhy it goes on with screenshots: {}", reason.trim()));
+    }
+    note
 }
 
 /// Whether a window with this owner belongs to macOS itself or to ClawDive:
@@ -345,6 +425,8 @@ impl<'a> Agent<'a> {
             idle_steps: 0,
             lists,
             confirm_override: None,
+            outline: None,
+            handover: None,
             vault: Vault::of_the_user().ok(),
             assigned: Vec::new(),
             filled: Vec::new(),
@@ -365,6 +447,48 @@ impl<'a> Agent<'a> {
         self.commander = Some((commander, mode));
         self.runner = Some(runner);
         self
+    }
+
+    /// Reads the window in front as an outline for the model. `None` where
+    /// the desktop cannot read one.
+    ///
+    /// What the model may not see in a screenshot it does not get in words
+    /// either: nothing of an app the user keeps private, nothing of a page
+    /// the user's lists keep the agent off, no value of a field that hides
+    /// its text, and what a field or a line holds only after it has been
+    /// through the same blanking of secrets as a tool's output.
+    fn read_outline(&mut self) -> Option<Outline> {
+        let tree = self.desktop.window_tree()?;
+        let withheld = |text: String| Some(Outline { text, targets: Vec::new() });
+        if self.guard.is_private(&tree.app) {
+            return withheld(format!(
+                "The app in front is {}, which the user keeps private. Nothing of it is shown to you, and \
+                 nothing is done in it. Bring another app to the front with \"open_app\".",
+                tree.app
+            ));
+        }
+        if self.lists.sites_matter() {
+            let place = self.desktop.page_address().and_then(|address| sites::place(&address));
+            if let Some(place) = place.filter(|place| matches!(self.lists.site(place), Ruling::Refuse(_))) {
+                return withheld(format!(
+                    "The browser in front shows a page of {}, a site you may not use. Nothing of the page is \
+                     shown to you. Leave it with the keyboard: cmd+[ goes back, cmd+w closes the tab, and \
+                     cmd+l followed by an address and Return loads another page.",
+                    place.site()
+                ));
+            }
+        }
+        let mut redactor = crate::privacy::Redactor::new(&self.config.privacy)
+            .or_else(|_| {
+                let built_in =
+                    crate::config::PrivacyConfig { patterns: Vec::new(), ..self.config.privacy.clone() };
+                crate::privacy::Redactor::new(&built_in)
+            })
+            .expect("the built-in patterns are valid");
+        for password in &self.filled {
+            redactor.also_blank(password);
+        }
+        Some(Outline::of(&tree, &redactor))
     }
 
     /// Has the agent use `vault` for stored credentials, in place of the
@@ -549,7 +673,9 @@ impl<'a> Agent<'a> {
                 guarded.page = Some(place.site());
             }
         }
-        if self.guard.wants_text() {
+        // Text is read off the picture to blank secrets in it. A picture that
+        // is not sent, while the task is worked on from outlines, needs none.
+        if self.guard.wants_text() && self.outline.is_none() {
             // A desktop that cannot read text sends the screenshot unread.
             // One that can but failed has not checked it: it is not sent.
             let lines = self.desktop.read_text().map_err(|error| {
@@ -1163,10 +1289,42 @@ impl<'a> Agent<'a> {
                 Stage::Screen(None)
             }
         };
-        match stage {
-            Stage::Finished(outcome) => outcome,
-            Stage::Screen(tried) => self.screen_stage(task, budget, tried),
+        let tried = match stage {
+            Stage::Finished(outcome) => return outcome,
+            Stage::Screen(tried) => tried,
+        };
+        // From the window's outline first, where the desktop can read one:
+        // no screenshot is sent for what can be done that way.
+        if self.config.agent.outline {
+            if let Some(first) = self.read_outline().filter(Outline::is_usable) {
+                self.outline = Some(first);
+                self.ui
+                    .report(&Report::Info("working from the window's outline; no screenshot is sent".into()));
+                let outcome = self.screen_stage(task, budget, tried.clone());
+                self.outline = None;
+                let Some(note) = self.handover.take() else { return outcome };
+                // Handed over: on with screenshots, from where the count
+                // of steps stands.
+                self.ui.report(&Report::Info("continuing with screenshots".into()));
+                let used = match &outcome {
+                    Outcome::Done { steps, .. }
+                    | Outcome::StepLimit { steps }
+                    | Outcome::Stopped { steps, .. }
+                    | Outcome::Failed { steps, .. } => *steps,
+                };
+                let mut rest = Budget::new(max_steps);
+                for _ in 0..used {
+                    let _ = rest.tick();
+                }
+                let told = match tried.as_deref().map(str::trim).filter(|tried| !tried.is_empty()) {
+                    Some(tried) => format!("{tried}\n\n{note}"),
+                    None => note,
+                };
+                self.settled = None;
+                return self.screen_stage(task, rest, Some(told));
+            }
         }
+        self.screen_stage(task, budget, tried)
     }
 
     /// Asks `model` for its next actions and books the call.
@@ -1550,21 +1708,37 @@ impl<'a> Agent<'a> {
     /// The screen stage. `tried` says what the command-line stage did, if it
     /// ran; `budget` carries the steps it used.
     fn screen_stage(&mut self, task: &str, mut budget: Budget, tried: Option<String>) -> Outcome {
-        let space: CoordSpace = self.config.model.coordinates.into();
         let mode = self.confirm_mode();
-        let native = self.config.model.tool_mode == ToolMode::Native;
+        // From outlines, the task needs no model that sees pictures: the
+        // one for commands does it, where there is one.
+        let outlined = self.outline.is_some();
+        let (model, tool_mode) = match (outlined, self.commander) {
+            (true, Some((commander, tool_mode))) => (commander, tool_mode),
+            _ => (self.model, self.config.model.tool_mode),
+        };
+        let space: CoordSpace =
+            if outlined { CoordSpace::ImagePixels } else { self.config.model.coordinates.into() };
+        let native = tool_mode == ToolMode::Native;
 
+        // The screen is looked at in either case: to know what to keep out
+        // of it, and to tell afterwards whether an action changed it. From
+        // outlines the picture stays here.
         let first = match self.shoot("step-000") {
             Ok(shot) => shot,
-            Err(error) => return Outcome::Failed { error: format!("{error:#}"), steps: 0 },
+            Err(error) => return Outcome::Failed { error: format!("{error:#}"), steps: budget.used() },
         };
-        let mut frame = Frame { space, image: first.image.size, screen: first.screen };
-        let mut system = prompt::system_prompt(
-            self.config.model.tool_mode,
+        // From outlines a position is one on the screen itself.
+        let whole = |screen: Size| Size { w: screen.w, h: screen.h };
+        let mut frame = Frame {
             space,
-            first.image.size,
-            self.config.agent.max_steps,
-        );
+            image: if outlined { whole(first.screen) } else { first.image.size },
+            screen: first.screen,
+        };
+        let mut system = if outlined {
+            prompt::outline_prompt(tool_mode, self.config.agent.max_steps)
+        } else {
+            prompt::system_prompt(tool_mode, space, first.image.size, self.config.agent.max_steps)
+        };
         // The names of the stored credentials and what each is for. Never
         // more than that.
         let stored = self.vault.as_ref().and_then(|vault| vault.list().ok()).unwrap_or_default();
@@ -1572,12 +1746,27 @@ impl<'a> Agent<'a> {
             system.push_str("\n\n");
             system.push_str(&told);
         }
-        let tools = if native { vec![prompt::tool_spec()] } else { Vec::new() };
-        let opening = match tried.as_deref().map(str::trim).filter(|tried| !tried.is_empty()) {
-            Some(tried) => format!("Task: {task}\n\n{tried}\n\n{}", self.caption("The current screen:")),
-            None => format!("Task: {task}\n\n{}", self.caption("The current screen:")),
+        let tools = match (native, outlined) {
+            (false, _) => Vec::new(),
+            (true, true) => vec![prompt::outline_tool_spec()],
+            (true, false) => vec![prompt::tool_spec()],
         };
-        let mut turns = vec![Turn::User(vec![Part::Text(opening), Part::Image(first.image)])];
+        let seen = match &self.outline {
+            Some(outline) => outline.text.clone(),
+            None => self.caption("The current screen:"),
+        };
+        let opening = match tried.as_deref().map(str::trim).filter(|tried| !tried.is_empty()) {
+            Some(tried) => format!("Task: {task}\n\n{tried}\n\n{seen}"),
+            None => format!("Task: {task}\n\n{seen}"),
+        };
+        let mut turns = if outlined {
+            vec![Turn::User(vec![Part::Text(opening)])]
+        } else {
+            vec![Turn::User(vec![Part::Text(opening), Part::Image(first.image)])]
+        };
+        // What was done from outlines, for the stage after it if it comes
+        // to that.
+        let mut done_so_far: Vec<String> = Vec::new();
         let mut strikes = 0u32;
         let mut plain_text_replies = 0u32;
         let mut agent_pointer: Option<ScreenPoint> = None;
@@ -1607,7 +1796,7 @@ impl<'a> Agent<'a> {
 
             let request = Request { system: &system, turns: &turns, tools: &tools };
             let request_bytes = image_bytes(&turns, self.config.model.keep_images);
-            let (reply, call) = match self.ask_model(self.model, &request, request_bytes) {
+            let (reply, call) = match self.ask_model(model, &request, request_bytes) {
                 Ok(answer) => answer,
                 Err(error) => return Outcome::Failed { error, steps: steps_before },
             };
@@ -1618,6 +1807,33 @@ impl<'a> Agent<'a> {
                 reply.tool_calls.first().map(|call| call.arguments.clone())
             } else {
                 extract::json_object(&reply.text)
+            };
+            // From outlines the model names what it acts on. Each name is
+            // turned into the place on the screen it stands for.
+            let arguments = match (arguments, &self.outline) {
+                (Some(mut arguments), Some(outline)) => match place_names(&mut arguments, outline) {
+                    Ok(()) => Some(arguments),
+                    Err(error) => {
+                        self.report_call(number, &call);
+                        strikes += 1;
+                        self.ui.report(&Report::Result { ok: false, text: "not in the outline".into() });
+                        if strikes >= MAX_STRIKES {
+                            // It cannot find its way in the outline: on
+                            // with screenshots.
+                            self.handover = Some(handover_note(
+                                &done_so_far,
+                                "its names for things did not match the outline",
+                            ));
+                            return Outcome::Done { summary: String::new(), steps: number };
+                        }
+                        turns.push(feedback_turn(
+                            &reply,
+                            Feedback { text: error, is_error: true, follow_up: Vec::new() },
+                        ));
+                        continue;
+                    }
+                },
+                (arguments, _) => arguments,
             };
             let Some(arguments) = arguments else {
                 self.report_call(number, &call);
@@ -1762,6 +1978,12 @@ impl<'a> Agent<'a> {
                             )
                         }));
                     }
+                    Action::UseScreen { reason } if outlined => {
+                        // The outline does not show what the task needs.
+                        self.trace(&format!("{number}\toutline given up: {}", reason.trim()));
+                        self.handover = Some(handover_note(&done_so_far, reason));
+                        return Outcome::Done { summary: String::new(), steps: number };
+                    }
                     Action::Run { .. } | Action::UseScreen { .. } => {
                         self.ui.report(&Report::Result {
                             ok: false,
@@ -1832,8 +2054,9 @@ impl<'a> Agent<'a> {
                                      the screen may no longer be what you saw. Look at the new screenshot \
                                      and decide again; do not repeat your last actions blindly.",
                                 ));
-                                stopped =
-                                    Some("the user used the Mac meanwhile; look at the new screenshot first");
+                                stopped = Some(
+                                    "the user used the Mac meanwhile; look at what you are shown next first",
+                                );
                                 break;
                             }
                         }
@@ -1865,7 +2088,8 @@ impl<'a> Agent<'a> {
                                  it would have landed on something else. Look at the new screenshot and send \
                                  the action again if it still applies.",
                             ));
-                            stopped = Some("the screen changed meanwhile; look at the new screenshot first");
+                            stopped =
+                                Some("the screen changed meanwhile; look at what you are shown next first");
                             break;
                         }
                         if !aimed.is_empty() {
@@ -2112,6 +2336,9 @@ impl<'a> Agent<'a> {
                                     acted = true;
                                 }
                                 self.ui.report(&Report::Result { ok: !failed, text: text.clone() });
+                                if !failed {
+                                    done_so_far.push(step.describe());
+                                }
                                 self.settle();
                                 screen_may_have_changed = true;
                                 if failed {
@@ -2149,6 +2376,13 @@ impl<'a> Agent<'a> {
             // A task whose actions have stopped having any effect is stuck.
             // Going on would spend the rest of its steps on the same thing.
             let limit = self.config.agent.stall_steps;
+            // From outlines, actions without effect mean the outline does
+            // not match what is on the screen: on with screenshots.
+            if outlined && self.idle_steps >= 2 {
+                self.handover =
+                    Some(handover_note(&done_so_far, "the last actions changed nothing on the screen"));
+                return Outcome::Done { summary: String::new(), steps: number };
+            }
             if limit > 0 && self.idle_steps >= limit {
                 return Outcome::Failed {
                     error: format!(
@@ -2193,6 +2427,21 @@ impl<'a> Agent<'a> {
             ));
             self.trace(&format!("{number}\tno change on the screen for {} steps", self.idle_steps));
         }
+        // From outlines the model is given the window anew, in words, and
+        // the picture stays here.
+        if self.outline.is_some() {
+            frame.image = Size { w: shot.screen.w, h: shot.screen.h };
+            let now = self.read_outline().unwrap_or_else(|| Outline {
+                text:
+                    "The window in front can no longer be read as an outline. Send \"use_screen\" to go on \
+                       with screenshots."
+                        .to_string(),
+                targets: Vec::new(),
+            });
+            let follow_up = vec![Part::Text(now.text.clone())];
+            self.outline = Some(now);
+            return Ok(Feedback { text, is_error, follow_up });
+        }
         Ok(Feedback {
             text,
             is_error,
@@ -2205,8 +2454,8 @@ impl<'a> Agent<'a> {
 fn held_reason(held: Held, commands: bool) -> &'static str {
     match held {
         Held::ScreenChanged => {
-            "earlier actions in this call changed the screen; look at the new screenshot and send it \
-             again if it is still needed"
+            "earlier actions in this call changed the screen; look at what you are shown next and send \
+             it again if it is still needed"
         }
         Held::TerminalNotFirst if commands => {
             "\"done\", \"ask\" and \"use_screen\" only run in a call of their own, after you have seen \

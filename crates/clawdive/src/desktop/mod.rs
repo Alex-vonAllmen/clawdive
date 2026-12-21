@@ -84,6 +84,95 @@ pub struct Window {
     pub ordinary: bool,
 }
 
+/// One element of a window, as the accessibility interface describes it:
+/// a button, a field, a line of text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Element {
+    /// How deep it sits in the window: 0 for the window's own children.
+    pub depth: u32,
+    /// What kind of thing it is, in the system's word: `AXButton`.
+    pub role: String,
+    /// Its title or description.
+    pub label: String,
+    /// What it holds: the text in a field, whether a box is ticked. Never
+    /// given for a field that hides what is typed.
+    pub value: String,
+    /// Where it is on the screen. `None` if the system does not say.
+    pub area: Option<Area>,
+    /// Whether it can be used at the moment.
+    pub enabled: bool,
+    /// Whether it has the keyboard's focus.
+    pub focused: bool,
+    /// Whether it hides what is typed into it.
+    pub secure: bool,
+}
+
+/// The window in front, as a tree of elements written out in order: each
+/// element is followed by what it contains.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WindowTree {
+    /// The app the window belongs to.
+    pub app: String,
+    /// The window's title.
+    pub window: String,
+    /// The elements.
+    pub elements: Vec<Element>,
+    /// The window has more elements than were read.
+    pub cut: bool,
+}
+
+impl WindowTree {
+    /// Reads a tree as a host writes it: `app`, `window`, `cut`, and
+    /// `elements`, each with `depth`, `role`, `label`, `value`, a place as
+    /// `x`, `y`, `w`, `h`, and `enabled`, `focused` and `secure`. `None`
+    /// if there are no elements to read.
+    pub fn from_wire(value: &serde_json::Value) -> Option<WindowTree> {
+        use serde_json::Value;
+        let text = |value: &Value, key: &str| {
+            value.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string()
+        };
+        let flag = |value: &Value, key: &str, otherwise: bool| {
+            value.get(key).and_then(Value::as_bool).unwrap_or(otherwise)
+        };
+        let place = |value: &Value| -> Option<Area> {
+            let number = |key: &str| value.get(key).and_then(Value::as_f64).filter(|n| n.is_finite());
+            let (x, y, w, h) = (number("x")?, number("y")?, number("w")?, number("h")?);
+            (w >= 0.0 && h >= 0.0).then(|| Area {
+                x: x.floor() as i64,
+                y: y.floor() as i64,
+                w: w.ceil() as u32,
+                h: h.ceil() as u32,
+            })
+        };
+        let elements = value
+            .get("elements")
+            .and_then(Value::as_array)?
+            .iter()
+            .map(|element| {
+                let secure = flag(element, "secure", false);
+                Element {
+                    depth: element.get("depth").and_then(Value::as_u64).unwrap_or(0).min(64) as u32,
+                    role: text(element, "role"),
+                    label: text(element, "label"),
+                    // What a field that hides its text holds is not taken,
+                    // whatever was sent.
+                    value: if secure { String::new() } else { text(element, "value") },
+                    area: place(element),
+                    enabled: flag(element, "enabled", true),
+                    focused: flag(element, "focused", false),
+                    secure,
+                }
+            })
+            .collect();
+        Some(WindowTree {
+            app: text(value, "app"),
+            window: text(value, "window"),
+            elements,
+            cut: flag(value, "cut", false),
+        })
+    }
+}
+
 /// A line of text that the desktop read in a capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextLine {
@@ -193,6 +282,14 @@ pub trait Desktop {
 
     /// An identifier for the frontmost application, if it can be read.
     fn frontmost(&mut self) -> Option<String> {
+        None
+    }
+
+    /// The front window as a tree of its elements, read through the
+    /// accessibility interface. With it a task can be worked on from text,
+    /// with no screenshot sent. `None` if the desktop cannot read one, or
+    /// the app in front gives none.
+    fn window_tree(&mut self) -> Option<WindowTree> {
         None
     }
 

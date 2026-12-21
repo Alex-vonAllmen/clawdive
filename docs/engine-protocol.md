@@ -70,7 +70,7 @@ Optional. Says which of the engine's optional requests the host answers. A host 
 {"type": "hello", "can": ["inspect", "windows", "read_text"]}
 ```
 
-Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows`, `read_text`, `focus` and `page`. With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
+Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows`, `read_text`, `focus`, `page` and `tree`. With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
 
 ### `user_input`
 
@@ -237,6 +237,29 @@ Reply:
 ```
 
 `secure` is `true` for a field that hides what is typed into it. `role` is for the record only. Reply `{"ok": false}` when the focused element cannot be read; the text is then typed, as it was before this check existed. With `secure` the engine sends no `perform` for the text and tells the model to ask the user to fill the field in.
+
+### `tree` (optional)
+
+Sent before a task's first screenshot and after each turn, to a host whose `hello` lists `tree`, while `[agent] outline` is on. Asks for the window in front as a tree of its elements, from which the engine can work without sending a screenshot ([outline.md](outline.md)).
+
+```json
+{"type": "tree", "id": 10}
+```
+
+Reply:
+
+```json
+{"type": "reply", "id": 10, "ok": true, "app": "Mail", "window": "New Message", "cut": false, "elements": [
+  {"depth": 0, "role": "AXButton", "label": "Send", "value": "", "x": 80, "y": 96, "w": 64, "h": 28, "enabled": true, "focused": false, "secure": false},
+  {"depth": 0, "role": "AXTextField", "label": "Subject", "value": "Hello", "x": 180, "y": 198, "w": 1010, "h": 30, "focused": true}
+]}
+```
+
+The elements are in order, each followed by what it contains, with `depth` saying how deep. `role` is the system's own word. The place is in screen units from the top left, and may be left out where it is not known; such an element is shown to the model and cannot be acted on. `cut` says that the window holds more than was read. Give only what is in view, and bound the reading in elements and in time: a web page can have thousands.
+
+Never send the `value` of a field that hides what is typed, and mark it `"secure": true`. The engine drops the value of such a field whatever was sent, and blanks what looks like a secret in every other label and value before a model sees it.
+
+Reply `{"ok": false}` when there is nothing to read. The engine then works from screenshots.
 
 ### `page` (optional)
 

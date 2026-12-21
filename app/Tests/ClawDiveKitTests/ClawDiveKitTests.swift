@@ -1183,3 +1183,51 @@ final class SchedulingTests: XCTestCase {
         XCTAssertNil(task.json["schedule_text"])
     }
 }
+
+final class WindowOutlineTests: XCTestCase {
+    func testAnElementIsWrittenForTheEngineAndAHiddenFieldsValueNeverIs() {
+        let field = OutlineElement(
+            depth: 2, role: "AXTextField", label: "Subject", value: "Hello",
+            frame: CGRect(x: 180, y: 198, width: 1010, height: 30), enabled: true, focused: true, secure: false)
+        let wire = field.wire
+        XCTAssertEqual(wire["depth"] as? Int, 2)
+        XCTAssertEqual(wire["role"] as? String, "AXTextField")
+        XCTAssertEqual(wire["value"] as? String, "Hello")
+        XCTAssertEqual(wire["x"] as? Double, 180)
+        XCTAssertEqual(wire["h"] as? Double, 30)
+        XCTAssertEqual(wire["focused"] as? Bool, true)
+
+        let password = OutlineElement(
+            depth: 0, role: "AXTextField", label: "Password", value: "should never be here", frame: nil,
+            enabled: true, focused: false, secure: true)
+        XCTAssertEqual(password.wire["value"] as? String, "")
+        XCTAssertEqual(password.wire["secure"] as? Bool, true)
+        XCTAssertNil(password.wire["x"])
+    }
+
+    func testWhatHidesItsTextAndWhatIsOutOfViewAreRecognised() {
+        XCTAssertTrue(WindowOutline.isSecure(role: "AXSecureTextField", subrole: ""))
+        XCTAssertTrue(WindowOutline.isSecure(role: "AXTextField", subrole: "AXSecureTextField"))
+        XCTAssertFalse(WindowOutline.isSecure(role: "AXTextField", subrole: "AXSearchField"))
+
+        let window = CGRect(x: 100, y: 100, width: 800, height: 600)
+        XCTAssertTrue(WindowOutline.isInView(CGRect(x: 150, y: 150, width: 50, height: 20), window: window))
+        XCTAssertTrue(WindowOutline.isInView(CGRect(x: 50, y: 650, width: 100, height: 100), window: window))
+        // Scrolled out below, and with no size at all.
+        XCTAssertFalse(WindowOutline.isInView(CGRect(x: 150, y: 900, width: 50, height: 20), window: window))
+        XCTAssertFalse(WindowOutline.isInView(CGRect(x: 150, y: 150, width: 0, height: 20), window: window))
+        // Where the place is not known, the element is kept.
+        XCTAssertTrue(WindowOutline.isInView(nil, window: window))
+        XCTAssertTrue(WindowOutline.isInView(CGRect(x: 0, y: 0, width: 5, height: 5), window: nil))
+    }
+
+    func testLabelsAndValuesBecomeOnePieceOfText() {
+        XCTAssertEqual(WindowOutline.text("  Send \n"), "Send")
+        XCTAssertEqual(WindowOutline.text(NSNumber(value: 1)), "1")
+        XCTAssertEqual(WindowOutline.text(nil), "")
+        XCTAssertEqual(WindowOutline.text(["a", "b"]), "")
+        XCTAssertEqual(WindowOutline.text(String(repeating: "x", count: 1000)).count, WindowOutline.maxText)
+        // The real call comes back, with or without the permission.
+        _ = WindowOutline.inFront()
+    }
+}

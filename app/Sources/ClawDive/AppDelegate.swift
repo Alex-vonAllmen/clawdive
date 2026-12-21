@@ -962,7 +962,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // What this app can answer beyond the basic requests: what
             // control is at a screen position, which windows are on the
             // screen, and what text its last capture holds.
-            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text", "focus", "page"]])
+            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text", "focus", "page", "tree"]])
             setMood(.idle)
             modelName = message["model"] as? String ?? "model unknown"
             setState("Ready · \(modelName)")
@@ -1029,6 +1029,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     engine.reply(to: message, ["ok": true, "secure": field.secure, "role": field.role])
                 } else {
                     engine.reply(to: message, ["ok": false, "error": "the focused element could not be read"])
+                }
+            }
+
+        case "tree":
+            // Read only: the window in front as a tree of its elements,
+            // from which the engine can work without a screenshot. No tree
+            // is an answer too; the engine then works from screenshots.
+            inputQueue.async {
+                if let tree = WindowOutline.inFront() {
+                    engine.reply(to: message, tree.wire)
+                } else {
+                    engine.reply(to: message, ["ok": false, "error": "the window in front could not be read"])
                 }
             }
 

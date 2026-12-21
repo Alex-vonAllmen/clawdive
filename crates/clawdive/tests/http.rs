@@ -1105,6 +1105,68 @@ fn engine_asks_the_host_about_password_fields_and_yields_to_the_user() {
 }
 
 #[test]
+fn engine_works_from_the_window_outline_when_the_host_can_read_one() {
+    let tree = || {
+        json!({"ok": true, "app": "Notes", "window": "Groceries", "elements": [
+            {"depth": 0, "role": "AXButton", "label": "Save", "x": 100, "y": 200, "w": 80, "h": 20},
+            {"depth": 0, "role": "AXTextField", "label": "Title", "value": "Groceries",
+             "x": 100, "y": 240, "w": 300, "h": 20},
+            {"depth": 0, "role": "AXSecureTextField", "label": "Password", "value": "hunter2",
+             "secure": true, "x": 100, "y": 280, "w": 300, "h": 20},
+        ]})
+    };
+
+    // The host can describe the window in front. The model is sent that in
+    // words and no picture, and clicks a button by its name in the outline.
+    let (address, seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "click", "ref": "e1"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Saved."}]))),
+    ]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["windows", "tree"]}));
+    let finished = host.run("save the note", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("tree") => tree(),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done", "{finished}");
+    assert!(!host.of_type("tree").is_empty());
+    // The click went to the middle of the button named.
+    let performed = host.of_type("perform");
+    assert_eq!(performed.len(), 1);
+    assert_eq!(performed[0]["action"]["action"], "click");
+    assert_eq!(performed[0]["action"]["x"], 140);
+    assert_eq!(performed[0]["action"]["y"], 210);
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    for request in &requests {
+        let body = request.body.to_string();
+        assert!(!body.contains("image_url"), "{body}");
+        // What a field that hides its text holds is not passed on.
+        assert!(!body.contains("hunter2"), "{body}");
+    }
+    let first = requests[0].body.to_string();
+    assert!(first.contains(r#"[e1] button \"Save\""#), "{first}");
+    assert!(first.contains(r#"field \"Title\" = \"Groceries\""#), "{first}");
+
+    // A host that has not said it can read an outline is not asked for one,
+    // and the model gets a screenshot.
+    let (address, seen) =
+        serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Nothing to do."}])))]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished = host.run("save the note", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("tree") => tree(),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done", "{finished}");
+    assert!(host.of_type("tree").is_empty());
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert!(requests[0].body.to_string().contains("image_url"));
+}
+
+#[test]
 fn engine_stops_between_actions_when_the_host_says_stop() {
     let (address, _seen) = serve(vec![(
         200,

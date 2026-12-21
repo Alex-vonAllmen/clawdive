@@ -1,7 +1,7 @@
 //! A desktop that records what it is asked to do. Used by the tests and by
 //! `CLAWDIVE_MOCK_DESKTOP=1` runs on machines without a real desktop.
 
-use super::{Desktop, Frame, RawCapture, TextLine, Window};
+use super::{Desktop, Frame, RawCapture, TextLine, Window, WindowTree};
 use anyhow::{anyhow, Context, Result};
 use clawdive_core::action::Action;
 use clawdive_core::control::Control;
@@ -51,6 +51,12 @@ pub struct MockDesktop {
     /// Frontmost applications to report first, one per query, before
     /// falling back to `front`. Lets a test move focus mid-run.
     pub front_script: VecDeque<Option<String>>,
+    /// The front window as a tree of elements. `None` makes this a desktop
+    /// that cannot read one.
+    pub tree: Option<WindowTree>,
+    /// Trees to give first, one per question, before falling back to
+    /// `tree`. Lets a test change the window as actions are performed.
+    pub tree_script: VecDeque<Option<WindowTree>>,
     /// The address of the web page in the front window. `None` makes this
     /// a desktop that cannot tell, or one with no browser in front.
     pub page: Option<String>,
@@ -141,6 +147,8 @@ impl MockDesktop {
             missing_apps: Vec::new(),
             front: None,
             front_script: VecDeque::new(),
+            tree: None,
+            tree_script: VecDeque::new(),
             page: None,
             page_script: VecDeque::new(),
             controls: Vec::new(),
@@ -324,6 +332,10 @@ impl Desktop for MockDesktop {
 
     fn page_address(&mut self) -> Option<String> {
         self.page_script.pop_front().unwrap_or_else(|| self.page.clone())
+    }
+
+    fn window_tree(&mut self) -> Option<WindowTree> {
+        self.tree_script.pop_front().unwrap_or_else(|| self.tree.clone())
     }
 
     fn activate(&mut self, id: &str) {

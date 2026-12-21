@@ -23,7 +23,7 @@ use crate::agent::{Agent, Outcome, RunOptions, Timings};
 use crate::approval::{notify_finished, ApprovalUi};
 use crate::config::{Config, Typing};
 use crate::desktop::keymap;
-use crate::desktop::{Area, Desktop, Frame, RawCapture, TextLine, Window};
+use crate::desktop::{Area, Desktop, Frame, RawCapture, TextLine, Window, WindowTree};
 use crate::llm::pricing::{Cost, Totals};
 use crate::llm::Model;
 use crate::ui::{PendingConfirm, Report, Ui};
@@ -448,6 +448,19 @@ impl Desktop for RemoteDesktop {
         let mut host = self.host.borrow_mut();
         host.drain();
         std::mem::take(&mut host.user_input)
+    }
+
+    fn window_tree(&mut self) -> Option<WindowTree> {
+        let mut host = self.host.borrow_mut();
+        host.drain();
+        if !host.can.iter().any(|name| name == "tree") {
+            return None;
+        }
+        let reply = host.request(json!({"type": "tree"}), LIST_TIMEOUT).ok()?;
+        if reply_error(&reply).is_some() {
+            return None;
+        }
+        WindowTree::from_wire(&reply)
     }
 
     fn page_address(&mut self) -> Option<String> {

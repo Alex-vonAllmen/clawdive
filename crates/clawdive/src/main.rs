@@ -661,10 +661,23 @@ fn use_mock_desktop() -> bool {
 /// The stand-in desktop. CLAWDIVE_MOCK_SCREEN names a picture to show as
 /// its screen, for trying a model on a realistic one without a Mac.
 fn mock_desktop() -> Result<Box<dyn Desktop>> {
-    Ok(match std::env::var_os("CLAWDIVE_MOCK_SCREEN") {
-        Some(file) => Box::new(MockDesktop::showing(std::path::Path::new(&file), 1)?),
-        None => Box::new(MockDesktop::new()),
-    })
+    let mut desktop = match std::env::var_os("CLAWDIVE_MOCK_SCREEN") {
+        Some(file) => MockDesktop::showing(std::path::Path::new(&file), 1)?,
+        None => MockDesktop::new(),
+    };
+    // A window for the stand-in desktop to describe, as a host would: for
+    // trying a model on the outline of a window.
+    if let Some(file) = std::env::var_os("CLAWDIVE_MOCK_TREE") {
+        let file = std::path::Path::new(&file);
+        let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
+        desktop.tree = Some(
+            clawdive::desktop::WindowTree::from_wire(&value)
+                .with_context(|| format!("{} describes no window", file.display()))?,
+        );
+    }
+    Ok(Box::new(desktop))
 }
 
 fn open_desktop(typing: Typing) -> Result<Box<dyn Desktop>> {

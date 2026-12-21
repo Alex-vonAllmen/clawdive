@@ -12,6 +12,7 @@
 //! * [`mcp`]: the same loop offered to other agents as an MCP server.
 //! * [`keyframes`]: the frames of a screen recording that differ from each other.
 //! * [`lists`]: the user's lists of web sites and apps, and the answers of one task.
+//! * [`outline`]: a window as text, for working without a screenshot.
 //! * [`privacy`]: blanking secrets in text before it leaves the Mac.
 //! * [`saved`]: tasks kept as a name and steps, to be carried out again.
 //! * [`schedule`]: saved tasks that start by themselves, and what is due.
@@ -40,6 +41,7 @@ pub mod keyframes;
 pub mod lists;
 pub mod llm;
 pub mod mcp;
+pub mod outline;
 pub mod privacy;
 pub mod prompt;
 pub mod saved;

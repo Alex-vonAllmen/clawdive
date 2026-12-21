@@ -3278,3 +3278,240 @@ fn a_filled_in_password_that_shows_on_the_screen_after_all_is_blacked_out() {
     assert!(infos(&ui).iter().any(|info| info.contains("stored credential")), "{:?}", infos(&ui));
     assert!(!all_sent(&model).contains(password));
 }
+
+// --- Working from the window's outline --------------------------------------
+
+use clawdive::desktop::{Element, WindowTree};
+
+fn element(role: &str, label: &str, value: &str, x: i64, y: i64) -> Element {
+    Element {
+        depth: 0,
+        role: role.into(),
+        label: label.into(),
+        value: value.into(),
+        area: Some(Area { x, y, w: 100, h: 20 }),
+        enabled: true,
+        ..Element::default()
+    }
+}
+
+/// A window for writing a mail: a Send button and three fields.
+fn compose_window() -> WindowTree {
+    WindowTree {
+        app: "Mail".into(),
+        window: "New Message".into(),
+        elements: vec![
+            element("AXButton", "Send", "", 80, 96),
+            element("AXTextField", "To", "sam@example.com", 180, 154),
+            element("AXTextField", "Subject", "", 180, 198),
+            element("AXTextArea", "Message", "", 80, 250),
+        ],
+        cut: false,
+    }
+}
+
+fn outlined(tree: WindowTree) -> MockDesktop {
+    let mut desktop = MockDesktop::new();
+    desktop.tree = Some(tree);
+    desktop
+}
+
+/// Every piece of text the model was sent in a request's conversation.
+fn texts(model: &ScriptedModel, request: usize) -> String {
+    let mut all = String::new();
+    for turn in &model.requests.borrow()[request] {
+        match turn {
+            Turn::User(parts) | Turn::ToolResults { follow_up: parts, .. } => {
+                for part in parts {
+                    if let Part::Text(text) = part {
+                        all.push_str(text);
+                        all.push('\n');
+                    }
+                }
+            }
+            Turn::Assistant(_) => {}
+        }
+        if let Turn::ToolResults { results, .. } = turn {
+            for result in results {
+                all.push_str(&result.text);
+                all.push('\n');
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn a_task_is_done_from_the_windows_outline_and_no_screenshot_is_sent() {
+    let model = ScriptedModel::new(vec![
+        calls(vec![json!({"actions": [
+            {"action": "click", "ref": "e3"},
+            {"action": "type", "text": "Lunch on Thursday"},
+        ]})]),
+        call(json!({"action": "done", "summary": "Filled in the subject."})),
+    ]);
+    let mut desktop = outlined(compose_window());
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(outcome, Outcome::Done { summary: "Filled in the subject.".into(), steps: 2 });
+
+    // The model was given the window in words and never a picture.
+    for request in 0..model.calls() {
+        assert_eq!(image_count(&model.requests.borrow()[request]), 0);
+    }
+    let first = texts(&model, 0);
+    assert!(first.contains("The window in front: Mail, \"New Message\""), "{first}");
+    assert!(first.contains("[e1] button \"Send\"") && first.contains("[e3] field \"Subject\""), "{first}");
+    assert!(model.systems.borrow()[0].contains("You do not see the screen"));
+    // After its actions it got the outline anew.
+    assert!(texts(&model, 1).matches("The window in front: Mail").count() >= 2);
+
+    // The name was turned into the middle of that field, on the screen.
+    let click = desktop.events.iter().find_map(|event| match event {
+        Event::Perform { action: Action::Click { .. }, points } => Some(points[0]),
+        _ => None,
+    });
+    assert_eq!(click, Some(ScreenPoint { x: 230, y: 208 }));
+    assert_eq!(desktop.performed().len(), 2);
+    assert!(infos(&ui).iter().any(|info| info.contains("working from the window's outline")));
+    // The screen was still looked at, here, to tell whether actions had an effect.
+    assert!(desktop.captures() >= 2);
+}
+
+#[test]
+fn what_the_outline_does_not_show_is_done_from_screenshots() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "ref": "e2"})),
+        call(json!({"action": "use_screen", "reason": "The chart is not in the outline."})),
+        // From here on: screenshots.
+        call(json!({"action": "click", "x": 100, "y": 100})),
+        call(json!({"action": "done", "summary": "Read the chart."})),
+    ]);
+    let mut desktop = outlined(compose_window());
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    // The steps of both stages count as one task's.
+    assert_eq!(outcome, Outcome::Done { summary: "Read the chart.".into(), steps: 4 });
+    assert_eq!(image_count(&model.requests.borrow()[1]), 0);
+    assert_eq!(image_count(&model.requests.borrow()[2]), 1);
+    // The second stage is told what was done and why it was handed over.
+    let told = texts(&model, 2);
+    assert!(told.contains("first worked on from an outline"), "{told}");
+    assert!(told.contains("- click at (230, 164)"), "{told}");
+    assert!(told.contains("Why it goes on with screenshots: The chart is not in the outline."), "{told}");
+    assert!(model.systems.borrow()[2].contains("Each turn you see a screenshot"));
+    assert_eq!(desktop.performed().len(), 2);
+    assert!(infos(&ui).iter().any(|info| info == "continuing with screenshots"));
+}
+
+#[test]
+fn a_name_that_is_not_in_the_outline_and_a_position_of_the_models_own_are_refused() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "ref": "e9"})),
+        call(json!({"action": "click", "x": 500, "y": 500})),
+        call(json!({"action": "click", "ref": "E1"})),
+        done(),
+    ]);
+    let mut desktop = outlined(compose_window());
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(texts(&model, 1).contains("There is no \"e9\" in the outline you were given last"));
+    assert!(texts(&model, 2).contains("A \"click\" needs \"ref\""));
+    // Only the click on a real name was made.
+    assert_eq!(desktop.performed().len(), 1);
+
+    // A model that cannot find its way in the outline is not left to
+    // guess: after three such tries the task goes on with screenshots.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "ref": "e9"})),
+        call(json!({"action": "click", "ref": "e8"})),
+        call(json!({"action": "click", "ref": "e7"})),
+        done(),
+    ]);
+    let mut desktop = outlined(compose_window());
+    run(&config(), &model, &mut desktop, &mut ScriptedUi::default(), RunOptions::default());
+    assert_eq!(image_count(&model.requests.borrow()[3]), 1);
+    assert!(desktop.performed().is_empty());
+}
+
+#[test]
+fn the_outline_holds_nothing_the_screenshot_would_have_kept_back() {
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let mut tree = compose_window();
+    tree.elements
+        .push(Element { secure: true, ..element("AXTextField", "Password", "typed-secret", 80, 300) });
+    tree.elements.push(element("AXStaticText", "", &format!("Token: {token}"), 80, 330));
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = outlined(tree);
+    run(&config(), &model, &mut desktop, &mut ScriptedUi::default(), RunOptions::default());
+    let seen = texts(&model, 0);
+    assert!(seen.contains("password field \"Password\"\n"), "{seen}");
+    assert!(!seen.contains("typed-secret") && !seen.contains("ghp_"), "{seen}");
+
+    // An app the user keeps private is not written out: the task starts
+    // with a screenshot, in which that app is blanked.
+    let mut private = compose_window();
+    private.app = "1Password".into();
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = outlined(private);
+    run(&config(), &model, &mut desktop, &mut ScriptedUi::default(), RunOptions::default());
+    assert_eq!(image_count(&model.requests.borrow()[0]), 1);
+    assert!(!texts(&model, 0).contains("sam@example.com"));
+
+    // Nor is a page of a site the user has blocked.
+    let mut blocking = config();
+    blocking.sites.block = vec!["blocked.example".into()];
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = outlined(compose_window());
+    desktop.page = Some("https://blocked.example/inbox".into());
+    run(&blocking, &model, &mut desktop, &mut ScriptedUi::default(), RunOptions::default());
+    assert!(!texts(&model, 0).contains("sam@example.com"));
+
+    // Switched off, the task works from screenshots as before.
+    let mut off = config();
+    off.agent.outline = false;
+    let model = ScriptedModel::new(vec![done()]);
+    let mut desktop = outlined(compose_window());
+    run(&off, &model, &mut desktop, &mut ScriptedUi::default(), RunOptions::default());
+    assert_eq!(image_count(&model.requests.borrow()[0]), 1);
+}
+
+#[test]
+fn an_action_from_the_outline_passes_the_same_gate_and_the_same_lists() {
+    // The Send button, which macOS says is one: asked about by its label.
+    let model = ScriptedModel::new(vec![call(json!({"action": "click", "ref": "e1"})), done()]);
+    let mut desktop = outlined(compose_window());
+    desktop.controls = vec![((80, 96, 100, 20), Control { role: "AXButton".into(), label: "Send".into() })];
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(ui.confirmations.len(), 1);
+    assert_eq!(ui.confirmations[0].1, Reason::Control);
+    assert!(ui.prompts[0].contains("on the button \"Send\""), "{}", ui.prompts[0]);
+    assert!(desktop.performed().is_empty());
+
+    // An app the user's list keeps the agent out of: refused, not asked.
+    let mut listed = config();
+    listed.apps.never = vec!["Mail".into()];
+    let model = ScriptedModel::new(vec![call(json!({"action": "click", "ref": "e2"})), done()]);
+    let mut desktop = outlined(compose_window());
+    desktop.windows = Some(vec![app_window("Mail", 0, 0, 1512, 982)]);
+    let mut ui = ScriptedUi::default();
+    run(&listed, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(desktop.performed().is_empty() && ui.confirmations.is_empty());
+    assert!(texts(&model, 1).contains("Mail is on the user's list of apps that ClawDive never uses"));
+}
+
+#[test]
+fn actions_from_the_outline_that_change_nothing_hand_the_task_to_screenshots() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "ref": "e2"})),
+        call(json!({"action": "click", "ref": "e3"})),
+        done(),
+    ]);
+    let mut desktop = outlined(compose_window());
+    // A screen on which the clicks have no effect.
+    desktop.responsive = false;
+    run(&config(), &model, &mut desktop, &mut ScriptedUi::default(), RunOptions::default());
+    assert_eq!(image_count(&model.requests.borrow()[2]), 1);
+    assert!(texts(&model, 2).contains("the last actions changed nothing on the screen"));
+}

@@ -266,6 +266,9 @@ pub struct AgentConfig {
     /// Look again before a click or a drag, and do not make it if the spot
     /// it is aimed at has changed since the screenshot it was decided on.
     pub stale_check: bool,
+    /// Work from the front window's outline, as text, before any
+    /// screenshot is sent, where the desktop can read one.
+    pub outline: bool,
 }
 
 impl Default for AgentConfig {
@@ -283,6 +286,7 @@ impl Default for AgentConfig {
             resume_after_secs: 3,
             stall_steps: 4,
             stale_check: true,
+            outline: true,
         }
     }
 }
@@ -1099,6 +1103,12 @@ stall_steps = 4
 # drag ClawDive looks again, and if the spot it is aimed at has changed it
 # sends the model the new screen in place of acting. false turns this off.
 stale_check = true
+# Before a screenshot is sent, try the task from an outline of the window in
+# front: its buttons, fields and text as macOS describes them, in words. No
+# picture leaves the Mac for a task done that way, and a model that cannot
+# see pictures can do it. The task goes on with screenshots when the outline
+# does not show what it needs. Only the Mac app can read the outline.
+outline = true
 # "paste" enters text through the clipboard: exact, fast and untouched by
 # autocorrect, but it replaces the clipboard for a moment (plain text is put
 # back; a copied image or file is lost). "keys" types key by key instead.
