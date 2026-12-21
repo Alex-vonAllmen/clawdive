@@ -22,6 +22,8 @@
 
 **Apps are picked, not typed.** Settings lists the apps ClawDive may use and the apps kept out of screenshots as rows with the app's icon: a choice of Everything, Look only or Never for the first, a switch for the second, and Add an App… to pick one from the Applications folder. An app added this way is known by its bundle identifier, so it is recognised in every language and after it is renamed; `[apps]` and `private_apps` take a name or an identifier per line, and lines with names work as before. A prompt's Always Allow lists the app by identifier too. `open_app` is held to the lists by asking the desktop which app a name stands for. See [docs/sites-and-apps.md](docs/sites-and-apps.md).
 
+**Less waiting between steps.** A wait the model asks for after an action ends once the screen has held still for a moment, if that action had already changed what the screen shows; before, such a wait ran its full time because nothing further changed. A key press or typed text that another action of the same call follows is checked for a still screen sooner. The task log now ends with where the time went: the model, screenshots, actions, pauses and waiting for you.
+
 **The README leads with privacy.** What leaves the Mac at each stage, where each model runs, and every privacy setting are in one section. The long setup texts moved to [docs/mcp.md](docs/mcp.md), [docs/voice.md](docs/voice.md) and [docs/command-line-tools.md](docs/command-line-tools.md).
 
 None of the ten features has run on a real Mac yet.

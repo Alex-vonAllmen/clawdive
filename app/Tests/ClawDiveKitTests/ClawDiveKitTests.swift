@@ -761,8 +761,9 @@ final class ShortcutTextTests: XCTestCase {
         let ended = TaskLog.line(for: [
             "type": "finished", "outcome": "done", "steps": 7, "text": "Not achieved: no download link.",
             "usage": ["summary": ["usage: 7 model calls", "cost: $0.21"]],
+            "timings_ms": ["total": 41000, "summary": "time: 41.0s total: model 20.1s"],
         ])
-        XCTAssertEqual(ended, "ended: done after 7 step(s): Not achieved: no download link.\n          usage: 7 model calls\n          cost: $0.21")
+        XCTAssertEqual(ended, "ended: done after 7 step(s): Not achieved: no download link.\n          usage: 7 model calls\n          cost: $0.21\n          time: 41.0s total: model 20.1s")
         // Messages about the machinery are not part of the story.
         XCTAssertNil(TaskLog.line(for: ["type": "capture"]))
         XCTAssertNil(TaskLog.line(for: ["type": "call", "model_ms": 900]))

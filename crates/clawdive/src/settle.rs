@@ -37,6 +37,17 @@ pub fn is_change(changed: f32) -> bool {
     changed > STILL
 }
 
+/// The share of changed cells from which the screen shows something else
+/// than before: another page, a sheet, a window. A pressed button or a
+/// highlighted row is less.
+const ANOTHER_VIEW: f32 = 0.10;
+
+/// Whether a share of changed cells means that the screen shows something
+/// else than before, as opposed to a control that reacted.
+pub fn is_another_view(changed: f32) -> bool {
+    changed >= ANOTHER_VIEW
+}
+
 /// A screen reduced to the average brightness of each cell of a grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Print {
@@ -169,7 +180,8 @@ impl Look {
         (self.raw, self.decoded)
     }
 
-    fn print(&mut self) -> Result<&Print> {
+    /// The look as a coarse grid of brightness.
+    pub fn print(&mut self) -> Result<&Print> {
         if self.print.is_none() {
             self.print = Some(Print::of(self.image()?));
         }

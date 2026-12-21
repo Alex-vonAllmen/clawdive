@@ -729,6 +729,9 @@ fn finished(
             "pauses": ms(timings.settle),
             "decision": ms(timings.decision),
             "user": ms(timings.user),
+            "check": ms(timings.check),
+            // The same in a line, for a host that keeps a record of tasks.
+            "summary": timings.summary(totals.calls),
         },
     })
 }

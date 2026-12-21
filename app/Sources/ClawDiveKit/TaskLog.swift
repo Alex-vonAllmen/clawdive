@@ -117,6 +117,11 @@ public final class TaskLog {
             if let usage = message["usage"] as? JSONObject, let summary = usage["summary"] as? [String] {
                 line += summary.map { "\n          \($0)" }.joined()
             }
+            // Where the task's time went: the model, the screenshots, the
+            // actions, the pauses, and waiting for the user.
+            if let timings = message["timings_ms"] as? JSONObject, let summary = timings["summary"] as? String {
+                line += "\n          \(summary)"
+            }
             return line
         default:
             return nil

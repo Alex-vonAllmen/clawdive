@@ -174,6 +174,15 @@ pub struct Agent<'a> {
     /// kept as long as nothing has happened since. It is the screenshot the
     /// model gets next, which saves capturing the same screen again.
     settled: Option<Look>,
+    /// The screen as it last was at rest, as a coarse grid: the screenshot
+    /// the model was sent, or the look an action's settling ended with.
+    /// With a mark of the capture it was made from, so that a capture that
+    /// is the same bytes need not be decoded to be known as the same.
+    rest: Option<(u64, Print)>,
+    /// How much of the screen changed across the action just performed,
+    /// from rest to rest. `None` if the screen did not come to rest, and
+    /// once anything else has happened.
+    across: Option<f32>,
     /// What is kept out of screenshots: private apps and secrets.
     guard: ScreenGuard,
     /// What was kept out of the screenshot the model is looking at.
@@ -285,6 +294,15 @@ fn shows_notifications(owner: &str) -> bool {
         "notification center" | "notification centre" | "notificationcenter" | "mitteilungszentrale"
     )
 }
+
+/// A key press or typed text that another action of the same call follows
+/// is first looked at this long after it, and then at this interval, in
+/// place of the configured times where those are longer.
+const QUICK_SETTLE_FIRST: Duration = Duration::from_millis(40);
+const QUICK_SETTLE_BETWEEN: Duration = Duration::from_millis(70);
+/// How long the screen has to have held still, counted from the start of
+/// a wait, for the wait to end on a change that the action before it made.
+const STILL_AFTER_CHANGE: Duration = Duration::from_millis(400);
 
 /// How far the pointer has to be from where it was last known to be for
 /// the user to have moved it, in points. Below this it is a trembling hand
@@ -517,6 +535,8 @@ impl<'a> Agent<'a> {
             commander: None,
             runner: None,
             settled: None,
+            rest: None,
+            across: None,
             guard,
             guarded: Guarded::default(),
             told: None,
@@ -1086,6 +1106,10 @@ impl<'a> Agent<'a> {
             Some(look) => look,
             None => Look::new(self.desktop.capture()?),
         };
+        // What the screen looks like at rest, to tell how much the next
+        // action changes it.
+        self.note_rest(&mut look, false);
+        self.across = None;
         // Kept to tell, after the next step, whether it changed anything.
         self.seen_before = self.seen.take();
         if self.config.agent.stall_steps > 0 || self.config.agent.stale_check {
@@ -1542,27 +1566,38 @@ impl<'a> Agent<'a> {
     /// this is a plain pause. Otherwise the screen is looked at repeatedly
     /// until two looks in a row show the same thing or the longest wait is
     /// over. The last look is kept as the next screenshot.
-    fn settle(&mut self) {
+    ///
+    /// `quick` is for a key press or typed text that another action of the
+    /// same call follows: the first look comes sooner and the looks closer
+    /// together. What a key does shows within a frame or two, and the
+    /// screen still has to hold still before the next action goes ahead.
+    fn settle(&mut self, quick: bool) {
         let screen = &self.config.screen;
         let started = Instant::now();
         self.settled = None;
+        self.across = None;
         if screen.settle == Settle::Fixed || self.options.dry_run {
             std::thread::sleep(Duration::from_millis(screen.settle_ms));
             self.timings.settle += started.elapsed();
             return;
         }
-        let (least, longest, between) = (
+        let (mut least, longest, mut between) = (
             Duration::from_millis(screen.settle_min_ms),
             Duration::from_millis(screen.settle_max_ms),
             Duration::from_millis(screen.settle_poll_ms),
         );
+        if quick {
+            least = least.min(QUICK_SETTLE_FIRST);
+            between = between.min(QUICK_SETTLE_BETWEEN);
+        }
         // Give the change time to begin: two looks taken at once after a
         // click would agree before anything had moved.
         std::thread::sleep(least);
         let mut watch = Watch::new();
         let mut earlier: Option<Look> = None;
         let mut looks = 0u32;
-        let last = loop {
+        let mut came_to_rest = false;
+        let mut last = loop {
             let looked = Instant::now();
             let mut look = match self.desktop.capture() {
                 Ok(raw) => Look::new(raw),
@@ -1575,6 +1610,7 @@ impl<'a> Agent<'a> {
                 .as_mut()
                 .is_some_and(|earlier| watch.observe(look.changed_since(earlier)) == Verdict::Settled);
             if settled || started.elapsed() >= longest {
+                came_to_rest = settled;
                 break Some(look);
             }
             earlier = Some(look);
@@ -1588,9 +1624,38 @@ impl<'a> Agent<'a> {
                 std::thread::sleep(rest);
             }
         }
+        // How much the action changed, from rest to rest: a wait that
+        // follows goes by it.
+        if let Some(look) = last.as_mut() {
+            self.note_rest(look, came_to_rest);
+        }
         self.settled = last;
         self.timings.settle += started.elapsed();
         self.trace(&format!("\tsettled after {} in {looks} look(s)", seconds(started.elapsed())));
+    }
+
+    /// Takes `look` as the screen at rest. With `across`, how much it
+    /// differs from the rest before is kept as what the action just
+    /// performed changed.
+    fn note_rest(&mut self, look: &mut Look, across: bool) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        look.raw.bytes.hash(&mut hasher);
+        let mark = hasher.finish();
+        if let Some((known, _)) = &self.rest {
+            // The same capture as before: nothing to decode or compare.
+            if *known == mark {
+                if across {
+                    self.across = Some(0.0);
+                }
+                return;
+            }
+        }
+        let Ok(now) = look.print().cloned() else { return };
+        if across {
+            self.across = self.rest.as_ref().map(|(_, before)| before.changed(&now));
+        }
+        self.rest = Some((mark, now));
     }
 
     /// Whether the screen around any of `points` differs now from the
@@ -1625,22 +1690,32 @@ impl<'a> Agent<'a> {
     /// changes, the wait runs its full time. The last look is kept as the
     /// next screenshot.
     ///
-    /// Returns how long it waited and whether the screen changed.
-    fn wait_for_change(&mut self, ms: u64) -> (Duration, bool) {
+    /// The change may have come already. A model clicks a link and asks
+    /// for a wait in the same call; by the time the click has settled, the
+    /// new page is often there, and nothing further changes. Where the
+    /// action before the wait left the screen showing something else, and
+    /// at rest, the wait is over once the screen has held still a little
+    /// longer. In the first task log looked at, waits that ran their full
+    /// time after the page had loaded were a fifth of the task.
+    ///
+    /// Returns how long it waited, whether the screen changed, and whether
+    /// the change was the one the action before had made.
+    fn wait_for_change(&mut self, ms: u64) -> (Duration, bool, bool) {
         let screen = &self.config.screen;
         let started = Instant::now();
         let longest = Duration::from_millis(ms);
         let between = Duration::from_millis(screen.settle_poll_ms.max(50));
+        let came_before = self.across.take().is_some_and(crate::settle::is_another_view);
         self.settled = None;
         // Too short to watch, or nothing to watch with.
         if screen.settle == Settle::Fixed || self.options.dry_run || longest < between * 3 {
             std::thread::sleep(longest);
             self.timings.settle += started.elapsed();
-            return (started.elapsed(), true);
+            return (started.elapsed(), true, false);
         }
         let mut watch = Watch::new();
         let mut earlier: Option<Look> = None;
-        let mut changed = false;
+        let mut changed = came_before;
         let mut looks = 0u32;
         let last = loop {
             let looked = Instant::now();
@@ -1653,7 +1728,9 @@ impl<'a> Agent<'a> {
                 let difference = look.changed_since(earlier);
                 if !changed {
                     changed = crate::settle::is_change(difference);
-                } else if watch.observe(difference) == Verdict::Settled {
+                } else if watch.observe(difference) == Verdict::Settled
+                    && (!came_before || started.elapsed() >= STILL_AFTER_CHANGE)
+                {
                     break Some(look);
                 }
             }
@@ -1670,15 +1747,24 @@ impl<'a> Agent<'a> {
                 std::thread::sleep(rest);
             }
         }
+        let mut last = last;
+        if let Some(look) = last.as_mut() {
+            self.note_rest(look, false);
+        }
         self.settled = last;
         self.timings.settle += started.elapsed();
+        let early = came_before && started.elapsed() < longest;
         self.trace(&format!(
             "\twaited {} of at most {} in {looks} look(s){}",
             seconds(started.elapsed()),
             seconds(longest),
-            if changed { "" } else { ", nothing changed" }
+            match (changed, early) {
+                (_, true) => ", the change came with the action before",
+                (true, false) => "",
+                (false, false) => ", nothing changed",
+            }
         ));
-        (started.elapsed(), changed)
+        (started.elapsed(), changed, early)
     }
 
     fn trace(&self, line: &str) {
@@ -2677,9 +2763,16 @@ impl<'a> Agent<'a> {
                     Action::Wait { ms } => {
                         // The model waited for something to change: the
                         // wait ends when it has, or after the time asked for.
-                        let (waited, changed) = self.wait_for_change(*ms);
+                        let (waited, changed, early) = self.wait_for_change(*ms);
                         screen_may_have_changed = true;
-                        results.push(ActionResult::ok(if changed {
+                        results.push(ActionResult::ok(if early {
+                            format!(
+                                "Waited {} ms. The action before had already changed the screen, and it has \
+                                 been still since, so the wait ended early. If what you waited for is not \
+                                 there yet, wait again.",
+                                waited.as_millis()
+                            )
+                        } else if changed {
                             format!("Waited {} ms.", waited.as_millis())
                         } else {
                             format!(
@@ -3049,7 +3142,12 @@ impl<'a> Agent<'a> {
                                 if !failed {
                                     done_so_far.push(step.describe());
                                 }
-                                self.settle();
+                                // Text and keys that another action of
+                                // this call follows are settled quickly.
+                                let keyboard =
+                                    matches!(step.action, Action::Key { .. } | Action::Type { .. });
+                                let followed = index + 1 < planned.run.min(steps.len());
+                                self.settle(keyboard && followed && !failed);
                                 screen_may_have_changed = true;
                                 if failed {
                                     results.push(ActionResult::failed(text));
