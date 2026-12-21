@@ -1517,14 +1517,14 @@ fn a_wait_the_model_asks_for_ends_when_the_screen_has_changed_and_settled() {
 #[test]
 fn a_wait_ends_early_when_the_action_before_it_brought_what_was_waited_for() {
     // Return is pressed and the page is there by the time the key press has
-    // settled. The five seconds the model then asks for are not sat out.
-    let script = || {
+    // settled. The twenty seconds the model then asks for are not sat out.
+    let script = |ms: u64| {
         ScriptedModel::new(vec![
-            call(json!({"actions": [{"action": "key", "keys": "return"}, {"action": "wait", "ms": 5000}]})),
+            call(json!({"actions": [{"action": "key", "keys": "return"}, {"action": "wait", "ms": ms}]})),
             call(json!({"action": "done", "summary": "ok"})),
         ])
     };
-    let model = script();
+    let model = script(20_000);
     let mut desktop = MockDesktop::new();
     // The opening screenshot shows the old page; every look after it the new one.
     desktop.next_captures = [None].into();
@@ -1535,7 +1535,8 @@ fn a_wait_ends_early_when_the_action_before_it_brought_what_was_waited_for() {
     let outcome = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("load it");
     assert!(matches!(outcome, Outcome::Done { steps: 2, .. }), "{outcome:?}");
     let took = started.elapsed();
-    assert!(took < std::time::Duration::from_millis(2500), "waited {took:?}");
+    // Far below the time asked for, even where a look takes a slow machine a second.
+    assert!(took < std::time::Duration::from_millis(10_000), "waited {took:?}");
     // Not at once either: the screen has to hold still a little longer.
     assert!(took >= std::time::Duration::from_millis(400), "waited {took:?}");
     let said = result_text(&model, 1);
@@ -1544,12 +1545,12 @@ fn a_wait_ends_early_when_the_action_before_it_brought_what_was_waited_for() {
     // A control that reacted is not what a wait is for: after a key press
     // that changes little, the wait watches for a change as before, and
     // runs its full time when none comes.
-    let model = script();
+    let model = script(1500);
     let mut desktop = MockDesktop::new();
     let mut ui = ScriptedUi::default();
     let started = std::time::Instant::now();
     Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("load it");
-    assert!(started.elapsed() >= std::time::Duration::from_millis(5000), "waited {:?}", started.elapsed());
+    assert!(started.elapsed() >= std::time::Duration::from_millis(1500), "waited {:?}", started.elapsed());
     assert!(result_text(&model, 1).contains("Nothing on the screen changed"));
 }
 
