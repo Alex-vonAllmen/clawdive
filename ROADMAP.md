@@ -444,6 +444,10 @@ Tasks on the screen often need credentials. Two paths, macOS first:
 
 When adding a task, the user stores the credentials and assigns them to that task, so that the agent can use them without a prompt on each run and without the user typing them again.
 
+**Status: path A is built in a first form, not yet run on a real Mac.** See [docs/credentials.md](docs/credentials.md). Passwords are kept in the Keychain through the `security` tool, as API keys are; a shared keychain group is not used, since it needs a signed app. The model names a credential and never sees it: the engine types it, into a password field only, on the credential's site only, after the gate. A saved task can be given credentials, which it then fills in without a question; anything else is asked about each time, and not filled in at all where nobody is asked. A password filled in is blanked for the rest of the task wherever it is read.
+
+Still open: one-time codes and passkeys; reading the user's existing passwords (which needs the entitlement); the store on Windows and Linux; and a real Mac.
+
 Where it meets what exists: ClawDive now refuses to type into password fields, because a password it could type would have passed through the model. This idea is the other half of that rule, not a contradiction of it: the engine would fill the field itself from the store, for a task the user assigned the credential to, and the model would only ever say "fill in the credential for this site", never see it. The password would also have to be kept out of the screenshot that follows. The Keychain is already used for API keys, through the `security` tool; a shared keychain group needs a signed app with an entitlement, which the project does not have yet.
 
 ## Open

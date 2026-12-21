@@ -66,6 +66,7 @@ The review window shows the name, the steps, and how the task runs. Change what 
 | **Approval: as I have it set** | The approval gate as configured: sending, deleting and the like are asked about. |
 | **Approval: without questions** | Nothing is asked, except at the steps ticked Ask. The task is then kept to its own apps and sites and the ones on your lists. |
 | **Apps and sites it uses** | Allowed for this task's runs, on top of your lists. What you blocked stays blocked. |
+| **Credentials it may fill in** | Stored credentials, by name, that this task has filled in without a question. Any other is asked about each time. See [credentials.md](credentials.md). |
 
 ### How a marked step is enforced
 
@@ -134,7 +135,6 @@ ask = true
 
 - **A schedule.** Running a saved task at set times.
 - **Starting one by describing it.** Only the name starts it. Matching a description would cost a model call before every task, or guess; and a task that may run without questions should not start on a guess.
-- **Credentials.** A step that says "sign in with the saved credential" has nothing to sign in with yet. That is the next item.
 - **Steps from a run.** A task the agent just carried out could be saved the same way, from its own record.
 - **Secrets blacked out in the pictures of a recording.**
 

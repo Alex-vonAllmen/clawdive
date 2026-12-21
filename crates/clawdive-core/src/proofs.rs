@@ -11,8 +11,8 @@ use crate::batch::{plan, Held, Kind, MAX_BATCH};
 use crate::budget::Budget;
 use crate::geometry::{in_stop_corner, map_point, CoordSpace, Size};
 use crate::policy::{
-    authorize_in, command_risk, decide, listed_risk, Authorization, ConfirmMode, Decision, Facts, Reason,
-    Risk,
+    authorize_in, command_risk, credential_risk, decide, listed_risk, Authorization, ConfirmMode, Decision,
+    Facts, Reason, Risk,
 };
 
 fn any_mode() -> ConfirmMode {
@@ -24,7 +24,7 @@ fn any_mode() -> ConfirmMode {
 }
 
 fn any_reason() -> Reason {
-    match kani::any::<u8>() % 11 {
+    match kani::any::<u8>() % 12 {
         0 => Reason::DeclaredByModel,
         1 => Reason::DeleteShortcut,
         2 => Reason::SendShortcut,
@@ -35,6 +35,7 @@ fn any_reason() -> Reason {
         7 => Reason::Control,
         8 => Reason::Site,
         9 => Reason::App,
+        10 => Reason::Credential,
         _ => Reason::EveryAction,
     }
 }
@@ -133,6 +134,7 @@ fn check_token(action: Action) {
         on_consequential_control: kani::any(),
         unlisted_site: kani::any(),
         unlisted_app: kani::any(),
+        credential_assigned: kani::any(),
     };
     let off_list = facts.unlisted_site || facts.unlisted_app;
     let on_control = matches!(action, Action::Click { .. }) && facts.on_consequential_control;
@@ -191,6 +193,38 @@ fn what_the_lists_do_not_cover_is_asked_about() {
     }
     if let Risk::Consequential(_) = before {
         assert!(risk == before);
+    }
+}
+
+/// The rule for stored credentials, for every mode, declaration,
+/// assignment and answer.
+///
+/// Filling one in is asked about unless confirmation is off, or the user
+/// assigned the credential to the saved task that is running and neither
+/// the model's declaration nor `Always` mode asks anyway. After a question
+/// it happens only on a yes, and never after a no.
+///
+/// With confirmation off the gate asks about nothing; that a credential is
+/// then not filled in at all unless it is assigned is the agent's rule,
+/// applied before the gate, and is tested, not proved.
+#[kani::proof]
+fn a_credential_is_filled_in_unasked_only_for_the_task_it_was_given_to() {
+    let mode = any_mode();
+    let declared: bool = kani::any();
+    let assigned: bool = kani::any();
+    let risk = credential_risk(declared, assigned);
+
+    let must_ask = match mode {
+        ConfirmMode::Always => true,
+        ConfirmMode::Risky => declared || !assigned,
+        ConfirmMode::Never => false,
+    };
+    assert!(matches!(decide(mode, risk, true, None), Decision::Ask(_)) == must_ask);
+    if must_ask {
+        assert!(decide(mode, risk, true, Some(true)) == Decision::Execute);
+        assert!(decide(mode, risk, true, Some(false)) == Decision::Decline);
+    } else {
+        assert!(decide(mode, risk, true, None) == Decision::Execute);
     }
 }
 

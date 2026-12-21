@@ -156,7 +156,16 @@ pub struct Redactor {
     enabled: bool,
     rules: Vec<Rule>,
     extra: Vec<Regex>,
+    /// Passwords the agent filled in during this task. They are blanked
+    /// wherever they turn up, also when the other rules are switched off.
+    filled: Vec<String>,
 }
+
+/// The shortest password that is looked for in text. A shorter one would
+/// blank ordinary words.
+const SHORTEST_FILLED: usize = 4;
+/// What stands in for a password that was filled in.
+const FILLED_LABEL: &str = "stored credential";
 
 impl Redactor {
     /// A redactor with the built-in rules and the user's own patterns.
@@ -169,16 +178,49 @@ impl Redactor {
                     .with_context(|| format!("privacy.patterns: {pattern:?} is not a valid pattern"))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Redactor { enabled: config.redact, rules: rules(), extra })
+        Ok(Redactor { enabled: config.redact, rules: rules(), extra, filled: Vec::new() })
+    }
+
+    /// Has `password`, one the agent filled in, blanked from now on
+    /// wherever it turns up word for word.
+    pub fn also_blank(&mut self, password: &crate::credentials::Secret) {
+        let password = password.expose();
+        if password.chars().count() >= SHORTEST_FILLED && !self.filled.iter().any(|known| known == password) {
+            self.filled.push(password.to_string());
+        }
+    }
+
+    /// Whether a password the agent filled in is to be looked for.
+    pub fn has_filled(&self) -> bool {
+        !self.filled.is_empty()
+    }
+
+    /// Whether `text`, read off the screen, holds a password the agent
+    /// filled in. Reading text from a picture puts blanks where there are
+    /// none and drops them where there are, so blanks are not compared.
+    pub fn shows_filled(&self, text: &str) -> bool {
+        let squeezed: String = text.chars().filter(|character| !character.is_whitespace()).collect();
+        self.filled.iter().any(|password| {
+            let wanted: String = password.chars().filter(|character| !character.is_whitespace()).collect();
+            !wanted.is_empty() && squeezed.contains(&wanted)
+        })
     }
 
     /// Returns `text` with what looks like a secret replaced by a note.
     pub fn redact(&self, text: &str) -> Redacted {
-        if !self.enabled {
-            return Redacted { text: text.to_string(), found: BTreeMap::new() };
-        }
         let mut found: BTreeMap<String, usize> = BTreeMap::new();
         let mut text = text.to_string();
+        // What the agent itself filled in comes first and is not optional.
+        for password in &self.filled {
+            let hits = text.matches(password.as_str()).count();
+            if hits > 0 {
+                text = text.replace(password.as_str(), &format!("[withheld: {FILLED_LABEL}]"));
+                *found.entry(FILLED_LABEL.to_string()).or_default() += hits;
+            }
+        }
+        if !self.enabled {
+            return Redacted { text, found };
+        }
         for rule in &self.rules {
             let mut hits = 0;
             let replaced = rule.pattern.replace_all(&text, |captures: &Captures<'_>| {
@@ -219,6 +261,42 @@ mod tests {
 
     fn redact(text: &str) -> String {
         redactor().redact(text).text
+    }
+
+    #[test]
+    fn a_password_the_agent_filled_in_is_blanked_wherever_it_turns_up() {
+        use crate::credentials::Secret;
+        // Also with every other rule switched off.
+        let mut off = Redactor::new(&PrivacyConfig { redact: false, ..PrivacyConfig::default() }).unwrap();
+        assert!(!off.has_filled());
+        let plain = "the value is correct horse battery, twice: correct horse battery";
+        assert_eq!(off.redact(plain).text, plain);
+        off.also_blank(&Secret::new("correct horse battery"));
+        off.also_blank(&Secret::new("correct horse battery"));
+        assert!(off.has_filled());
+        let blanked = off.redact(plain);
+        assert_eq!(
+            blanked.text,
+            "the value is [withheld: stored credential], twice: [withheld: stored credential]"
+        );
+        assert_eq!(blanked.found.get("stored credential"), Some(&2));
+        // With the rules on, both kinds are blanked.
+        let mut on = redactor();
+        on.also_blank(&Secret::new("Tr0ub4dor&3"));
+        let both = on.redact(&format!("pw Tr0ub4dor&3 and token ghp_{}", "a1B2".repeat(9)));
+        assert!(!both.text.contains("Tr0ub4dor") && !both.text.contains("ghp_"), "{}", both.text);
+
+        // Read off a screen, blanks come and go; the password is still found.
+        assert!(off.shows_filled("Password: correct horse battery"));
+        assert!(off.shows_filled("correcthorse battery"));
+        assert!(off.shows_filled("c o r r e c t horsebattery!"));
+        assert!(!off.shows_filled("correct horse"));
+        assert!(!off.shows_filled(""));
+        // One too short to tell from ordinary text is not looked for.
+        let mut short = redactor();
+        short.also_blank(&Secret::new("abc"));
+        assert!(!short.has_filled());
+        assert_eq!(short.redact("abc abc").text, "abc abc");
     }
 
     #[test]

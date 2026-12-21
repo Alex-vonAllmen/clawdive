@@ -134,6 +134,17 @@ pub trait Desktop {
     /// `clawdive_core::policy::authorize`.
     fn perform(&mut self, approved: &Approved, frame: &Frame) -> Result<()>;
 
+    /// Types a part of a stored credential into the field that has the
+    /// keyboard's focus. `approved` is the `fill` action the gate let
+    /// through; `text` is what to type, which the action itself never
+    /// holds.
+    ///
+    /// It is typed key by key, never put on the clipboard, and never
+    /// written to a log.
+    fn fill(&mut self, _approved: &Approved, _text: &crate::credentials::Secret) -> Result<()> {
+        Err(anyhow!("this desktop cannot fill in a stored credential"))
+    }
+
     /// The pointer's position in input-event units, if it can be read.
     fn pointer(&mut self) -> Option<(i64, i64)> {
         None

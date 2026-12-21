@@ -5,6 +5,7 @@
 
 use crate::commands::CommandRunner;
 use crate::config::{Config, Settle, ToolMode, UserInput};
+use crate::credentials::{Credential, Secret, Vault};
 use crate::desktop::{prepare_look, Area, Desktop, Frame, Shot, Window};
 use crate::lists::{is_browser, Lists, Ruling};
 use crate::llm::pricing::{CallUsage, Totals};
@@ -15,7 +16,7 @@ use crate::screenguard::{Guarded, ScreenGuard};
 use crate::settle::{Look, Print, Verdict, Watch};
 use crate::ui::{Report, Ui};
 use anyhow::{anyhow, Result};
-use clawdive_core::action::{Action, OffApp, Step};
+use clawdive_core::action::{Action, FillPart, OffApp, Step};
 use clawdive_core::apps::{self, Right};
 use clawdive_core::batch::{self, Held, Kind};
 use clawdive_core::budget::Budget;
@@ -177,6 +178,14 @@ pub struct Agent<'a> {
     /// The approval gate's mode for the stretch of a saved task that is
     /// running, where that differs from the configured one.
     confirm_override: Option<ConfirmMode>,
+    /// Where the user's credentials are kept. `None` if that cannot be told.
+    vault: Option<Vault>,
+    /// The credentials the saved task that is running may have filled in
+    /// without a question.
+    assigned: Vec<String>,
+    /// The passwords filled in during this task. They are blanked wherever
+    /// they turn up afterwards, in a tool's output as on the screen.
+    filled: Vec<Secret>,
     /// Whether the user has been told that the desktop cannot say which
     /// app an action goes to.
     told_no_apps: bool,
@@ -336,6 +345,9 @@ impl<'a> Agent<'a> {
             idle_steps: 0,
             lists,
             confirm_override: None,
+            vault: Vault::of_the_user().ok(),
+            assigned: Vec::new(),
+            filled: Vec::new(),
             told_no_apps: false,
         }
     }
@@ -353,6 +365,141 @@ impl<'a> Agent<'a> {
         self.commander = Some((commander, mode));
         self.runner = Some(runner);
         self
+    }
+
+    /// Has the agent use `vault` for stored credentials, in place of the
+    /// user's own.
+    pub fn with_vault(mut self, vault: Vault) -> Agent<'a> {
+        self.vault = Some(vault);
+        self
+    }
+
+    /// Checks a `fill` before it is put to the gate: that there is such a
+    /// credential, that it belongs where the focus is, and that a password
+    /// would go into a password field. The error is for the model.
+    ///
+    /// Nothing secret is touched here. The password is fetched once the
+    /// gate has let the action through.
+    fn fill_objection(
+        &mut self,
+        name: &str,
+        part: FillPart,
+        mode: ConfirmMode,
+    ) -> std::result::Result<Credential, String> {
+        let hand_over = "Ask the user to sign in themselves (use \"ask\"), then go on.";
+        let Some(vault) = &self.vault else {
+            return Err(format!("No credentials are stored on this machine. {hand_over}"));
+        };
+        let credential = match vault.find(name) {
+            Ok(Some(credential)) => credential,
+            Ok(None) => {
+                let known: Vec<String> = vault
+                    .list()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|known| format!("{:?}", known.name))
+                    .collect();
+                return Err(if known.is_empty() {
+                    format!("There is no stored credential named {name:?}, or any other. {hand_over}")
+                } else {
+                    format!(
+                        "There is no stored credential named {name:?}. The stored ones are: {}. If none of \
+                         them is for this, {}",
+                        known.join(", "),
+                        hand_over.to_lowercase()
+                    )
+                });
+            }
+            Err(error) => {
+                return Err(format!("The stored credentials could not be read: {error:#}. {hand_over}"))
+            }
+        };
+        // Only where it belongs: on a page of its site, or in its app.
+        let page = self.desktop.page_address().and_then(|address| sites::place(&address));
+        let front = self
+            .desktop
+            .windows()
+            .and_then(|list| list.into_iter().find(|window| window.ordinary))
+            .map(|window| window.app)
+            .or_else(|| self.desktop.frontmost());
+        credential.fits(page.as_ref(), front.as_deref())?;
+        match part {
+            FillPart::Username if credential.username.is_empty() => {
+                return Err(format!(
+                    "The credential {name:?} has no user name stored, only a password. If the field needs one, \
+                     {}",
+                    hand_over.to_lowercase()
+                ));
+            }
+            FillPart::Username => {}
+            // Into a field that hides what is typed, and nowhere else: the
+            // next screenshot must not show it.
+            FillPart::Password => match self.desktop.password_field_focused() {
+                Some(true) => {}
+                Some(false) => {
+                    return Err("The keyboard's focus is not in a password field, and a password is filled \
+                                into a password field only. Click the password field, then send the fill again."
+                        .to_string())
+                }
+                None => {
+                    return Err(format!(
+                        "ClawDive cannot tell here whether the focus is in a password field, so the password \
+                         is not filled in. {hand_over}"
+                    ))
+                }
+            },
+        }
+        // Outside a task it was given to, a credential needs the user's
+        // yes. Where nobody is asked, there is none to be had.
+        if mode == ConfirmMode::Never && !self.assigned.iter().any(|assigned| assigned == name) {
+            return Err(format!(
+                "The credential {name:?} is not one this task was given, and nobody is asked in this run, so \
+                 it is not filled in. Say in \"done\" that the task needs it."
+            ));
+        }
+        Ok(credential)
+    }
+
+    /// Types a part of a credential, after the gate has let the `fill`
+    /// through. A password is from then on blanked wherever it is read.
+    fn fill_now(
+        &mut self,
+        approved: &clawdive_core::policy::Approved,
+        credential: &Credential,
+        part: FillPart,
+    ) -> Result<()> {
+        // An approval prompt may have been open for minutes since the
+        // checks were made. Where the focus is, and on which page, is
+        // looked at once more, at the last moment before anything is typed.
+        if part == FillPart::Password && self.desktop.password_field_focused() != Some(true) {
+            return Err(anyhow!(
+                "the keyboard's focus is no longer in a password field, so nothing was typed. Click the \
+                 password field and send the fill again"
+            ));
+        }
+        let page = self.desktop.page_address().and_then(|address| sites::place(&address));
+        let front = self
+            .desktop
+            .windows()
+            .and_then(|list| list.into_iter().find(|window| window.ordinary))
+            .map(|window| window.app)
+            .or_else(|| self.desktop.frontmost());
+        credential.fits(page.as_ref(), front.as_deref()).map_err(|objection| anyhow!(objection))?;
+        let text = match part {
+            FillPart::Username => Secret::new(credential.username.clone()),
+            FillPart::Password => self
+                .vault
+                .as_ref()
+                .ok_or_else(|| anyhow!("no credentials are stored"))?
+                .password(&credential.name)?,
+        };
+        // Known to the guard before it is typed: whatever is read off the
+        // screen from here on is checked for it.
+        if part == FillPart::Password {
+            self.guard.also_blank(&text);
+            self.filled.push(text.clone());
+        }
+        self.desktop.fill(approved, &text)
     }
 
     fn shoot(&mut self, label: &str) -> Result<Shot> {
@@ -644,7 +791,7 @@ impl<'a> Agent<'a> {
                 )
             }),
             // Keys go to the app in front, whichever that is by now.
-            Action::Type { .. } | Action::Key { .. } => {
+            Action::Type { .. } | Action::Key { .. } | Action::Fill { .. } => {
                 let Some(windows) = self.desktop.windows() else {
                     return Some(
                         "ClawDive could not check which app is in front, so nothing was typed.".to_string(),
@@ -940,8 +1087,10 @@ impl<'a> Agent<'a> {
         self.totals = Totals::default();
         self.timings = Timings::default();
         let started = Instant::now();
+        self.assigned = task.credentials.clone();
         let outcome = self.run_stretches(task);
         self.confirm_override = None;
+        self.assigned.clear();
         self.timings.total = started.elapsed();
         outcome
     }
@@ -1065,13 +1214,18 @@ impl<'a> Agent<'a> {
         let tools = if native { vec![prompt::commander_tool_spec()] } else { Vec::new() };
         // The configuration was validated when it was loaded, so the user's
         // patterns compile; should they not, the built-in rules still apply.
-        let redactor = crate::privacy::Redactor::new(&self.config.privacy)
+        let mut redactor = crate::privacy::Redactor::new(&self.config.privacy)
             .or_else(|_| {
                 let built_in =
                     crate::config::PrivacyConfig { patterns: Vec::new(), ..self.config.privacy.clone() };
                 crate::privacy::Redactor::new(&built_in)
             })
             .expect("the built-in patterns are valid");
+        // A password filled in earlier in this task stays out of what a
+        // tool prints, too.
+        for password in &self.filled {
+            redactor.also_blank(password);
+        }
         let opening = format!("Task: {task}\n\nIt is now {}.", crate::commands::now_for_model());
         let mut turns = vec![Turn::User(vec![Part::Text(opening)])];
         // What was run and how it went, for the screen stage if it comes to that.
@@ -1405,12 +1559,19 @@ impl<'a> Agent<'a> {
             Err(error) => return Outcome::Failed { error: format!("{error:#}"), steps: 0 },
         };
         let mut frame = Frame { space, image: first.image.size, screen: first.screen };
-        let system = prompt::system_prompt(
+        let mut system = prompt::system_prompt(
             self.config.model.tool_mode,
             space,
             first.image.size,
             self.config.agent.max_steps,
         );
+        // The names of the stored credentials and what each is for. Never
+        // more than that.
+        let stored = self.vault.as_ref().and_then(|vault| vault.list().ok()).unwrap_or_default();
+        if let Some(told) = crate::credentials::for_model(&stored) {
+            system.push_str("\n\n");
+            system.push_str(&told);
+        }
         let tools = if native { vec![prompt::tool_spec()] } else { Vec::new() };
         let opening = match tried.as_deref().map(str::trim).filter(|tried| !tried.is_empty()) {
             Some(tried) => format!("Task: {task}\n\n{tried}\n\n{}", self.caption("The current screen:")),
@@ -1780,6 +1941,29 @@ impl<'a> Agent<'a> {
                             }
                         };
 
+                        // A stored credential: is there one of that name,
+                        // does it belong here, would a password go into a
+                        // password field. What fails is refused here.
+                        let mut fill: Option<(Credential, FillPart)> = None;
+                        if let Action::Fill { credential, part } = &step.action {
+                            match self.fill_objection(credential, *part, mode) {
+                                Ok(found) => fill = Some((found, *part)),
+                                Err(objection) => {
+                                    self.ui.report(&Report::Result {
+                                        ok: false,
+                                        text: "the credential was not filled in".into(),
+                                    });
+                                    self.trace(&format!(
+                                        "{number}\tnot filled in: {}",
+                                        step.action.describe()
+                                    ));
+                                    results.push(ActionResult::failed(objection));
+                                    stopped = Some("an earlier action in this call failed");
+                                    break;
+                                }
+                            }
+                        }
+
                         // What the desktop says a click lands on. A button
                         // or link whose label says that it sends, pays,
                         // deletes or publishes is asked about, whatever the
@@ -1807,6 +1991,9 @@ impl<'a> Agent<'a> {
 
                         facts.unlisted_site = beyond.site.is_some();
                         facts.unlisted_app = beyond.app.is_some();
+                        facts.credential_assigned = fill
+                            .as_ref()
+                            .is_some_and(|(credential, _)| self.assigned.contains(&credential.name));
 
                         // Every action of a batch passes the gate on its own.
                         let desktop = &mut *self.desktop;
@@ -1876,6 +2063,24 @@ impl<'a> Agent<'a> {
                                 }
                                 let (text, failed) = if self.options.dry_run {
                                     ("Dry run: the action was not executed.".to_string(), false)
+                                } else if let Some((credential, part)) = &fill {
+                                    // The password is fetched here, after
+                                    // the gate, and goes to the desktop
+                                    // and nowhere else.
+                                    match self.fill_now(&approved, credential, *part) {
+                                        Ok(()) => (
+                                            format!(
+                                                "Filled in the {} of {:?}. You are not shown it.",
+                                                part.name(),
+                                                credential.name
+                                            ),
+                                            false,
+                                        ),
+                                        Err(error) => (
+                                            format!("The credential could not be filled in: {error:#}"),
+                                            true,
+                                        ),
+                                    }
                                 } else {
                                     match self.desktop.perform(&approved, &frame) {
                                         Ok(()) => ("Done.".to_string(), false),

@@ -128,6 +128,12 @@ enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
+    /// Sign-in details ClawDive may fill in for you: stored on this Mac,
+    /// typed by ClawDive itself, and never shown to a model.
+    Credential {
+        #[command(subcommand)]
+        command: CredentialCommand,
+    },
     /// Show or change which web sites ClawDive may use: the sites it uses
     /// without asking, the sites it never uses, and what happens with the
     /// rest.
@@ -281,6 +287,42 @@ enum TaskCommand {
         settings: Settings,
         #[command(flatten)]
         run: RunFlags,
+    },
+}
+
+#[derive(Subcommand)]
+enum CredentialCommand {
+    /// Show the stored credentials: their names, what each is for, and its
+    /// user name. Never a password.
+    List {
+        /// As JSON, for programs.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Store a credential. The password is asked for and not shown; it can
+    /// also be piped in. It goes into the Keychain.
+    Add {
+        /// A name for it: lower-case letters, digits and dashes.
+        name: String,
+        /// The web site it is for, such as github.com. It is filled in
+        /// only on pages of that site.
+        #[arg(long, conflicts_with = "app")]
+        site: Option<String>,
+        /// The app it is for, if not a web site. It is filled in only
+        /// while that app is in front.
+        #[arg(long)]
+        app: Option<String>,
+        /// The user name that goes with the password.
+        #[arg(long, default_value = "")]
+        username: String,
+        /// Replace a stored credential of the same name.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Remove a stored credential and its password.
+    Remove {
+        /// Its name.
+        name: String,
     },
 }
 
@@ -1372,6 +1414,94 @@ fn unlisted_note(unlisted: config::Unlisted, what: &str) -> String {
     }
 }
 
+/// Reads a password: asked for without showing it on a terminal, or one
+/// line from standard input. Only the line's end is taken off; a password
+/// may begin or end with a blank.
+fn read_password(what: &str) -> Result<clawdive::credentials::Secret> {
+    let mut value = String::new();
+    if std::io::stdin().is_terminal() {
+        eprint!("Password for {what} (not shown as you type or paste): ");
+        std::io::stderr().flush().ok();
+        let echo = |setting: &str| {
+            let _ = std::process::Command::new("/bin/stty").arg(setting).status();
+        };
+        echo("-echo");
+        let read = std::io::stdin().lock().read_line(&mut value);
+        echo("echo");
+        eprintln!();
+        read.context("reading the password")?;
+    } else {
+        std::io::stdin().lock().read_line(&mut value).context("reading the password")?;
+    }
+    let trimmed = value.trim_end_matches(['\n', '\r']).to_string();
+    Ok(clawdive::credentials::Secret::new(trimmed))
+}
+
+fn command_credential(command: &CredentialCommand) -> Result<ExitCode> {
+    use clawdive::credentials::{Credential, Vault};
+    let vault = Vault::of_the_user()?;
+    match command {
+        CredentialCommand::List { json } => {
+            let credentials = vault.list()?;
+            if *json {
+                let listed: Vec<serde_json::Value> = credentials
+                    .iter()
+                    .map(|credential| {
+                        serde_json::json!({
+                            "name": credential.name,
+                            "site": credential.site,
+                            "app": credential.app,
+                            "username": credential.username,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::json!({"credentials": listed}));
+                return Ok(ExitCode::SUCCESS);
+            }
+            if credentials.is_empty() {
+                println!("No credentials are stored. Add one with `clawdive credential add`.");
+            }
+            for credential in &credentials {
+                let user = if credential.username.is_empty() {
+                    "a password only".to_string()
+                } else {
+                    format!("user name {}", credential.username)
+                };
+                println!("{}  for {}  ({user})", credential.name, credential.place());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        CredentialCommand::Add { name, site, app, username, replace } => {
+            let credential = Credential {
+                name: name.trim().to_lowercase(),
+                site: site.clone().unwrap_or_default().trim().to_string(),
+                app: app.clone().unwrap_or_default().trim().to_string(),
+                username: username.clone(),
+            };
+            // Checked before the password is asked for.
+            credential.validate()?;
+            let password = read_password(&credential.name)?;
+            vault.add(&credential, &password, *replace)?;
+            eprintln!(
+                "Stored {:?} for {}. The password is in the Keychain; ClawDive fills it in itself, into a \
+                 password field, and no model is shown it.",
+                credential.name,
+                credential.place()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        CredentialCommand::Remove { name } => {
+            if vault.remove(name.trim())? {
+                eprintln!("Removed {name:?} and its password.");
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!("There is no credential named {name:?}.");
+                Ok(ExitCode::from(1))
+            }
+        }
+    }
+}
+
 /// A saved task as a person reads it.
 fn print_task(task: &clawdive::saved::SavedTask) {
     use clawdive::saved::Approval;
@@ -1395,6 +1525,9 @@ fn print_task(task: &clawdive::saved::SavedTask) {
     }
     if !task.sites.is_empty() {
         println!("  Sites: {}", task.sites.join(", "));
+    }
+    if !task.credentials.is_empty() {
+        println!("  Credentials it may fill in unasked: {}", task.credentials.join(", "));
     }
 }
 
@@ -2027,6 +2160,7 @@ fn main() -> ExitCode {
         }
         Command::Approval { command } => command_approval(command),
         Command::Task { command } => command_task(command),
+        Command::Credential { command } => command_credential(command),
         Command::Sites { command } => command_sites(command),
         Command::Apps { command } => command_apps(command),
         Command::Key { command } => command_key(command),

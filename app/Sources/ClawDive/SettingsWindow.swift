@@ -24,6 +24,16 @@ final class SettingsModel: ObservableObject {
     /// The lists of sites and apps as typed, one entry per line, by the
     /// setting each belongs to.
     @Published var listText: [String: String] = [:]
+    /// The stored credentials, without their passwords, and one being added.
+    @Published var credentials: [StoredCredential] = []
+    @Published var newCredentialName = ""
+    @Published var newCredentialPlace = ""
+    @Published var newCredentialIsApp = false
+    @Published var newCredentialUser = ""
+    /// Typed, handed to the engine once, and cleared. Never read back.
+    @Published var newCredentialPassword = ""
+    @Published var credentialNote = ""
+    @Published var credentialFailed = false
     /// A new API key. Never read back from the file, only written to it.
     @Published var apiKey = ""
     /// A key for the voice model, typed and not yet saved.
@@ -87,6 +97,69 @@ final class SettingsModel: ObservableObject {
         Binding(get: { self.listText[setting] ?? "" }, set: { self.listText[setting] = $0 })
     }
 
+    /// Asks the engine for the stored credentials.
+    func loadCredentials() {
+        guard let cli = cli() else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let listed = cli.run(["credential", "list", "--json"])
+            let credentials = listed.succeeded ? StoredCredential.list(output: listed.stdout) : nil
+            DispatchQueue.main.async {
+                if let credentials {
+                    self.credentials = credentials
+                } else {
+                    self.credentialNote = "The stored credentials could not be read: \(listed.problem)"
+                    self.credentialFailed = true
+                }
+            }
+        }
+    }
+
+    var canAddCredential: Bool {
+        !busy && !newCredentialName.trimmingCharacters(in: .whitespaces).isEmpty
+            && !newCredentialPlace.trimmingCharacters(in: .whitespaces).isEmpty && !newCredentialPassword.isEmpty
+    }
+
+    /// Hands the new credential to the engine, the password on its
+    /// standard input, and forgets the password here.
+    func addCredential() {
+        guard let cli = cli() else { return }
+        let arguments = StoredCredential.addArguments(
+            name: newCredentialName, place: newCredentialPlace, isApp: newCredentialIsApp, username: newCredentialUser)
+        let password = newCredentialPassword
+        newCredentialPassword = ""
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let added = cli.run(arguments, input: password + "\n")
+            DispatchQueue.main.async {
+                self.busy = false
+                self.credentialFailed = !added.succeeded
+                if added.succeeded {
+                    self.credentialNote = "Stored. The password is in the Keychain."
+                    self.newCredentialName = ""
+                    self.newCredentialPlace = ""
+                    self.newCredentialUser = ""
+                    self.loadCredentials()
+                } else {
+                    self.credentialNote = added.problem
+                }
+            }
+        }
+    }
+
+    func removeCredential(_ name: String) {
+        guard let cli = cli() else { return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let removed = cli.run(["credential", "remove", "--", name])
+            DispatchQueue.main.async {
+                self.busy = false
+                self.credentialFailed = !removed.succeeded
+                self.credentialNote = removed.succeeded ? "Removed \(name) and its password." : removed.problem
+                self.loadCredentials()
+            }
+        }
+    }
+
     private var typedPrivateApps: [String] {
         privateAppsText.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -131,6 +204,7 @@ final class SettingsModel: ObservableObject {
                 self.patternsText = snapshot.patterns.joined(separator: "\n")
                 self.privateAppsText = snapshot.privateApps.joined(separator: "\n")
                 self.showLists(of: snapshot)
+                self.loadCredentials()
                 self.apiKey = ""
                 self.voiceApiKey = ""
                 if let problem = snapshot.problem {
@@ -729,6 +803,38 @@ struct SettingsView: View {
                 hint("The text in each screenshot is read on this Mac, and lines that hold a key, token, password "
                     + "or card number are blacked out before the screenshot is sent. It goes by shape and reading "
                     + "text from an image misreads now and then, so it cannot catch everything.")
+            }
+            Section("Sign-in details ClawDive may fill in") {
+                ForEach(model.credentials, id: \.name) { credential in
+                    HStack {
+                        Text(credential.name).fontWeight(.medium)
+                        Text("for \(credential.place)" + (credential.username.isEmpty ? "" : ", as \(credential.username)"))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Remove") { model.removeCredential(credential.name) }.disabled(model.busy)
+                    }
+                }
+                TextField("Name", text: $model.newCredentialName, prompt: Text("github"))
+                Picker("It is for", selection: $model.newCredentialIsApp) {
+                    Text("A web site").tag(false)
+                    Text("An app").tag(true)
+                }
+                TextField(
+                    model.newCredentialIsApp ? "App" : "Site", text: $model.newCredentialPlace,
+                    prompt: Text(model.newCredentialIsApp ? "Tunnelblick" : "github.com"))
+                TextField("User name", text: $model.newCredentialUser)
+                SecureField("Password", text: $model.newCredentialPassword)
+                HStack {
+                    Button("Store") { model.addCredential() }.disabled(!model.canAddCredential)
+                    Text(model.credentialNote)
+                        .font(.caption)
+                        .foregroundStyle(model.credentialFailed ? Color.red : Color.secondary)
+                }
+                hint("The password goes into your Keychain and is not shown again, here or anywhere. When a task "
+                    + "needs it, ClawDive types it itself, key by key, into a password field, and only on that "
+                    + "site or in that app. The model is told the name and what it is for, never the password, "
+                    + "and the password is blacked out wherever it is read on the screen afterwards. You are "
+                    + "asked each time, unless a saved task was given the credential.")
             }
             Section("Also blank whatever matches these patterns, one per line") {
                 TextEditor(text: $model.patternsText)

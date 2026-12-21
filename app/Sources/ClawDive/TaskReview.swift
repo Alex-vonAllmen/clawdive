@@ -9,6 +9,7 @@ final class TaskReviewModel: ObservableObject {
     /// The task's apps and sites as typed, separated by commas.
     @Published var appsText = ""
     @Published var sitesText = ""
+    @Published var credentialsText = ""
     /// What was sent to the model and what was left out.
     @Published var summary = ""
     @Published var replace = false
@@ -25,6 +26,7 @@ final class TaskReviewModel: ObservableObject {
         draft = derived.task
         appsText = derived.task.apps.joined(separator: ", ")
         sitesText = derived.task.sites.joined(separator: ", ")
+        credentialsText = derived.task.credentials.joined(separator: ", ")
         summary = derived.summary(model: model)
         replace = false
         message = ""
@@ -41,6 +43,7 @@ final class TaskReviewModel: ObservableObject {
         var task = draft
         task.apps = Self.entries(appsText)
         task.sites = Self.entries(sitesText)
+        task.credentials = Self.entries(credentialsText)
         return task
     }
 
@@ -119,9 +122,12 @@ struct TaskReviewView: View {
                     }
                     TextField("Apps it uses", text: $model.appsText)
                     TextField("Sites it uses", text: $model.sitesText)
+                    TextField("Credentials it may fill in", text: $model.credentialsText)
                     hint("Separated by commas. These are allowed for this task on top of your own lists. "
                         + "Without questions, the task is also kept to them: it uses nothing else, since "
-                        + "nobody would be asked.")
+                        + "nobody would be asked. A stored credential named here is filled in for this task "
+                        + "without a question; any other is asked about, each time. Credentials are stored in "
+                        + "Settings, under Privacy.")
                 }
                 Section {
                     hint(model.summary)

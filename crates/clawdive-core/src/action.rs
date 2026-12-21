@@ -118,6 +118,44 @@ pub enum Action {
         /// Why the screen is needed, and what was done so far.
         reason: String,
     },
+    /// Fill in a part of a credential the user has stored, into the field
+    /// that has the keyboard's focus. The action names the credential; it
+    /// never holds what is filled in, and the model never learns it.
+    Fill {
+        /// The name the user stored the credential under.
+        credential: String,
+        /// Which part of it.
+        part: FillPart,
+    },
+}
+
+/// A part of a stored credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillPart {
+    /// The user name. Not a secret: it shows on the screen once filled in.
+    Username,
+    /// The password. Filled into a password field only.
+    Password,
+}
+
+impl FillPart {
+    /// The part as the model writes it and as prompts name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            FillPart::Username => "username",
+            FillPart::Password => "password",
+        }
+    }
+}
+
+/// Whether `name` can name a stored credential: 1 to 40 lower-case
+/// letters, digits and dashes, not starting or ending with a dash.
+pub fn is_credential_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
 }
 
 /// Most arguments one command may have.
@@ -185,6 +223,9 @@ impl Action {
             Action::Type { text } => format!("type {:?}", truncate(text, 120)),
             Action::Key { keys } => format!("press {keys}"),
             Action::OpenApp { app } => format!("open app {app:?}"),
+            Action::Fill { credential, part } => {
+                format!("fill in the {} of the stored credential {credential:?}", part.name())
+            }
             Action::Wait { ms } => format!("wait {ms} ms"),
             Action::Ask { question } => format!("ask the user: {}", truncate(question, 200)),
             Action::Done { summary, .. } => format!("done: {}", truncate(summary, 200)),
@@ -445,6 +486,18 @@ impl Step {
                 let (program, args) = command(value)?;
                 Action::Run { program, args }
             }
+            "fill" => {
+                let credential = string(value, "credential")?.trim().to_lowercase();
+                if !is_credential_name(&credential) {
+                    return err("\"credential\" must be the name of a stored credential, as it was listed");
+                }
+                let part = match string(value, "part")?.trim().to_lowercase().as_str() {
+                    "username" | "user" | "user name" | "login" | "email" => FillPart::Username,
+                    "password" => FillPart::Password,
+                    _ => return err("\"part\" must be \"username\" or \"password\""),
+                };
+                Action::Fill { credential, part }
+            }
             "use_screen" => Action::UseScreen {
                 reason: match value.get("reason") {
                     Some(Value::String(s)) => s.clone(),
@@ -454,7 +507,7 @@ impl Step {
             other => {
                 return err(format!(
                     "unknown action {other:?}; use one of: click, move, drag, scroll, type, key, \
-                     open_app, wait, ask, done, run, use_screen"
+                     open_app, fill, wait, ask, done, run, use_screen"
                 ))
             }
         };
@@ -692,6 +745,31 @@ mod tests {
         assert!(parse(json!({"action": "open_app", "app": "-a"})).is_err());
         assert!(parse(json!({"action": "open_app", "app": "  "})).is_err());
         assert!(parse(json!({"action": "open_app", "app": "Sa\nfari"})).is_err());
+    }
+
+    #[test]
+    fn a_fill_names_a_credential_and_a_part_and_nothing_else() {
+        let filled = parse(json!({"action": "fill", "credential": " GitHub ", "part": "Password"})).unwrap();
+        assert_eq!(filled.action, Action::Fill { credential: "github".into(), part: FillPart::Password });
+        assert_eq!(filled.action.describe(), "fill in the password of the stored credential \"github\"");
+        assert!(filled.action.touches_desktop());
+        let user = parse(json!({"action": "fill", "credential": "work-mail", "part": "username"})).unwrap();
+        assert_eq!(user.action, Action::Fill { credential: "work-mail".into(), part: FillPart::Username });
+        for wrong in [
+            json!({"action": "fill", "credential": "github"}),
+            json!({"action": "fill", "part": "password"}),
+            json!({"action": "fill", "credential": "github", "part": "token"}),
+            json!({"action": "fill", "credential": "two words", "part": "password"}),
+            json!({"action": "fill", "credential": "-x", "part": "password"}),
+            json!({"action": "fill", "credential": "../x", "part": "password"}),
+            json!({"action": "fill", "credential": "", "part": "password"}),
+        ] {
+            assert!(parse(wrong.clone()).is_err(), "{wrong}");
+        }
+        assert!(is_credential_name("a") && is_credential_name("bank-2"));
+        assert!(
+            !is_credential_name("A") && !is_credential_name("a_b") && !is_credential_name(&"a".repeat(41))
+        );
     }
 
     #[test]

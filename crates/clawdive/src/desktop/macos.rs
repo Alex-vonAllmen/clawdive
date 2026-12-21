@@ -693,7 +693,18 @@ impl Desktop for MacDesktop {
             }
             // Commands are run by the command runner, never from here.
             Action::Run { .. } => Err(anyhow!("a command is not an action on the desktop")),
+            // What a fill types is not in the action; see `fill`.
+            Action::Fill { .. } => Err(anyhow!("a stored credential is filled in through `fill`")),
         }
+    }
+
+    fn fill(&mut self, approved: &Approved, text: &crate::credentials::Secret) -> Result<()> {
+        if !matches!(approved.action(), Action::Fill { .. }) {
+            return Err(anyhow!("not a fill"));
+        }
+        // Key by key, whatever the setting for typing: the clipboard is
+        // read by other programs.
+        Self::type_text(text.expose())
     }
 
     fn control_at(&mut self, at: ScreenPoint) -> Option<Control> {

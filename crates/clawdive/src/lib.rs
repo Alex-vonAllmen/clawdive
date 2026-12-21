@@ -5,6 +5,7 @@
 //! * [`config`]: settings and presets.
 //! * [`llm`]: the model adapters (OpenAI-compatible and Anthropic).
 //! * [`derive`]: from a recording of a person doing a task to the task's steps.
+//! * [`credentials`]: sign-in details the agent fills in and no model sees.
 //! * [`desktop`]: screenshots and input events.
 //! * [`agent`]: the loop that ties them together.
 //! * [`engine`]: the same loop driven by a host app over JSON Lines.
@@ -30,6 +31,7 @@ pub mod calibrate;
 pub mod catalogue;
 pub mod commands;
 pub mod config;
+pub mod credentials;
 pub mod derive;
 pub mod desktop;
 pub mod engine;

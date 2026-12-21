@@ -339,6 +339,21 @@ clawdive task run "Weekly report"
 
 A task without questions is the approval gate switched off for that task, apart from the steps you marked, and is kept to its own apps and sites and your lists. Watch a task run with the usual approval before you choose that. [docs/saved-tasks.md](docs/saved-tasks.md) has how it works, how well derivation did in a first trial, and what is not built: a schedule, starting a task by describing it, and credentials. Recording and review have not run on a real Mac yet.
 
+## Credentials: filled in by ClawDive, seen by no model
+
+Store a sign-in once, and ClawDive fills it in when a task needs it.
+
+```bash
+clawdive credential add github --site github.com --username alex
+```
+
+- **The model never has the password.** It is told that a credential named `github` exists and what it is for, and asks for it by name. ClawDive reads it from the Keychain and types it itself, key by key, never through the clipboard.
+- **Only into a password field**, which shows dots, so the next screenshot does not show it. And only on the credential's own site: a page that asks for another site's password does not get it.
+- **You are asked each time**, unless a saved task was given the credential. Where nobody is asked, a credential the task was not given is not filled in.
+- **A second net:** for the rest of the task the password is blanked wherever it turns up, in a tool's output or read on the screen.
+
+The password is in no request to a model, no prompt, no log, no trace and no recording; tests look for it in each. What this does not prevent, such as a script you approve that reads the field back, is in [docs/credentials.md](docs/credentials.md). One-time codes and your existing password manager are not supported. None of this has run on a real Mac yet.
+
 ## Saying the task instead of typing it
 
 In the Mac app, a second shortcut (Control-Option-V, `[app] voice_shortcut`) opens the task window listening. Say the task. The recording ends when you pause, or when you press Return; a line under the field shows the step it is at. Then look at what was understood, correct it if needed, and press Return. Nothing runs before that Return.
@@ -653,7 +668,7 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 **Your own hands come first.** The agent and you share one pointer and one keyboard. If you move the mouse while a task runs, the agent keeps its hands off: it waits until you have been still for three seconds (`resume_after_secs`), takes a fresh screenshot, tells the model that you used the Mac meanwhile, and lets it decide again. What the model had planned for the old screen is not run. `user_input = "stop"` under `[agent]` ends the task instead, and `"ignore"` turns this off. On the command line this notices the mouse only; the Mac app notices the keyboard as well. Moving the mouse to answer an approval prompt does not count, nor does anything before the agent's first action.
 
-**No typing into password fields.** If the keyboard's focus is in a password field, the agent types nothing and the model is told to ask you to fill it in. A password the agent could type would have had to pass through the model, and a field that asks for one may be macOS asking for yours. A plain character key counts as typing and is refused as well, so a password cannot be spelt out one key at a time. Return, Tab, Escape, the arrows and shortcuts are not held back, so Return after you or your password manager filled the field still works. `type_into_password_fields = true` under `[privacy]` lifts this. It rests on what the app tells macOS about its fields; a field an app draws itself is not recognised.
+**No typing into password fields.** If the keyboard's focus is in a password field, the agent types nothing and the model is told to ask you to fill it in. The one exception is a credential you stored, which ClawDive fills in itself without the model seeing it (see "Credentials"). A password the agent could type would have had to pass through the model, and a field that asks for one may be macOS asking for yours. A plain character key counts as typing and is refused as well, so a password cannot be spelt out one key at a time. Return, Tab, Escape, the arrows and shortcuts are not held back, so Return after you or your password manager filled the field still works. `type_into_password_fields = true` under `[privacy]` lifts this. It rests on what the app tells macOS about its fields; a field an app draws itself is not recognised.
 
 **A stuck task ends.** If the actions of a step change nothing on the screen, the model is told from the second such step on, and after four in a row the task ends as stuck (`stall_steps`, 0 for never). Screens are compared on a fine grid in which a single typed letter shows and a blinking cursor does not.
 
@@ -684,6 +699,7 @@ The safety-critical logic lives in `clawdive-core`, a crate with no I/O and no `
 | Coordinate mapping cannot overflow or panic | All inputs |
 | A run never takes more steps than its budget | All budgets |
 | A command runs unasked only where the user marked it safe, the model did not flag it, and the mode is not `always`; otherwise only after a yes, and never after a no | All modes, flags and answers |
+| Filling in a stored credential is asked about unless the user gave it to the saved task that is running; it happens only after a yes, and never after a no | All modes, declarations and answers |
 | An action on a site or in an app that the user's lists do not cover is asked about and runs only after a yes (outside `never` mode); the lists only ever add a question | All modes, risks and answers; for the token, all clicks, moves, drags and scrolls |
 | In a sequence of actions, nothing is aimed at a screen that an earlier action may have changed; `done` and `ask` run only alone; at most eight run | Every sequence of up to nine actions |
 

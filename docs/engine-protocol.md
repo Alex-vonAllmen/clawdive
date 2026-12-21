@@ -148,6 +148,16 @@ With `method` `paste`, the host should put `text` on the clipboard, paste it and
 
 `open_app` should reply once the app is in front, so that the next action reaches it.
 
+#### A stored credential
+
+One `perform` is different from the rest. When the agent fills in a part of a credential the user stored, the host is asked to type it:
+
+```json
+{"type": "perform", "id": 12, "action": {"action": "type", "text": "…", "method": "keys", "secret": true}}
+```
+
+`secret` says that `text` is a password or a user name from the user's store. The host types it key by key and does nothing else with it: it does not log it, show it, or put it on the clipboard. It is sent only after the approval gate has let the fill through, and no other message from the engine holds it: not `step`, not `result`, not `confirm`, which name the credential and never its contents.
+
 ### `windows` (optional)
 
 Sent with every screenshot to a host whose `hello` lists `windows`, while the user keeps any app private. Asks for the windows on the screen.

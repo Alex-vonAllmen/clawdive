@@ -3767,3 +3767,104 @@ fn binary_keeps_saved_tasks_derives_one_from_a_recording_and_runs_one_by_its_nam
     assert!(task(&["remove", "Weekly report"]).status().unwrap().success());
     assert!(!task(&["remove", "Weekly report"]).status().unwrap().success());
 }
+
+#[test]
+fn engine_has_the_host_type_a_stored_password_and_tells_it_to_nobody_else() {
+    let password = "Zx9-never-seen-by-a-model!";
+    let folder = tempfile::tempdir().unwrap();
+    let index = folder.path().join("credentials.toml");
+    std::fs::write(&index, "[github-e]\nsite = \"github.com\"\nusername = \"alex\"\n").unwrap();
+    let (log, trace) = (folder.path().join("approvals.jsonl"), folder.path().join("trace"));
+    let (_kept, config) = nothing_listed_is_asked_about();
+
+    let (address, seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "fill", "credential": "github-e", "part": "password"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Signed in."}]))),
+    ]);
+    // The engine, with the credential's password in its environment as a
+    // stand-in for the Keychain, a trace and the approval log switched on.
+    let trace_text = trace.to_str().unwrap().to_string();
+    let mut host = EngineHost::start_with(
+        &["--base-url", &address, "--model", "fake", "--config", &config, "--trace-dir", &trace_text],
+        &[
+            ("CLAWDIVE_AUDIT_LOG", log.as_path()),
+            ("CLAWDIVE_CREDENTIALS", index.as_path()),
+            ("CLAWDIVE_CREDENTIAL_GITHUB_E", std::path::Path::new(password)),
+        ],
+    );
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["page", "windows", "focus"]}));
+    host.windows = json!([{"app": "Safari", "x": 0, "y": 0, "w": 1280, "h": 800, "layer": 0}]);
+    let finished = host.run("sign in to GitHub", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("page") => json!({"ok": true, "address": "https://github.com/login"}),
+        Some("focus") => json!({"ok": true, "secure": true, "role": "AXTextField"}),
+        Some("confirm") => json!({"approved": true}),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done", "{finished}");
+
+    // The host was asked once to type it: key by key, and marked a secret.
+    let performs = host.of_type("perform");
+    assert_eq!(performs.len(), 1);
+    assert_eq!(
+        performs[0]["action"],
+        json!({"action": "type", "text": password, "method": "keys", "secret": true})
+    );
+    // The user was asked, about the credential by name.
+    let confirms = host.of_type("confirm");
+    assert_eq!(confirms.len(), 1);
+    assert_eq!(confirms[0]["action"], "fill in the password of the stored credential \"github-e\"");
+
+    // Nothing else the host was sent holds it: no step, result, prompt or note.
+    for message in host.log.iter().filter(|message| message["type"] != "perform") {
+        assert!(!message.to_string().contains(password), "{message}");
+    }
+    // The model was sent the credential's name and nothing of its contents.
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let body = request.body.to_string();
+        assert!(!body.contains(password) && !body.contains("never-seen"), "the model was sent the password");
+    }
+    assert!(requests[0].body.to_string().contains("github-e"));
+    assert!(requests[1].body.to_string().contains("Filled in the password of"));
+    // Nor is it in the approval log or in the trace of the run.
+    assert!(!std::fs::read_to_string(&log).unwrap().contains(password));
+    let steps = std::fs::read_to_string(trace.join("steps.log")).unwrap();
+    assert!(steps.contains("fill in the password of the stored credential"), "{steps}");
+    assert!(!steps.contains(password));
+
+    // The list of credentials shows what each is for, never a password;
+    // and without a Keychain none can be stored.
+    let credential = |arguments: &[&str]| {
+        let mut command = clawdive();
+        command.env("CLAWDIVE_CREDENTIALS", &index).env("CLAWDIVE_CREDENTIAL_GITHUB_E", password);
+        command.arg("credential").args(arguments);
+        command
+    };
+    let listed = credential(&["list", "--json"]).output().unwrap();
+    let text = String::from_utf8_lossy(&listed.stdout).to_string();
+    assert!(text.contains("\"name\":\"github-e\"") && text.contains("\"site\":\"github.com\""), "{text}");
+    assert!(!text.contains(password));
+    let mut adding = credential(&["add", "other", "--site", "example.com"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        adding.stdin.take().unwrap().write_all(b"another-password\n").unwrap();
+    }
+    let added = adding.wait_with_output().unwrap();
+    assert!(!added.status.success());
+    let complaint = String::from_utf8_lossy(&added.stderr).to_string();
+    assert!(complaint.contains("Keychain"), "{complaint}");
+    assert!(!complaint.contains("another-password"));
+    assert!(!std::fs::read_to_string(&index).unwrap().contains("other"));
+    assert!(!credential(&["add", "Bad Name", "--site", "example.com"]).status().unwrap().success());
+    assert!(!credential(&["add", "both", "--site", "example.com", "--app", "Mail"])
+        .status()
+        .unwrap()
+        .success());
+}

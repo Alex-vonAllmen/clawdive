@@ -1577,6 +1577,7 @@ fn each_action_of_a_batch_waits_for_the_screen_and_only_the_last_look_is_kept() 
             Event::Capture => 'c',
             Event::Perform { .. } => 'P',
             Event::Activate(_) => 'a',
+            Event::Fill { .. } => 'f',
         })
         .collect();
     assert_eq!(order, "cPccPccPcc");
@@ -3025,4 +3026,255 @@ fn a_stretch_that_does_not_get_there_ends_the_saved_task_and_the_step_limit_is_f
         &SavedTask::default(),
     );
     assert!(matches!(outcome, Outcome::Failed { steps: 0, .. }), "{outcome:?}");
+}
+
+// --- Stored credentials ----------------------------------------------------
+
+use clawdive::credentials::Vault;
+
+/// A vault with one credential, `name`, for github.com, whose password is
+/// `password`. The password comes from the environment, under a name of
+/// its own per test, since tests share one.
+fn vault_with(name: &str, password: &str) -> (tempfile::TempDir, Vault) {
+    let folder = tempfile::tempdir().unwrap();
+    let index = folder.path().join("credentials.toml");
+    std::fs::write(&index, format!("[{name}]\nsite = \"github.com\"\nusername = \"alex-on-github\"\n"))
+        .unwrap();
+    std::env::set_var(format!("CLAWDIVE_CREDENTIAL_{}", name.to_uppercase().replace('-', "_")), password);
+    (folder, Vault::at(index, None))
+}
+
+fn fill(name: &str, part: &str) -> Result<AssistantTurn, LlmError> {
+    call(json!({"action": "fill", "credential": name, "part": part}))
+}
+
+/// GitHub's sign-in page in Safari, with the focus in a password field.
+fn signing_in() -> MockDesktop {
+    let mut desktop = browsing(Some("https://github.com/login"));
+    desktop.password_field = Some(true);
+    desktop
+}
+
+/// Everything the model was sent in a run, as one text: every request's
+/// system prompt and every turn of its conversation.
+fn all_sent(model: &ScriptedModel) -> String {
+    let mut text = model.systems.borrow().join("\n");
+    for request in model.requests.borrow().iter() {
+        text.push_str(&format!("{request:?}\n"));
+    }
+    text
+}
+
+fn fills(desktop: &MockDesktop) -> Vec<(String, usize)> {
+    desktop
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Fill { action, characters } => Some((action.describe(), *characters)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_stored_password_is_typed_by_the_engine_and_no_model_sees_it() {
+    let password = "correct horse \"battery\" staple-A1";
+    let (_folder, vault) = vault_with("github-a", password);
+    let model = ScriptedModel::new(vec![fill("github-a", "username"), fill("github-a", "password"), done()]);
+    let mut desktop = signing_in();
+    let mut ui = ScriptedUi { confirm_answers: [true, true].into(), ..ScriptedUi::default() };
+    let config = config();
+    let outcome = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default())
+        .with_vault(vault)
+        .run("sign in to GitHub");
+    assert!(matches!(outcome, Outcome::Done { .. }));
+
+    // Both parts were typed, by the desktop, in full.
+    assert_eq!(
+        fills(&desktop),
+        vec![
+            (
+                "fill in the username of the stored credential \"github-a\"".to_string(),
+                "alex-on-github".len()
+            ),
+            (
+                "fill in the password of the stored credential \"github-a\"".to_string(),
+                password.chars().count()
+            ),
+        ]
+    );
+    // Each was asked about, as a credential, and the prompt names it only.
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::Credential, Reason::Credential]);
+
+    // The model was told that there is such a credential and what it is
+    // for, and afterwards that it was filled in.
+    let sent = all_sent(&model);
+    assert!(
+        sent.contains("- \\\"github-a\\\": for github.com; a user name and a password")
+            || sent.contains("- \"github-a\": for github.com; a user name and a password"),
+        "{}",
+        &sent[..sent.len().min(600)]
+    );
+    assert!(told(&model, 2).contains("Filled in the password of \"github-a\". You are not shown it."));
+
+    // The password is in nothing the model was sent, and in nothing the
+    // user interface was handed: no prompt, no report.
+    for part in ["correct horse", "battery", "staple-A1"] {
+        assert!(!sent.contains(part), "the model was sent {part:?}");
+        assert!(!ui.prompts.iter().any(|prompt| prompt.contains(part)));
+        assert!(!format!("{:?}", ui.reports).contains(part));
+        assert!(!format!("{:?}", ui.confirmations).contains(part));
+        assert!(!format!("{:?}", desktop.events).contains(part));
+    }
+    // Before it was filled in, the user name was not in what was sent either.
+    assert!(!model.systems.borrow()[0].contains("alex-on-github"));
+}
+
+#[test]
+fn a_credential_is_refused_on_another_site_outside_a_password_field_and_where_nobody_can_say() {
+    let password = "s3cret-for-the-refusals";
+    let (_folder, vault) = vault_with("github-b", password);
+    let attempt = |desktop: &mut MockDesktop, config: &Config, answers: &[bool], name: &str| {
+        let model = ScriptedModel::new(vec![fill(name, "password"), done()]);
+        let mut ui =
+            ScriptedUi { confirm_answers: answers.iter().copied().collect(), ..ScriptedUi::default() };
+        Agent::new(&model, desktop, &mut ui, config, RunOptions::default())
+            .with_vault(vault.clone())
+            .run("sign in");
+        assert!(!all_sent(&model).contains(password));
+        (told(&model, 1), ui.confirmations.len())
+    };
+    let config = config();
+
+    // A page of another site that asks for the password: not there.
+    let mut phishing = browsing(Some("https://github.com.sign-in.example/login"));
+    phishing.password_field = Some(true);
+    let (said, asked) = attempt(&mut phishing, &config, &[], "github-b");
+    assert!(
+        said.contains("is for github.com, and the page in front is on github.com.sign-in.example"),
+        "{said}"
+    );
+    assert_eq!((asked, fills(&phishing).len()), (0, 0));
+
+    // Where the page cannot be read: not there either.
+    let mut unreadable = browsing(None);
+    unreadable.password_field = Some(true);
+    let (said, _) = attempt(&mut unreadable, &config, &[], "github-b");
+    assert!(said.contains("cannot read which page is in front"), "{said}");
+    assert!(fills(&unreadable).is_empty());
+
+    // A field that shows what is typed, or one the desktop cannot judge.
+    for (focus, expected) in [(Some(false), "is not in a password field"), (None, "cannot tell here whether")]
+    {
+        let mut desktop = signing_in();
+        desktop.password_field = focus;
+        let (said, asked) = attempt(&mut desktop, &config, &[], "github-b");
+        assert!(said.contains(expected), "{said}");
+        assert_eq!((asked, fills(&desktop).len()), (0, 0));
+    }
+
+    // A name that is not stored: the model is told which are.
+    let (said, _) = attempt(&mut signing_in(), &config, &[], "gitlab");
+    assert!(
+        said.contains("There is no stored credential named \"gitlab\". The stored ones are: \"github-b\""),
+        "{said}"
+    );
+
+    // The user says no: nothing is typed.
+    let mut declined = signing_in();
+    let (said, asked) = attempt(&mut declined, &config, &[false], "github-b");
+    assert!(said.contains("The user declined this action"), "{said}");
+    assert_eq!((asked, fills(&declined).len()), (1, 0));
+
+    // The focus left the password field while the prompt was open: the
+    // user said yes, and still nothing is typed.
+    let mut moved = signing_in();
+    moved.password_field_script = [Some(true)].into();
+    moved.password_field = Some(false);
+    let (said, asked) = attempt(&mut moved, &config, &[true], "github-b");
+    assert!(said.contains("is no longer in a password field, so nothing was typed"), "{said}");
+    assert_eq!((asked, fills(&moved).len()), (1, 0));
+    // Or the page changed meanwhile.
+    let mut redirected = signing_in();
+    redirected.page_script = [Some("https://github.com/login".into())].into();
+    redirected.page = Some("https://elsewhere.example/".into());
+    let (said, _) = attempt(&mut redirected, &config, &[true], "github-b");
+    assert!(said.contains("could not be filled in"), "{said}");
+    assert!(fills(&redirected).is_empty());
+
+    // With confirmation off nobody can say yes, and it is not filled in.
+    let mut never = config.clone();
+    never.agent.confirm = Confirm::Never;
+    let mut desktop = signing_in();
+    let (said, asked) = attempt(&mut desktop, &never, &[], "github-b");
+    assert!(said.contains("nobody is asked in this run, so it is not filled in"), "{said}");
+    assert_eq!((asked, fills(&desktop).len()), (0, 0));
+}
+
+#[test]
+fn a_saved_task_fills_in_the_credentials_it_was_given_without_a_question() {
+    let (_folder, vault) = vault_with("github-c", "pass-for-the-saved-task");
+    let mut task = saved(Approval::Usual, &[("Sign in to GitHub", false)]);
+    task.sites = vec!["github.com".into()];
+    task.credentials = vec!["github-c".into()];
+    let run_it = |task: &SavedTask, config: &Config, answers: &[bool]| {
+        let model = ScriptedModel::new(vec![fill("github-c", "password"), done()]);
+        let mut desktop = signing_in();
+        let mut ui =
+            ScriptedUi { confirm_answers: answers.iter().copied().collect(), ..ScriptedUi::default() };
+        Agent::new(&model, &mut desktop, &mut ui, config, RunOptions::default())
+            .with_vault(vault.clone())
+            .run_saved(task);
+        assert!(!all_sent(&model).contains("pass-for-the-saved-task"));
+        (fills(&desktop).len(), ui.confirmations.len())
+    };
+    // Given to the task: filled in, nobody asked.
+    assert_eq!(run_it(&task, &config(), &[]), (1, 0));
+    // Also when the task runs without questions.
+    let mut unasked = task.clone();
+    unasked.approval = Approval::None;
+    assert_eq!(run_it(&unasked, &config(), &[]), (1, 0));
+    // Not given to it: asked about with the usual approval, and not filled
+    // in at all where nobody is asked.
+    task.credentials.clear();
+    assert_eq!(run_it(&task, &config(), &[true]), (1, 1));
+    unasked.credentials.clear();
+    assert_eq!(run_it(&unasked, &config(), &[]), (0, 0));
+    // A saved task cannot name a credential that could not be one.
+    task.credentials = vec!["Not A Name".into()];
+    assert!(task.validate().is_err());
+}
+
+#[test]
+fn a_filled_in_password_that_shows_on_the_screen_after_all_is_blacked_out() {
+    let password = "Sh0wn-in-clear-9z";
+    let (_folder, vault) = vault_with("github-d", password);
+    // After the fill, the page shows the password in clear on one line,
+    // as a "show password" control would. Screen reading is otherwise off.
+    let mut config = config();
+    config.privacy.redact_screen = false;
+    let model = ScriptedModel::new(vec![fill("github-d", "password"), done()]);
+    let mut desktop = signing_in();
+    desktop.text = Some(vec![
+        TextLine { text: "Sign in to GitHub".into(), area: Area { x: 100, y: 100, w: 300, h: 30 } },
+        TextLine { text: format!("Password {password}"), area: Area { x: 100, y: 500, w: 500, h: 30 } },
+    ]);
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default())
+        .with_vault(vault)
+        .run("sign in");
+
+    // Before the fill nothing is looked for, and the line is not blanked.
+    let (x, y) = seen_at(300, 515);
+    let before = screenshots(&model, 0);
+    assert!(!is_black(&before[0].1, x as u32, y as u32));
+    // After it, the line that shows the password is black, the other not.
+    let after = screenshots(&model, 1);
+    let last = &after.last().unwrap().1;
+    assert!(is_black(last, x as u32, y as u32));
+    let (x, y) = seen_at(200, 115);
+    assert!(!is_black(last, x as u32, y as u32));
+    assert!(infos(&ui).iter().any(|info| info.contains("stored credential")), "{:?}", infos(&ui));
+    assert!(!all_sent(&model).contains(password));
 }

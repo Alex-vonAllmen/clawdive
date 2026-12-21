@@ -1080,3 +1080,39 @@ final class RecordingTests: XCTestCase {
         XCTAssertNil(SavedTaskList(output: "nothing"))
     }
 }
+
+final class CredentialTests: XCTestCase {
+    func testTheListOfCredentialsIsReadAndHoldsNoPassword() throws {
+        let output = #"{"credentials": [{"name": "github", "site": "github.com", "app": "", "username": "alex"}, {"name": "vpn", "site": "", "app": "Tunnelblick", "username": ""}, {"site": "nameless.example"}]}"#
+        let listed = try XCTUnwrap(StoredCredential.list(output: output))
+        XCTAssertEqual(listed.map(\.name), ["github", "vpn"])
+        XCTAssertEqual(listed[0].place, "github.com")
+        XCTAssertEqual(listed[1].place, "the app Tunnelblick")
+        XCTAssertNil(StoredCredential.list(output: "error: nothing"))
+    }
+
+    func testANewCredentialIsHandedOverWithoutItsPasswordAmongTheArguments() {
+        XCTAssertEqual(
+            StoredCredential.addArguments(name: " GitHub ", place: " github.com ", isApp: false, username: " alex "),
+            ["credential", "add", "--site=github.com", "--username=alex", "--", "github"])
+        XCTAssertEqual(
+            StoredCredential.addArguments(name: "vpn", place: "Tunnelblick", isApp: true, username: ""),
+            ["credential", "add", "--app=Tunnelblick", "--", "vpn"])
+        // Whatever is typed, nothing of it is read as an option.
+        XCTAssertEqual(
+            StoredCredential.addArguments(name: "--replace", place: "--config=/tmp/x", isApp: false, username: "-u"),
+            ["credential", "add", "--site=--config=/tmp/x", "--username=-u", "--", "--replace"])
+    }
+
+    func testASavedTaskCarriesTheCredentialsItWasGiven() throws {
+        let described: JSONObject = [
+            "name": "Sign in", "steps": [["text": "Sign in to GitHub"]], "credentials": ["github"],
+        ]
+        var task = try XCTUnwrap(SavedTaskDraft(json: described))
+        XCTAssertEqual(task.credentials, ["github"])
+        task.credentials = [" GitHub ", " "]
+        XCTAssertEqual(task.json["credentials"] as? [String], ["github"])
+        task.credentials = []
+        XCTAssertNil(task.json["credentials"])
+    }
+}

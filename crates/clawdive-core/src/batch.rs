@@ -56,9 +56,11 @@ impl Action {
             Action::Move { .. } => Kind::Aim,
             Action::Click { .. } | Action::Drag { .. } | Action::Scroll { .. } => Kind::Pointer,
             // A command may change anything, the screen included.
-            Action::Type { .. } | Action::Key { .. } | Action::OpenApp { .. } | Action::Run { .. } => {
-                Kind::Change
-            }
+            Action::Type { .. }
+            | Action::Key { .. }
+            | Action::OpenApp { .. }
+            | Action::Fill { .. }
+            | Action::Run { .. } => Kind::Change,
             Action::Wait { .. } => Kind::Pause,
             Action::Ask { .. } | Action::Done { .. } | Action::UseScreen { .. } => Kind::Terminal,
         }

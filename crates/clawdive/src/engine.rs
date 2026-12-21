@@ -298,6 +298,9 @@ pub fn wire_action(action: &Action, frame: &Frame, typing: Typing) -> Result<Val
         }),
         Action::Key { keys } => wire_keys(keys)?,
         Action::OpenApp { app } => json!({"action": "open_app", "app": app}),
+        // What a fill types is not in the action; it goes to the host
+        // through `fill`, marked as a secret.
+        Action::Fill { .. } => bail!("a stored credential is filled in through its own request"),
         Action::Wait { .. }
         | Action::Ask { .. }
         | Action::Done { .. }
@@ -405,6 +408,21 @@ impl Desktop for RemoteDesktop {
             if let Some(error) = reply_error(&reply) {
                 return Err(anyhow!("{error}"));
             }
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, approved: &Approved, text: &crate::credentials::Secret) -> Result<()> {
+        if !matches!(approved.action(), Action::Fill { .. }) {
+            bail!("not a fill");
+        }
+        // Typed key by key, never pasted, and marked so that the host
+        // keeps it out of anything it records.
+        let action = json!({"action": "type", "text": text.expose(), "method": "keys", "secret": true});
+        let reply =
+            self.host.borrow_mut().request(json!({"type": "perform", "action": action}), HOST_TIMEOUT)?;
+        if let Some(error) = reply_error(&reply) {
+            return Err(anyhow!("{error}"));
         }
         Ok(())
     }

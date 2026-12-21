@@ -44,9 +44,10 @@ fn action_schema() -> serde_json::Value {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["click", "move", "drag", "scroll", "type", "key", "open_app", "wait", "ask", "done"],
+                    "enum": ["click", "move", "drag", "scroll", "type", "key", "open_app", "fill", "wait", "ask", "done"],
                     "description": "What to do. click, move, scroll: need x and y. drag: x, y, to_x, to_y. \
-                                    type: text. key: keys. open_app: app. wait: ms. ask: question. done: summary."
+                                    type: text. key: keys. open_app: app. fill: credential and part. wait: ms. \
+                                    ask: question. done: summary."
                 },
                 "x": {"type": "integer", "description": "Horizontal position of the target."},
                 "y": {"type": "integer", "description": "Vertical position of the target."},
@@ -59,6 +60,8 @@ fn action_schema() -> serde_json::Value {
                 "text": {"type": "string", "description": "type: the text to enter into the focused control. It may span several lines; send all of them in one action, separated by line breaks. To submit a form or send a message afterwards, press return with the key action."},
                 "keys": {"type": "string", "description": "key: one key or combination, such as \"return\", \"cmd+c\" or \"cmd+shift+4\"."},
                 "app": {"type": "string", "description": "open_app: application name, such as \"Safari\"."},
+                "credential": {"type": "string", "description": "fill: the name of a stored credential, as listed for you. ClawDive types it into the focused field; you never see it."},
+                "part": {"type": "string", "enum": ["username", "password"], "description": "fill: which part of the credential."},
                 "ms": {"type": "integer", "description": "wait: milliseconds to pause."},
                 "question": {"type": "string", "description": "ask: the question for the user."},
                 "summary": {"type": "string", "description": "done: what you did and anything left undone."},
@@ -94,6 +97,7 @@ const JSON_FORMAT: &str = r#"Reply with exactly one JSON object and nothing afte
 - {"action": "type", "text": "..."}  enters text into the focused control; put multi-line text in one action, with line breaks. To submit afterwards, press return with "key"
 - {"action": "key", "keys": "cmd+c"}  one key or combination, such as "return" or "cmd+shift+4"
 - {"action": "open_app", "app": "Safari"}
+- {"action": "fill", "credential": "name", "part": "password"}  has a stored credential typed into the focused field; "part" is "username" or "password". Only where stored credentials are listed for you
 - {"action": "wait", "ms": 1000}
 - {"action": "ask", "question": "..."}
 - {"action": "done", "summary": "..."}  add "achieved": false if the task was not fully achieved
@@ -309,12 +313,13 @@ mod tests {
         assert_eq!(spec.parameters["properties"]["actions"]["maxItems"], MAX_BATCH);
         let item = &spec.parameters["properties"]["actions"]["items"];
         let actions = item["properties"]["action"]["enum"].as_array().unwrap();
-        assert_eq!(actions.len(), 10);
+        assert_eq!(actions.len(), 11);
         for action in actions {
             let name = action.as_str().unwrap();
             let sample = json!({
                 "action": name, "x": 1, "y": 2, "to_x": 3, "to_y": 4, "dy": 1,
-                "text": "t", "keys": "return", "app": "Safari", "question": "q", "summary": "s"
+                "text": "t", "keys": "return", "app": "Safari", "question": "q", "summary": "s",
+                "credential": "github", "part": "password"
             });
             Step::from_json(&sample).unwrap_or_else(|e| panic!("{name}: {e}"));
         }

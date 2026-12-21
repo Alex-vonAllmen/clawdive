@@ -54,6 +54,9 @@ pub enum Reason {
     /// The action uses an app in a way the user's list of apps does not
     /// cover.
     App,
+    /// A stored credential is to be filled in, outside a saved task the
+    /// user assigned it to.
+    Credential,
 }
 
 impl fmt::Display for Reason {
@@ -70,6 +73,9 @@ impl fmt::Display for Reason {
             Reason::Control => "the button or link under the pointer sends, pays, deletes or publishes",
             Reason::Site => "this web site is not on your list of sites",
             Reason::App => "your list of apps does not cover this use of the app",
+            Reason::Credential => {
+                "a stored credential is filled in unasked only by a saved task you gave it to"
+            }
         })
     }
 }
@@ -133,6 +139,9 @@ pub struct Facts {
     /// For any action: it would use an app in a way the user's list of apps
     /// does not cover, and the user wants to be asked about that.
     pub unlisted_app: bool,
+    /// For filling in a credential: the user assigned this credential to
+    /// the saved task that is running.
+    pub credential_assigned: bool,
 }
 
 impl Facts {
@@ -181,6 +190,21 @@ pub fn command_risk(declared: bool, marked_safe: bool) -> Risk {
     }
 }
 
+/// How risky filling in a stored credential is, from the two facts that
+/// decide it: whether the model declared it consequential, and whether the
+/// user assigned the credential to the saved task that is running. Without
+/// that assignment it is always asked about: the user decides, each time,
+/// where a credential of theirs goes.
+pub fn credential_risk(declared: bool, assigned: bool) -> Risk {
+    if declared {
+        Risk::Consequential(Reason::DeclaredByModel)
+    } else if assigned {
+        Risk::Routine
+    } else {
+        Risk::Consequential(Reason::Credential)
+    }
+}
+
 /// What the user's lists add to a risk: an action that is otherwise
 /// routine is consequential when it would use an app or a site that the
 /// lists do not cover. One that is consequential already keeps its reason;
@@ -211,6 +235,9 @@ fn classify_by_action(step: &Step, facts: Facts) -> Risk {
     }
     if let Action::Click { .. } = step.action {
         return click_risk(step.declared_consequential, facts.on_consequential_control);
+    }
+    if let Action::Fill { .. } = step.action {
+        return credential_risk(step.declared_consequential, facts.credential_assigned);
     }
     if step.declared_consequential {
         return Risk::Consequential(Reason::DeclaredByModel);
@@ -640,6 +667,36 @@ mod tests {
         // lists then is a matter of the setting for what is unlisted.
         let result =
             authorize_in(ConfirmMode::Never, step(click(), false), both, |_, _| panic!("must not ask"));
+        assert!(matches!(result, Authorization::Approved(_)));
+    }
+
+    #[test]
+    fn a_credential_is_filled_in_unasked_only_for_the_task_it_was_given_to() {
+        use crate::action::FillPart;
+        let fill = || Action::Fill { credential: "github".into(), part: FillPart::Password };
+        let assigned = Facts { credential_assigned: true, ..Facts::default() };
+        assert_eq!(
+            classify_in(&step(fill(), false), Facts::default()),
+            Risk::Consequential(Reason::Credential)
+        );
+        assert_eq!(classify_in(&step(fill(), false), assigned), Risk::Routine);
+        assert_eq!(classify_in(&step(fill(), true), assigned), Risk::Consequential(Reason::DeclaredByModel));
+        // The fact is about credentials only.
+        assert_eq!(classify_in(&step(typed("x"), false), assigned), Risk::Routine);
+        // An assigned credential on a site the lists do not cover is still asked about.
+        let elsewhere = Facts { credential_assigned: true, unlisted_site: true, ..Facts::default() };
+        assert_eq!(classify_in(&step(fill(), false), elsewhere), Risk::Consequential(Reason::Site));
+
+        let asked = Cell::new(0);
+        let result = authorize_in(ConfirmMode::Risky, step(fill(), false), Facts::default(), |_, reason| {
+            asked.set(asked.get() + 1);
+            assert_eq!(reason, Reason::Credential);
+            false
+        });
+        assert!(matches!(result, Authorization::Declined(Reason::Credential)));
+        assert_eq!(asked.get(), 1);
+        let result =
+            authorize_in(ConfirmMode::Risky, step(fill(), false), assigned, |_, _| panic!("must not ask"));
         assert!(matches!(result, Authorization::Approved(_)));
     }
 

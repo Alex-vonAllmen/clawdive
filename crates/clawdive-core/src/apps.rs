@@ -108,7 +108,7 @@ pub fn needed(action: &Action) -> Option<Right> {
             Some(Right::Read)
         }
         // A drag moves what it takes hold of.
-        Action::Drag { .. } | Action::Type { .. } => Some(Right::Full),
+        Action::Drag { .. } | Action::Type { .. } | Action::Fill { .. } => Some(Right::Full),
         Action::Key { keys } => match KeyCombo::parse(keys) {
             Ok(combo) => Some(key_needs(&combo)),
             // A combination that cannot be read is never pressed.

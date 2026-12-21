@@ -24,6 +24,14 @@ pub enum Event {
     },
     /// An application was brought to the front.
     Activate(String),
+    /// A part of a stored credential was typed. What was typed is not
+    /// kept, only how long it was.
+    Fill {
+        /// The `fill` action as approved.
+        action: Action,
+        /// How many characters were typed.
+        characters: usize,
+    },
 }
 
 /// A recording desktop.
@@ -68,6 +76,9 @@ pub struct MockDesktop {
     /// Whether the keyboard's focus is in a password field. `None` makes
     /// this a desktop that cannot tell.
     pub password_field: Option<bool>,
+    /// Answers to give first, one per question, before falling back to
+    /// `password_field`. Lets a test move the focus mid-run.
+    pub password_field_script: VecDeque<Option<bool>>,
     /// What to answer when asked whether the user used the mouse or
     /// keyboard, one entry per question; `false` once used up.
     pub user_input_script: VecDeque<bool>,
@@ -139,6 +150,7 @@ impl MockDesktop {
             text_fails: false,
             kept_out: Vec::new(),
             password_field: None,
+            password_field_script: VecDeque::new(),
             user_input_script: VecDeque::new(),
             responsive: true,
             performed: 0,
@@ -240,7 +252,7 @@ impl Desktop for MockDesktop {
     }
 
     fn password_field_focused(&mut self) -> Option<bool> {
-        self.password_field
+        self.password_field_script.pop_front().unwrap_or(self.password_field)
     }
 
     fn user_input_seen(&mut self) -> bool {
@@ -286,6 +298,19 @@ impl Desktop for MockDesktop {
             _ => Vec::new(),
         };
         self.events.push(Event::Perform { action, points });
+        Ok(())
+    }
+
+    fn fill(&mut self, approved: &Approved, text: &crate::credentials::Secret) -> Result<()> {
+        if !matches!(approved.action(), Action::Fill { .. }) {
+            return Err(anyhow!("not a fill"));
+        }
+        self.since_action = 0;
+        self.performed += 1;
+        self.events.push(Event::Fill {
+            action: approved.action().clone(),
+            characters: text.expose().chars().count(),
+        });
         Ok(())
     }
 

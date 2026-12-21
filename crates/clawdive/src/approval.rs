@@ -60,6 +60,7 @@ fn kind_of(action: &Action) -> &'static str {
         Action::Type { .. } => "typing text",
         Action::Key { .. } => "a key press",
         Action::OpenApp { .. } => "opening an app",
+        Action::Fill { .. } => "filling in a stored credential",
         Action::Wait { .. } => "a wait",
         Action::Ask { .. } => "a question",
         Action::Done { .. } => "finishing",

@@ -24,6 +24,8 @@ public struct SavedTaskDraft: Equatable {
     public var approval = "usual"
     public var apps: [String] = []
     public var sites: [String] = []
+    /// Stored credentials the task may have filled in without a question.
+    public var credentials: [String] = []
     public var steps: [SavedTaskStep] = []
     /// Where it came from and when, as the engine noted it.
     public var source = ""
@@ -39,6 +41,7 @@ public struct SavedTaskDraft: Equatable {
         approval = (json["approval"] as? String) == "none" ? "none" : "usual"
         apps = json["apps"] as? [String] ?? []
         sites = json["sites"] as? [String] ?? []
+        credentials = json["credentials"] as? [String] ?? []
         source = json["source"] as? String ?? ""
         made = json["made"] as? String ?? ""
         self.steps = steps.compactMap { step in
@@ -64,6 +67,8 @@ public struct SavedTaskDraft: Equatable {
                 .filter { !$0.text.isEmpty }
                 .map { step -> JSONObject in step.ask ? ["text": step.text, "ask": true] : ["text": step.text] },
         ]
+        let named = kept(credentials).map { $0.lowercased() }
+        if !named.isEmpty { object["credentials"] = named }
         if !source.isEmpty { object["source"] = source }
         if !made.isEmpty { object["made"] = made }
         return object

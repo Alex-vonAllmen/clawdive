@@ -30,6 +30,9 @@ pub struct ScreenGuard {
     private_apps: Vec<String>,
     /// Finds secrets in text read from the screen. `None` when that is off.
     redactor: Option<Redactor>,
+    /// Finds the passwords the agent filled in during this task, which are
+    /// looked for whether or not the rest is.
+    filled: Redactor,
 }
 
 /// What was kept out of one screenshot.
@@ -79,7 +82,14 @@ impl ScreenGuard {
         } else {
             None
         };
-        Ok(ScreenGuard { private_apps: config.private_apps.clone(), redactor })
+        let filled = Redactor::new(&PrivacyConfig { redact: false, patterns: Vec::new(), ..config.clone() })?;
+        Ok(ScreenGuard { private_apps: config.private_apps.clone(), redactor, filled })
+    }
+
+    /// Has a password the agent filled in blanked from now on wherever it
+    /// is read on the screen.
+    pub fn also_blank(&mut self, password: &crate::credentials::Secret) {
+        self.filled.also_blank(password);
     }
 
     /// The apps whose windows must not be in a screenshot.
@@ -105,7 +115,7 @@ impl ScreenGuard {
 
     /// Whether text on the screen is checked for secrets.
     pub fn wants_text(&self) -> bool {
-        self.redactor.is_some()
+        self.redactor.is_some() || self.filled.has_filled()
     }
 
     /// Marks the visible parts of private apps' windows. `windows` are in
@@ -142,9 +152,15 @@ impl ScreenGuard {
     /// Marks the lines of text on the screen that hold what looks like a
     /// secret. A line is blanked whole.
     pub fn text(&self, lines: &[TextLine], into: &mut Guarded) {
-        let Some(redactor) = &self.redactor else { return };
         for line in lines {
-            let found = redactor.redact(&line.text).found;
+            let mut found = match &self.redactor {
+                Some(redactor) => redactor.redact(&line.text).found,
+                None => BTreeMap::new(),
+            };
+            // A password the agent filled in, shown in clear after all.
+            if self.filled.shows_filled(&line.text) {
+                *found.entry("stored credential".to_string()).or_default() += 1;
+            }
             if found.is_empty() {
                 continue;
             }

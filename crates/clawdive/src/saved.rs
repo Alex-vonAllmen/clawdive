@@ -72,6 +72,10 @@ pub struct SavedTask {
     pub sites: Vec<String>,
     /// Apps it uses, by name.
     pub apps: Vec<String>,
+    /// Stored credentials it may have filled in without a question, by
+    /// name. Any other credential is asked about, each time.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<String>,
     /// Where it came from: "recording", "written". For the record only.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub source: String,
@@ -139,6 +143,11 @@ impl SavedTask {
             .map_err(|problem| anyhow!("the sites of the saved task {name:?}: {problem}"))?;
         if self.apps.iter().any(|app| app.trim().is_empty()) {
             bail!("the saved task {name:?} lists an app without a name");
+        }
+        if let Some(wrong) =
+            self.credentials.iter().find(|credential| !clawdive_core::action::is_credential_name(credential))
+        {
+            bail!("the saved task {name:?} names a credential that cannot be one: {wrong:?}");
         }
         Ok(())
     }
@@ -370,6 +379,7 @@ mod tests {
             approval: Approval::None,
             sites: vec!["dashboard.example".into()],
             apps: vec!["Safari".into(), "Mail".into()],
+            credentials: Vec::new(),
             source: "recording".into(),
             made: "2026-12-21".into(),
             steps: vec![

@@ -6,9 +6,11 @@
 
 **Saved tasks.** Record yourself doing a task, check the steps ClawDive works out, and save them under a name that starts the task from then on. What you only looked at on the way is left out of the steps. Per step you can have every action asked about; per task you choose the usual approval or none, and a task without questions is kept to its own apps and sites. `clawdive task` lists, derives, saves and runs them. See [docs/saved-tasks.md](docs/saved-tasks.md).
 
+**Credentials no model sees.** Store a sign-in with `clawdive credential add` or in Settings. The model asks for it by name; ClawDive types it itself, into a password field only and on the credential's site only, after asking you or for a saved task you gave it to. The password is in no request to a model, no prompt, no log and no recording. See [docs/credentials.md](docs/credentials.md).
+
 **A change to the approval log shows.** Entries are numbered and chained by a hash, the last one is also kept in the Keychain, and a phone notification names the entry it belongs to. `clawdive approval verify` checks all three. See [docs/approval-log-integrity.md](docs/approval-log-integrity.md).
 
-None of the three has run on a real Mac yet.
+None of the four has run on a real Mac yet.
 
 ## 0.2.0
 
