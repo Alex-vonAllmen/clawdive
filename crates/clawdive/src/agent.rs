@@ -4,6 +4,7 @@
 //! action, act, repeat).
 
 use crate::commands::CommandRunner;
+use crate::completion::{self, Completion, Verdict as Found};
 use crate::config::{Config, Settle, ToolMode, UserInput};
 use crate::credentials::{Credential, Secret, Vault};
 use crate::desktop::{prepare_look, Area, Desktop, Frame, Shot, TextLine, Window};
@@ -47,6 +48,10 @@ pub struct RunOptions {
     pub dry_run: bool,
     /// Write each screenshot and a step log to this directory.
     pub trace_dir: Option<PathBuf>,
+    /// Nobody is watching this task: another agent started it, or it
+    /// started by itself. Such a task gets a second look when the model
+    /// calls it done, unless the user switched that off.
+    pub unwatched: bool,
 }
 
 /// How a run ended.
@@ -210,6 +215,39 @@ pub struct Agent<'a> {
     /// Set when the user was asked whether something may be sent: they
     /// used the mouse to answer, which is not taking the Mac over.
     asked_meanwhile: bool,
+    /// The model that checks a task the agent calls done, where the user
+    /// named one. `None` has the stage's own model asked.
+    checker: Option<Reader<'a>>,
+    /// What the check of the finished task found. `None` if there was no
+    /// check. Filled in by [`Agent::run`].
+    pub completion: Option<Completion>,
+}
+
+/// What the agent is told when the check of its work finds the task not
+/// done, and turns are left to do something about it.
+fn back_to_work(missing: &str) -> String {
+    let missing = match missing.trim() {
+        "" => "It did not say what is missing.".to_string(),
+        missing => missing.to_string(),
+    };
+    format!(
+        "Not accepted yet. Your work was checked by a model that was given only the task, your steps with \
+         their results and the last screen, and it found the task not done: {missing} Look at how things \
+         stand now, do what is missing, and send \"done\" again. If the check is mistaken, send \"done\" \
+         again and say in the summary what shows that the task is complete."
+    )
+}
+
+/// The summary a task ends with, given what the check of it found.
+fn closing(summary: &str, looked: Option<&Completion>) -> String {
+    match looked {
+        Some(found) if found.verdict == Found::NotDone => format!(
+            "Not confirmed. A check of the result found: {}\n\nThe agent's own summary: {}",
+            if found.note.trim().is_empty() { "the task is not done." } else { found.note.trim() },
+            summary.trim()
+        ),
+        _ => summary.to_string(),
+    }
 }
 
 /// Text on the screen that is in no app's window, as a source for the
@@ -464,6 +502,10 @@ impl<'a> Agent<'a> {
             };
             PrivacyCheck::new(model, &config.privacy.guard)
         });
+        let checker = config.models.checker.as_ref().map(|checker| match crate::llm::build(checker) {
+            Ok(model) => Reader::Own(model),
+            Err(error) => Reader::Missing(format!("the checker's model is not available: {error:#}")),
+        });
         Agent {
             model,
             desktop,
@@ -491,6 +533,8 @@ impl<'a> Agent<'a> {
             told_no_apps: false,
             check,
             asked_meanwhile: false,
+            checker,
+            completion: None,
         }
     }
 
@@ -499,6 +543,77 @@ impl<'a> Agent<'a> {
     pub fn with_privacy_check(mut self, model: &'a dyn Model) -> Agent<'a> {
         self.check = Some(PrivacyCheck::new(Reader::Lent(model), &self.config.privacy.guard));
         self
+    }
+
+    /// Has `model` check a task the agent calls done, in place of the
+    /// checker the configuration names or the stage's own model.
+    pub fn with_checker(mut self, model: &'a dyn Model) -> Agent<'a> {
+        self.checker = Some(Reader::Lent(model));
+        self
+    }
+
+    /// A second look at a task the model of a stage calls done: one more
+    /// model call, given the task, the stage's steps with their results,
+    /// the summary and the last thing the stage's model saw. `None` where
+    /// no check is made.
+    ///
+    /// The check is sent nothing the stage's model was not sent. So a
+    /// checker elsewhere is not used for a stage whose model is on this
+    /// machine: that would send off the Mac what the task kept on it.
+    fn second_look(
+        &mut self,
+        task: &str,
+        turns: &[Turn],
+        summary: &str,
+        commander: bool,
+        stage: &dyn Model,
+    ) -> Option<Completion> {
+        use crate::config::CompletionCheck;
+        let wanted = match self.config.agent.completion_check {
+            CompletionCheck::Off => false,
+            CompletionCheck::Unwatched => self.options.unwatched,
+            CompletionCheck::Always => true,
+        };
+        // Nothing was done in a dry run, and a task at its cost limit
+        // makes no further call.
+        if !wanted || self.options.dry_run || self.over_cost().is_some() {
+            return None;
+        }
+        if let Some(named) = &self.config.models.checker {
+            if !crate::llm::http::on_this_machine(&named.base_url) && !self.leaves_the_mac(commander) {
+                self.ui.report(&Report::Info(
+                    "the result is not checked: the checker is a model elsewhere, and this task's own model \
+                     runs on this Mac"
+                        .into(),
+                ));
+                return None;
+            }
+        }
+        let checked = match &self.checker {
+            Some(reader) => match reader.model() {
+                Ok(model) => completion::check(model, task, turns, summary),
+                Err(why) => {
+                    let found =
+                        Completion { verdict: Found::Unclear, note: why.to_string(), by: "no model".into() };
+                    self.ui.report(&Report::Info(format!("the result could not be checked: {why}")));
+                    return Some(found);
+                }
+            },
+            None => completion::check(stage, task, turns, summary),
+        };
+        self.timings.model += checked.took;
+        self.timings.slowest_call = self.timings.slowest_call.max(checked.took);
+        self.totals.record(checked.usage.as_ref());
+        let found = checked.completion;
+        self.ui.report(&Report::Info(match found.verdict {
+            Found::Done => format!("the result was checked by {}: confirmed", found.by),
+            Found::NotDone => format!("the result was checked by {}: not done. {}", found.by, found.note),
+            Found::Unclear => {
+                format!("the result was checked by {}: it could not tell. {}", found.by, found.note)
+            }
+        }));
+        self.trace(&format!("completion check\t{}\t{}", found.verdict.name(), found.note));
+        Some(found)
     }
 
     /// Whether what goes to the model of a stage leaves this machine: the
@@ -1628,6 +1743,9 @@ impl<'a> Agent<'a> {
         let mut turns = vec![Turn::User(vec![Part::Text(opening)])];
         // What was run and how it went, for the screen stage if it comes to that.
         let mut tried: Vec<String> = Vec::new();
+        // Whether the task was sent back once because a check of it found
+        // it not done.
+        let mut sent_back_unconfirmed = false;
         let mut strikes = 0u32;
         let mut plain_text_replies = 0u32;
 
@@ -1740,7 +1858,25 @@ impl<'a> Agent<'a> {
 
                 match &step.action {
                     Action::Done { summary, achieved: true } => {
-                        return Stage::Finished(Outcome::Done { summary: summary.clone(), steps: number });
+                        // Its own word, checked where nobody is watching.
+                        // A task found not done goes back once.
+                        let left = budget.max().saturating_sub(number);
+                        match self.second_look(task, &turns, summary, true, commander) {
+                            Some(found)
+                                if found.verdict == Found::NotDone && !sent_back_unconfirmed && left >= 3 =>
+                            {
+                                sent_back_unconfirmed = true;
+                                self.ui.report(&Report::Info(
+                                    "back to work on what the check found missing".into(),
+                                ));
+                                results.push(ActionResult::ok(back_to_work(&found.note)));
+                            }
+                            looked => {
+                                let summary = closing(summary, looked.as_ref());
+                                self.completion = looked;
+                                return Stage::Finished(Outcome::Done { summary, steps: number });
+                            }
+                        }
                     }
                     // What the command-line tools could not do, the screen
                     // may: the task goes on there instead of ending here.
@@ -2051,6 +2187,9 @@ impl<'a> Agent<'a> {
         let mut last_pointer: Option<(i64, i64)> = None;
         let mut has_acted = false;
         let mut early_ends = 0u32;
+        // Whether the task was sent back once because a check of it found
+        // it not done.
+        let mut sent_back_unconfirmed = false;
         // Whether the turn before was sent back because the screen had
         // changed. A spot that never holds still is not waited for twice.
         let mut sent_back_stale = false;
@@ -2200,13 +2339,35 @@ impl<'a> Agent<'a> {
                         // back, twice at most: the model is to try the ways
                         // it has not tried before it may say so again.
                         let left = budget.max().saturating_sub(number);
-                        if *achieved || early_ends >= MAX_EARLY_ENDS || left < 3 {
-                            let summary = if *achieved {
-                                summary.clone()
-                            } else {
-                                format!("Not achieved: {}", summary.trim())
+                        if *achieved {
+                            // Its own word, checked where nobody is
+                            // watching. A task found not done goes back
+                            // once, with what the check found missing.
+                            match self.second_look(task, &turns, summary, outlined, model) {
+                                Some(found)
+                                    if found.verdict == Found::NotDone
+                                        && !sent_back_unconfirmed
+                                        && left >= 3 =>
+                                {
+                                    sent_back_unconfirmed = true;
+                                    self.ui.report(&Report::Info(
+                                        "back to work on what the check found missing".into(),
+                                    ));
+                                    results.push(ActionResult::ok(back_to_work(&found.note)));
+                                    continue;
+                                }
+                                looked => {
+                                    let summary = closing(summary, looked.as_ref());
+                                    self.completion = looked;
+                                    return Outcome::Done { summary, steps: number };
+                                }
+                            }
+                        }
+                        if early_ends >= MAX_EARLY_ENDS || left < 3 {
+                            return Outcome::Done {
+                                summary: format!("Not achieved: {}", summary.trim()),
+                                steps: number,
                             };
-                            return Outcome::Done { summary, steps: number };
                         }
                         early_ends += 1;
                         self.trace(&format!("{number}\tnot achieved, sent back: {}", summary.trim()));

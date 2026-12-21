@@ -264,7 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             startNextScheduled()
             return
         }
-        start(current.start.name)
+        start(current.start.name, unwatched: true)
     }
 
     /// Lets the start that is being counted down to go, for this time.
@@ -1168,6 +1168,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 kind = .problem
                 text = String(text.dropFirst(admitted.count)).trimmingCharacters(in: .whitespaces)
             }
+            // Nor is a result that a check of it did not confirm.
+            let unconfirmed = "Not confirmed."
+            if outcome == "done", text.hasPrefix(unconfirmed) {
+                prefix = "Not confirmed"
+                kind = .problem
+                text = String(text.dropFirst(unconfirmed.count)).trimmingCharacters(in: .whitespaces)
+            }
             if kind == .problem {
                 text += text.isEmpty ? "" : "\n"
                 text += "What it tried is in the menu: Show Last Task."
@@ -1310,7 +1317,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func start(_ task: String) {
+    /// Starts a task. `unwatched` says that nobody asked for it just now:
+    /// it started by itself, on its schedule. The engine then has the
+    /// result checked before it reports it as done.
+    private func start(_ task: String, unwatched: Bool = false) {
         guard let engine, engineReady else {
             overlay.show("The engine is not running", for: 5)
             return
@@ -1329,7 +1339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setMood(.working)
         stopItem.isEnabled = true
         overlay.show("Starting…", kind: .working)
-        engine.send(["type": "run", "task": task])
+        engine.send(["type": "run", "task": task, "unwatched": unwatched])
     }
 
     private func finishTask() {

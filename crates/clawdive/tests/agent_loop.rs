@@ -322,7 +322,7 @@ fn dry_run_executes_nothing() {
     ]);
     let mut desktop = MockDesktop::new();
     let mut ui = ScriptedUi::default();
-    let options = RunOptions { dry_run: true, trace_dir: None };
+    let options = RunOptions { dry_run: true, ..RunOptions::default() };
     let outcome = run(&config(), &model, &mut desktop, &mut ui, options);
     assert!(matches!(outcome, Outcome::Done { .. }));
     assert!(desktop.performed().is_empty());
@@ -563,7 +563,7 @@ fn trace_dir_gets_screenshots_and_a_step_log() {
     ]);
     let mut desktop = MockDesktop::new();
     let mut ui = ScriptedUi::default();
-    let options = RunOptions { dry_run: false, trace_dir: Some(directory.path().to_path_buf()) };
+    let options = RunOptions { trace_dir: Some(directory.path().to_path_buf()), ..RunOptions::default() };
     run(&config(), &model, &mut desktop, &mut ui, options);
     assert!(directory.path().join("step-000.jpg").exists());
     assert!(directory.path().join("step-001.jpg").exists());
@@ -3888,4 +3888,228 @@ fn the_privacy_check_reads_what_a_tool_printed_before_it_is_sent() {
     with_guard(&commander, &guard, &mut ui);
     assert!(result_text(&commander, 1).contains("lab results"));
     assert_eq!(guard.calls(), 2);
+}
+
+// --- The completion check: a second look at a task the model calls done -------
+
+/// A checker's answer.
+fn verdict(verdict: &str, missing: &str) -> Result<AssistantTurn, LlmError> {
+    says(&json!({"verdict": verdict, "missing": missing}).to_string())
+}
+
+/// Options for a task nobody is watching.
+fn unwatched() -> RunOptions {
+    RunOptions { unwatched: true, ..RunOptions::default() }
+}
+
+#[test]
+fn a_task_nobody_watches_is_checked_and_goes_back_once_if_it_is_not_done() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "type", "text": "Dear Sam"})),
+        call(json!({"action": "done", "summary": "Sent the mail to Sam."})),
+        call(json!({"action": "click", "x": 700, "y": 90})),
+        call(json!({"action": "done", "summary": "Sent it with the Send button."})),
+    ]);
+    let checker = ScriptedModel::new(vec![
+        verdict("not_done", "The mail was written but never sent."),
+        verdict("done", ""),
+    ]);
+    let config = config();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, unwatched()).with_checker(&checker);
+    let outcome = agent.run("send Sam the notes");
+    let found = agent.completion.clone().unwrap();
+    assert_eq!(outcome, Outcome::Done { summary: "Sent it with the Send button.".into(), steps: 4 });
+    assert_eq!((found.verdict, found.by.as_str()), (clawdive::completion::Verdict::Done, "scripted"));
+    assert_eq!(checker.calls(), 2);
+
+    // The check saw the task, the steps, the summary and one screenshot:
+    // the last one the model saw. It was offered no tools.
+    let shown = texts(&checker, 0);
+    assert!(shown.starts_with("The task, as the user worded it:\nsend Sam the notes\n"), "{shown}");
+    assert!(shown.contains("1. The agent: {\"action\":\"type\",\"text\":\"Dear Sam\"}"), "{shown}");
+    assert!(shown.contains("The agent's closing summary:\nSent the mail to Sam."), "{shown}");
+    assert_eq!(image_count(&checker.requests.borrow()[0]), 1);
+    assert_eq!(checker.tool_counts.borrow()[0], 0);
+    assert!(checker.systems.borrow()[0].contains("You did not do the work"));
+    // The model was told what the check found, and went back to work.
+    let told = result_text(&model, 2);
+    assert!(told.starts_with("Not accepted yet."), "{told}");
+    assert!(told.contains("The mail was written but never sent."), "{told}");
+    assert_eq!(desktop.performed().len(), 2);
+    assert!(infos(&ui).contains(
+        &"the result was checked by scripted: not done. The mail was written but never sent.".to_string()
+    ));
+    assert!(infos(&ui).contains(&"the result was checked by scripted: confirmed".to_string()));
+}
+
+#[test]
+fn a_task_the_check_still_finds_undone_ends_as_not_confirmed() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "done", "summary": "Sent the mail."})),
+        call(json!({"action": "done", "summary": "It is sent, the window closed."})),
+    ]);
+    let checker = ScriptedModel::new(vec![
+        verdict("not_done", "No step sent anything."),
+        verdict("not_done", "Still nothing was sent."),
+    ]);
+    let config = config();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, unwatched()).with_checker(&checker);
+    let outcome = agent.run("send Sam the notes");
+    assert_eq!(
+        outcome,
+        Outcome::Done {
+            summary:
+                "Not confirmed. A check of the result found: Still nothing was sent.\n\nThe agent's own \
+                      summary: It is sent, the window closed."
+                    .into(),
+            steps: 2
+        }
+    );
+    assert_eq!(agent.completion.clone().unwrap().verdict, clawdive::completion::Verdict::NotDone);
+    // Sent back once, not a second time.
+    assert_eq!((checker.calls(), model.calls()), (2, 2));
+}
+
+#[test]
+fn a_check_that_cannot_tell_ends_the_task_without_sending_it_back() {
+    for reply in [verdict("unclear", "Nothing shows whether the file was saved."), says("Looks good!")] {
+        let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "Saved the file."}))]);
+        let checker = ScriptedModel::new(vec![reply]);
+        let config = config();
+        let mut desktop = MockDesktop::new();
+        let mut ui = ScriptedUi::default();
+        let mut agent =
+            Agent::new(&model, &mut desktop, &mut ui, &config, unwatched()).with_checker(&checker);
+        let outcome = agent.run("save the file");
+        assert_eq!(outcome, Outcome::Done { summary: "Saved the file.".into(), steps: 1 });
+        let found = agent.completion.clone().unwrap();
+        assert_eq!(found.verdict, clawdive::completion::Verdict::Unclear);
+        assert!(!found.note.is_empty());
+        assert_eq!((checker.calls(), model.calls()), (1, 1));
+    }
+}
+
+#[test]
+fn which_tasks_are_checked_is_the_users_choice() {
+    use clawdive::config::CompletionCheck;
+    let run = |check: CompletionCheck, options: RunOptions| {
+        let mut config = config();
+        config.agent.completion_check = check;
+        let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "ok"}))]);
+        let checker = ScriptedModel::new(vec![verdict("done", "")]);
+        let mut desktop = MockDesktop::new();
+        let mut ui = ScriptedUi::default();
+        let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, options).with_checker(&checker);
+        agent.run("do the thing");
+        (checker.calls(), agent.completion.is_some())
+    };
+    // By default: a task nobody watches, and no other.
+    assert_eq!(run(CompletionCheck::Unwatched, unwatched()), (1, true));
+    assert_eq!(run(CompletionCheck::Unwatched, RunOptions::default()), (0, false));
+    assert_eq!(run(CompletionCheck::Always, RunOptions::default()), (1, true));
+    assert_eq!(run(CompletionCheck::Off, unwatched()), (0, false));
+    // Nothing was done in a dry run, so there is nothing to check.
+    assert_eq!(run(CompletionCheck::Always, RunOptions { dry_run: true, ..unwatched() }), (0, false));
+    assert_eq!(config().agent.completion_check, CompletionCheck::Unwatched);
+
+    // A task the model itself calls not achieved is not checked: there is
+    // no claim to check.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "done", "summary": "Could not find it.", "achieved": false})),
+        call(json!({"action": "done", "summary": "Still not.", "achieved": false})),
+        call(json!({"action": "done", "summary": "No.", "achieved": false})),
+    ]);
+    let checker = ScriptedModel::new(vec![]);
+    let config = config();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, unwatched()).with_checker(&checker);
+    let outcome = agent.run("find it");
+    assert!(matches!(outcome, Outcome::Done { ref summary, .. } if summary.starts_with("Not achieved:")));
+    assert_eq!(checker.calls(), 0);
+}
+
+#[test]
+fn without_a_checker_the_model_that_did_the_work_is_asked_in_a_call_of_its_own() {
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "type", "text": "milk"})),
+        call(json!({"action": "done", "summary": "Typed the list."})),
+        verdict("done", ""),
+    ]);
+    let config = config();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, unwatched());
+    let outcome = agent.run("write a list");
+    assert_eq!(outcome, Outcome::Done { summary: "Typed the list.".into(), steps: 2 });
+    assert_eq!(agent.completion.clone().unwrap().verdict, clawdive::completion::Verdict::Done);
+    assert_eq!(agent.totals.calls, 3);
+    // The third call carries none of the work's conversation: its own
+    // instructions, no tools, and the evidence in one message.
+    assert_eq!(model.requests.borrow()[2].len(), 1);
+    assert_eq!(model.tool_counts.borrow()[2], 0);
+    assert!(model.systems.borrow()[2].contains("You did not do the work"));
+}
+
+#[test]
+fn a_task_done_with_commands_is_checked_on_what_the_commands_printed() {
+    let commander = ScriptedModel::new(vec![
+        call(json!({"actions": [run_command(&["echo", "hello", "3 issues open"])]})),
+        call(json!({"action": "done", "summary": "Five issues are open."})),
+        call(json!({"action": "done", "summary": "Three issues are open."})),
+    ]);
+    let checker = ScriptedModel::new(vec![
+        verdict("not_done", "The output says 3 issues, the summary says five."),
+        verdict("done", ""),
+    ]);
+    let operator = ScriptedModel::new(vec![]);
+    let config = config();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut tools = toolbox();
+    let mut agent = Agent::new(&operator, &mut desktop, &mut ui, &config, unwatched())
+        .with_commands(&commander, ToolMode::Native, &mut tools)
+        .with_checker(&checker);
+    let outcome = agent.run("how many issues are open?");
+    assert_eq!(outcome, Outcome::Done { summary: "Three issues are open.".into(), steps: 3 });
+    assert_eq!((checker.calls(), operator.calls()), (2, 0));
+    let shown = texts(&checker, 0);
+    assert!(shown.contains("3 issues open") && shown.contains("Five issues are open."), "{shown}");
+    assert!(shown.trim_end().ends_with("it worked with command-line tools only."), "{shown}");
+    assert_eq!(image_count(&checker.requests.borrow()[0]), 0);
+    assert!(result_text(&commander, 2).contains("The output says 3 issues, the summary says five."));
+}
+
+#[test]
+fn a_checker_elsewhere_is_not_used_for_a_task_whose_own_model_is_on_this_machine() {
+    // The task's model runs here; the checker named in the config does not.
+    let mut config = config();
+    config.model.base_url = "http://localhost:11434/v1".into();
+    config.models.checker = Some(Preset::Anthropic.model_config());
+    let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "ok"}))]);
+    let checker = ScriptedModel::new(vec![]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, unwatched()).with_checker(&checker);
+    agent.run("do the thing");
+    assert!(agent.completion.is_none());
+    assert_eq!(checker.calls(), 0);
+    assert!(infos(&ui)
+        .iter()
+        .any(|info| info.starts_with("the result is not checked: the checker is a model elsewhere")));
+
+    // Both elsewhere: what the checker is sent has left already.
+    let mut config = self::config();
+    config.models.checker = Some(Preset::Anthropic.model_config());
+    let model = ScriptedModel::new(vec![call(json!({"action": "done", "summary": "ok"}))]);
+    let checker = ScriptedModel::new(vec![verdict("done", "")]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let mut agent = Agent::new(&model, &mut desktop, &mut ui, &config, unwatched()).with_checker(&checker);
+    agent.run("do the thing");
+    assert_eq!(checker.calls(), 1);
 }

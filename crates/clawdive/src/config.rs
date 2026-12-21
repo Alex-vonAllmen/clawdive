@@ -269,6 +269,22 @@ pub struct AgentConfig {
     /// Work from the front window's outline, as text, before any
     /// screenshot is sent, where the desktop can read one.
     pub outline: bool,
+    /// Have a task the model calls done checked by one more model call
+    /// that sees only the task, the steps and the last screen.
+    pub completion_check: CompletionCheck,
+}
+
+/// Which tasks get a second look when the model calls them done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionCheck {
+    /// None.
+    Off,
+    /// Tasks nobody watches: those another agent starts, and those the
+    /// host says start by themselves.
+    Unwatched,
+    /// Every task.
+    Always,
 }
 
 impl Default for AgentConfig {
@@ -287,6 +303,7 @@ impl Default for AgentConfig {
             stall_steps: 4,
             stale_check: true,
             outline: true,
+            completion_check: CompletionCheck::Unwatched,
         }
     }
 }
@@ -553,6 +570,10 @@ pub struct ModelsConfig {
     /// to a model elsewhere and says whether it is private. It reads text
     /// only. Without this section there is no such check.
     pub guard: Option<ModelConfig>,
+    /// The checker: looks at a task the agent calls done and says whether
+    /// the evidence shows it. Without this section the model that did the
+    /// work is asked, in a call of its own with no memory of the work.
+    pub checker: Option<ModelConfig>,
 }
 
 /// What turns a dictated task into text.
@@ -1027,6 +1048,17 @@ impl Config {
                 );
             }
         }
+        if let Some(checker) = &self.models.checker {
+            if checker.base_url.trim().is_empty() || checker.model.trim().is_empty() {
+                bail!("[models.checker] needs base_url and model, like [model]");
+            }
+            if !(checker.base_url.starts_with("http://") || checker.base_url.starts_with("https://")) {
+                bail!(
+                    "models.checker.base_url must start with http:// or https:// (got {:?})",
+                    checker.base_url
+                );
+            }
+        }
         let guard = &self.privacy.guard;
         if guard.also.len() > 20 {
             bail!("privacy.guard.also takes at most 20 entries");
@@ -1211,6 +1243,13 @@ stale_check = true
 # see pictures can do it. The task goes on with screenshots when the outline
 # does not show what it needs. Only the Mac app can read the outline.
 outline = true
+# When the model calls a task done, that is its own word. For a task nobody
+# watches, one more model call checks it: given only the task, the steps
+# with their results and the last screen, it says whether the evidence shows
+# the task was done. If not, the task goes back to the agent once.
+# "unwatched": tasks another agent starts, and scheduled ones. "always":
+# every task. "off": none. It costs one model call per task.
+completion_check = "unwatched"
 # "paste" enters text through the clipboard: exact, fast and untouched by
 # autocorrect, but it replaces the clipboard for a moment (plain text is put
 # back; a copied image or file is lost). "keys" types key by key instead.
@@ -1367,6 +1406,17 @@ applescript = true
 # the main [model] does the job. The fields are the same as in [model].
 #
 # [models.commander]
+# provider = "anthropic"
+# base_url = "https://api.anthropic.com"
+# model = "claude-haiku-5-5"
+# api_key_env = "ANTHROPIC_API_KEY"
+
+# The model that checks a finished task (see completion_check above). Without
+# this section the model that did the work is asked, in a call of its own.
+# It is sent what that model was sent, so a checker elsewhere is not used
+# for a task whose own model runs on this Mac.
+#
+# [models.checker]
 # provider = "anthropic"
 # base_url = "https://api.anthropic.com"
 # model = "claude-haiku-5-5"

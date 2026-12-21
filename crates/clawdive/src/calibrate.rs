@@ -116,7 +116,7 @@ fn score(
     for (name, [left, top, right, bottom]) in TARGETS {
         let mut desktop = MockDesktop::showing_picture(SCREEN.to_vec(), 1)?;
         let mut recorder = Recorder::default();
-        let options = RunOptions { dry_run: true, trace_dir: None };
+        let options = RunOptions { dry_run: true, ..RunOptions::default() };
         Agent::new(model, &mut desktop, &mut recorder, &config, options)
             .run(&format!("Click {name}. Do nothing else."));
         let Some(action) = recorder.first else {

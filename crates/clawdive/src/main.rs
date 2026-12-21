@@ -581,6 +581,10 @@ struct Settings {
     /// Where approval prompts go: this Mac's screen, your phone, or both.
     #[arg(long, value_enum)]
     approval: Option<AskWhere>,
+    /// Which tasks have their result checked by one more model call when
+    /// the model calls them done.
+    #[arg(long, value_enum)]
+    completion_check: Option<clawdive::config::CompletionCheck>,
 }
 
 /// Flags for a single run.
@@ -649,6 +653,9 @@ impl Settings {
         }
         if let Some(ask) = self.approval {
             config.approval.ask = ask;
+        }
+        if let Some(check) = self.completion_check {
+            config.agent.completion_check = check;
         }
         Ok(config)
     }
@@ -802,7 +809,7 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
     let mut approvals = ApprovalUi::new(&mut ui, &config.approval, task)?;
     let ui: &mut dyn Ui = &mut approvals;
 
-    let options = RunOptions { dry_run: flags.dry_run, trace_dir: flags.trace_dir.clone() };
+    let options = RunOptions { dry_run: flags.dry_run, trace_dir: flags.trace_dir.clone(), unwatched: false };
     let mut commands = clawdive::commands::Setup::from_config(config)?;
     for notice in commands.notices() {
         ui.report(&Report::Info(notice));
@@ -890,7 +897,7 @@ fn command_engine(settings: &Settings, dry_run: bool, trace_dir: Option<PathBuf>
             return Ok(ExitCode::from(1));
         }
     };
-    let options = RunOptions { dry_run, trace_dir };
+    let options = RunOptions { dry_run, trace_dir, unwatched: false };
     let input = Box::new(std::io::BufReader::new(std::io::stdin()));
     let output = Box::new(std::io::stdout());
     // The host's screen is the user's, shared with tasks started elsewhere.
@@ -957,7 +964,8 @@ fn command_mcp(
         check_permissions(needs_input)?;
         open_task_desktop(typing, "a task from another agent")
     });
-    let options = clawdive::mcp::Options { run: RunOptions { dry_run, trace_dir }, wait_secs };
+    let options =
+        clawdive::mcp::Options { run: RunOptions { dry_run, trace_dir, unwatched: true }, wait_secs };
     if transport.http {
         report_permissions();
         let http = clawdive::mcp::HttpOptions {

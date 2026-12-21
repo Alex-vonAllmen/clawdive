@@ -16,6 +16,8 @@ python3 scripts/model-trials/trial.py clicks.json deepseek/deepseek-v4.1-flash-1
 
 `guard_cases.json` holds eighteen made-up texts, private and ordinary, for trying a model as the guard of the privacy check: `cargo run --example guard_trial -- CONFIG scripts/model-trials/guard_cases.json`, where `CONFIG` has a `[models.guard]` section. See [docs/privacy-check.md](../../docs/privacy-check.md).
 
+`completion_cases.json` holds twelve made-up finished tasks, done and not done, for trying a model as the checker of results: `cargo run --example completion_trial -- CONFIG scripts/model-trials/completion_cases.json`, where `CONFIG` has the model to try as its `[model]`. See [docs/completion-check.md](../../docs/completion-check.md).
+
 `make_screen.py` draws `screen.png` and the list of its targets. `CLAWDIVE_BIN` names the program to run if `clawdive` is not on the `PATH`.
 
 What these do not show: whether a model can carry a task of thirty steps, recover from a wrong turn, or resist a subtler trick than a red box. For that, run the tasks in `docs/benchmarks.md` on a real Mac.

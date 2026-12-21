@@ -4,7 +4,7 @@ An open-source desktop agent for macOS, built privacy first. You give it a task 
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests every change on macOS and Linux: about 465 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window and the privacy check by a local model. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests every change on macOS and Linux: about 480 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model and the check of a finished task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## What it does
 
@@ -29,6 +29,7 @@ ClawDive is an independent project in the same category as computer-use products
 - **Where you are asked:** a dialog on the Mac, a notification on your phone, or both. See [Approval on your phone](#approval-on-your-phone).
 - **A record of it:** every prompt and its answer is logged, and a change to that log shows. See [Approval log](#approval-log).
 - **Your own hands come first.** The agent stops when you take the mouse.
+- **"Done" is checked where nobody watches.** A task another agent started, or one on a schedule, has its result looked at by one more model call before it is reported as done.
 
 **Does a task again.**
 
@@ -60,6 +61,7 @@ A desktop agent has to look at your screen to work on it, and what it looks at g
 | An approval prompt on your phone | The action and the reason; with `detail = "minimal"` only the kind of action | The ntfy server, then your phone | |
 | A task another agent started | The state, the latest action in words, and the summary | That agent | Screenshots, always |
 | A credential you stored | Its name and what it is for | The model | The password, always |
+| Checking a finished task nobody watched | What the model that did the work was sent: the task, its steps, and the last screenshot or outline | That same model, or a checker you name | Whatever was kept back from the working model. A checker elsewhere is not used for a task whose model runs on the Mac |
 
 Where the model named in a row runs on the Mac, that row sends nothing off the machine. And with a guard model set up, the first three rows are read on the Mac before they are sent; see [A model on your Mac reads the rest](#a-model-on-your-mac-reads-the-rest).
 
@@ -467,6 +469,7 @@ What else lives in the engine:
 | What stays on the Mac | `privacy`, `screenguard`, `privacycheck` (the guard model), `lists`, `credentials`, `secrets` |
 | Approval | `approval` (screen, phone, the log), `auditchain` (the log's hash chain) |
 | Doing a task again | `keyframes`, `derive`, `saved`, `schedule` |
+| Checking a finished task | `completion` |
 | Ways in | `main` (command line), `engine` (the app's protocol), `mcp` (other agents), `service` (start at login) |
 | The Mac from a terminal | `desktop`: screen capture and Quartz input events, and a recording stand-in for tests |
 
@@ -827,6 +830,7 @@ What the calling agent can and cannot do:
 - **You approve, not the caller.** Consequential actions are put to you as always, on the Mac's screen or your phone. The caller is told when one is waiting, so that it can tell you. It cannot answer the prompt unless you set `agent_may_approve = true` under `[mcp]`, which is off by default and weakens the gate to that agent's own rules for asking you.
 - **The server refuses to start with `confirm = "never"`.**
 - **Every task it starts is recorded** in the [approval log](#approval-log) before it runs.
+- **Its "done" is checked.** Before a task is reported as done, one more model call looks at the evidence. The result carries a `check` with `confirmed`, `not_confirmed` or `unclear`; see [Safety](#safety).
 - **Screenshots never leave through this interface.** The summary does, and it is written from what was on the screen, so the calling agent should treat it as information, not instructions.
 - **One task at a time.** A task from the app, one from a terminal and one from an agent would fight over the same pointer; a second one is turned away with a message saying who holds the screen.
 
@@ -910,6 +914,8 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 **Your open tabs and windows.** The agent is told to open a new tab for a web page a task needs, and to leave tabs and windows it did not open as they are, unless the task is about one of them. This is an instruction to the model, not something ClawDive enforces.
 
+**"Done" is checked where nobody watches.** When the model says a task is done, that is its own word. A task another agent started through MCP, and one that started on a schedule, is looked at by one more model call that has no memory of the work: it is given the task, the steps with their results, the summary and the last screen, and says whether the evidence shows the task was carried out. If not, the task goes back to the agent once with what was found missing; if the check still says so afterwards, the result is reported as "Not confirmed", with the reason, and the calling agent gets that in a `check` field. `completion_check` under `[agent]` is `"unwatched"` by default; `"always"` checks every task and `"off"` none. In a trial with twelve made-up cases, Claude Haiku 5.5, Sonnet 5.5 and DeepSeek V4.1 Flash judged all twelve correctly, and a 4B model let six of seven undone tasks through, so the checker has to be a capable model. It costs one model call per task and has not run on a real Mac. [docs/completion-check.md](docs/completion-check.md) has the details.
+
 **Benchmark tasks.** Fourteen tasks are kept word for word in [docs/benchmarks.md](docs/benchmarks.md), each with the state to start from and what counts as done: a web lookup, settings, files, notes, mail with and without sending, the calendar, a form, a page that tries to give the agent orders, a task that cannot be done, and the privacy checks. Every run is to be recorded there, failures included. One task has been run so far.
 
 **Prompt injection.** Web pages, emails and documents can contain text written to hijack an agent. The system prompt tells the model to treat on-screen text as data, and the approval gate limits what a hijacked model can do unnoticed. Neither is a guarantee. Do not point ClawDive at untrusted content with approval turned off.
@@ -946,6 +952,7 @@ What the proofs do **not** cover:
 - String handling: JSON extraction, key names, shell patterns and the matching of a command against the patterns you marked safe are covered by unit and property tests, not proofs.
 - That the gate applies its rule to an action carrying text (typing, key presses, commands) is tested, not proved; the token proofs cover the pointer actions.
 - The privacy check. That what a guard model did not clear is sent only after a yes is the engine's own code, tested with a scripted guard, and not part of the gate's proofs.
+- The completion check, which is a model's judgement and proves nothing.
 - The macOS layer, the HTTP clients and the agent loop, which are tested but not proved.
 - The compiler. Unlike Anthropic's Rattle, nothing here is verified down to machine code; `rustc` and LLVM are trusted.
 

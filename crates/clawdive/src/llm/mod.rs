@@ -160,6 +160,30 @@ pub trait Model {
     }
 }
 
+/// A model for a job beside the main one, such as reading what is about to
+/// be sent or checking a result: built for that job, lent by the caller,
+/// or missing.
+pub enum Reader<'a> {
+    /// One built for the job.
+    Own(Box<dyn Model>),
+    /// One that belongs to the caller.
+    Lent(&'a dyn Model),
+    /// None, and why. Whoever needs it decides what that means; it never
+    /// means that the job counts as done.
+    Missing(String),
+}
+
+impl Reader<'_> {
+    /// The model, or why there is none.
+    pub fn model(&self) -> Result<&dyn Model, &str> {
+        match self {
+            Reader::Own(model) => Ok(model.as_ref()),
+            Reader::Lent(model) => Ok(*model),
+            Reader::Missing(why) => Err(why),
+        }
+    }
+}
+
 /// Builds the adapter the configuration asks for.
 pub fn build(config: &ModelConfig) -> Result<Box<dyn Model>> {
     Ok(match config.provider {

@@ -32,6 +32,7 @@ pub mod auditchain;
 pub mod calibrate;
 pub mod catalogue;
 pub mod commands;
+pub mod completion;
 pub mod config;
 pub mod credentials;
 pub mod derive;

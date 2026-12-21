@@ -523,8 +523,13 @@ impl EngineHost {
 
     /// Runs one task, answering the engine's requests with `answer` until
     /// the engine reports that the task finished. Returns that message.
-    fn run(&mut self, task: &str, mut answer: impl FnMut(&Value, &mut EngineHost) -> Value) -> Value {
-        self.send(json!({"type": "run", "task": task}));
+    fn run(&mut self, task: &str, answer: impl FnMut(&Value, &mut EngineHost) -> Value) -> Value {
+        self.run_as(json!({"type": "run", "task": task}), answer)
+    }
+
+    /// Like [`EngineHost::run`], with the `run` message given whole.
+    fn run_as(&mut self, run: Value, mut answer: impl FnMut(&Value, &mut EngineHost) -> Value) -> Value {
+        self.send(run);
         loop {
             let message = self.recv();
             if message["type"] == "finished" {
@@ -1237,6 +1242,51 @@ fn engine_has_a_model_on_this_machine_read_the_screen_before_it_is_sent() {
     assert!(!request.body.to_string().contains("biopsy"));
     let infos: Vec<&str> = host.of_type("info").iter().filter_map(|m| m["text"].as_str()).collect();
     assert!(infos.iter().any(|text| text.starts_with("kept on this Mac: what Messages shows")), "{infos:?}");
+}
+
+#[test]
+fn engine_checks_the_result_of_a_task_the_host_says_nobody_watches() {
+    let verdict =
+        json!({"verdict": "unclear", "missing": "Nothing shows that the note was saved."}).to_string();
+    let replies = || {
+        vec![
+            (200, openai_batch(json!([{"action": "done", "summary": "Saved the note."}]))),
+            (
+                200,
+                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": verdict}}]}),
+            ),
+        ]
+    };
+    // A scheduled task: the host says that nobody is watching.
+    let (address, seen) = serve(replies());
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished =
+        host.run_as(json!({"type": "run", "task": "save the note", "unwatched": true}), |request, _| {
+            match request["type"].as_str() {
+                Some("capture") => capture_reply(),
+                _ => json!({"ok": true}),
+            }
+        });
+    assert_eq!(finished["outcome"], "done", "{finished}");
+    assert_eq!(finished["text"], "Saved the note.");
+    assert_eq!(finished["check"]["verdict"], "unclear");
+    assert_eq!(finished["check"]["note"], "Nothing shows that the note was saved.");
+    assert_eq!(seen.try_iter().count(), 2);
+    let infos: Vec<&str> = host.of_type("info").iter().filter_map(|m| m["text"].as_str()).collect();
+    assert!(infos.iter().any(|text| text.contains("it could not tell")), "{infos:?}");
+
+    // A task the user started at the Mac is not checked.
+    let (address, seen) = serve(replies());
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished = host.run("save the note", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        _ => json!({"ok": true}),
+    });
+    assert_eq!(finished["outcome"], "done");
+    assert_eq!(finished["check"], Value::Null);
+    assert_eq!(seen.try_iter().count(), 1);
 }
 
 #[test]
@@ -2269,12 +2319,25 @@ fn modern_meta() -> Value {
     })
 }
 
+/// A task another agent starts has its result checked by one more model
+/// call. The tests of everything else do without it, so that their
+/// scripted model servers are asked only for the task itself; the check
+/// has tests of its own, which ask for it.
+fn without_the_check<'a>(extra_args: &[&str]) -> &'a [&'a str] {
+    if extra_args.contains(&"--completion-check") {
+        &[]
+    } else {
+        &["--completion-check", "off"]
+    }
+}
+
 impl McpClient {
     fn start(model: &str, extra_args: &[&str], environment: &[(&str, &std::path::Path)]) -> McpClient {
         let mut child = clawdive()
             .envs(environment.iter().copied())
             // A system dialog would block a test machine that has a screen.
             .args(["mcp", "--base-url", model, "--model", "fake", "--confirm-ui", "terminal"])
+            .args(without_the_check(extra_args))
             .args(extra_args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -2378,6 +2441,93 @@ impl Drop for McpClient {
 /// Model replies that keep a task busy for a long time, a little at a time.
 fn slow_script() -> Vec<(u16, Value)> {
     (0..30).map(|_| (200, openai_batch(json!([{"action": "wait", "ms": 400}])))).collect()
+}
+
+#[test]
+fn mcp_has_the_result_of_a_task_checked_before_it_calls_it_done() {
+    // A reply of the model as plain text: the check's answer.
+    let says = |verdict: &str, missing: &str| {
+        let answer = json!({"verdict": verdict, "missing": missing}).to_string();
+        json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": answer}}]})
+    };
+    // The model calls the task done, the check finds it is not, the model
+    // goes back to work, and the second check confirms it.
+    let (model, seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "type", "text": "milk"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Wrote and saved the list."}]))),
+        (200, says("not_done", "The list was typed but no step saved it.")),
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+s"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Wrote the list and saved it."}]))),
+        (200, says("done", "")),
+    ]);
+    let (_kept, config) = nothing_listed_is_asked_about();
+    // No flag for it: a task another agent starts is checked by default.
+    let mut client = McpClient::start(&model, &["--config", &config, "--completion-check", "unwatched"], &[]);
+    client.request(
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+    );
+    client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let answer = client.request(
+        "tools/call",
+        json!({"name": "run_task", "arguments": {"task": "write a grocery list and save it"}}),
+    );
+    let result = &answer["result"];
+    let content = &result["structuredContent"];
+    assert_eq!(content["state"], "done", "{result}");
+    assert_eq!(content["summary"], "Wrote the list and saved it.");
+    assert_eq!(content["steps"], 4);
+    assert_eq!(content["model_calls"], 6);
+    assert_eq!(content["check"]["verdict"], "confirmed");
+    assert_eq!(content["check"]["note"], "");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("Done in 4 step(s)"), "{text}");
+    assert!(text.contains("A check of the result by a second model call confirmed it."), "{text}");
+
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    // The check is a call of its own: one message with the evidence, the
+    // last screenshot, and no tools.
+    let check = &requests[2].body;
+    assert_eq!(check["messages"].as_array().unwrap().len(), 2, "{check}");
+    assert!(check.get("tools").is_none());
+    let shown = check.to_string();
+    assert!(shown.contains("You did not do the work") && shown.contains("write a grocery list and save it"));
+    assert!(shown.contains("Wrote and saved the list.") && shown.contains("image_url"));
+    // What it found went back to the model that did the work.
+    assert!(requests[3].body.to_string().contains("The list was typed but no step saved it."));
+}
+
+#[test]
+fn mcp_says_so_when_a_check_does_not_confirm_the_result() {
+    let says = |verdict: &str, missing: &str| {
+        let answer = json!({"verdict": verdict, "missing": missing}).to_string();
+        json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": answer}}]})
+    };
+    let (model, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "done", "summary": "Sent the mail."}]))),
+        (200, says("not_done", "No step sent anything.")),
+        (200, openai_batch(json!([{"action": "done", "summary": "It is sent."}]))),
+        (200, says("not_done", "Still no step sent anything.")),
+    ]);
+    let (_kept, config) = nothing_listed_is_asked_about();
+    let mut client = McpClient::start(&model, &["--config", &config, "--completion-check", "unwatched"], &[]);
+    client.request(
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+    );
+    client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let answer = client
+        .request("tools/call", json!({"name": "run_task", "arguments": {"task": "send Sam the notes"}}));
+    let result = &answer["result"];
+    let content = &result["structuredContent"];
+    assert_eq!(content["state"], "done", "{result}");
+    assert_eq!(content["check"]["verdict"], "not_confirmed");
+    assert_eq!(content["check"]["note"], "Still no step sent anything.");
+    let summary = content["summary"].as_str().unwrap();
+    assert!(summary.starts_with("Not confirmed. A check of the result found: Still no step sent anything."));
+    assert!(summary.ends_with("The agent's own summary: It is sent."), "{summary}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("Ended in 2 step(s)") && text.contains("Not confirmed."), "{text}");
 }
 
 #[test]
@@ -2800,6 +2950,7 @@ impl HttpMcp {
             .env("CLAWDIVE_MCP_TOKEN", MCP_TOKEN)
             .args(["mcp", "--http", "--listen", "127.0.0.1:0"])
             .args(["--base-url", model, "--model", "fake", "--confirm-ui", "terminal"])
+            .args(without_the_check(extra_args))
             .args(extra_args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

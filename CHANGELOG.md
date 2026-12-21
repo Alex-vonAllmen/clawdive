@@ -14,9 +14,11 @@
 
 **A model on the Mac reads what is about to be sent.** With `[models.guard]` set to a small local model, the text of a screenshot (app by app), the outline of a window and what a tool printed are read on the Mac before they go to a model elsewhere. What the guard calls private, such as a personal chat or a bank statement, is put to you first, or held back unasked with `when_private = "hold"`. A no keeps that app out for the rest of the task. What the guard could not read is not cleared. The guard has to run on this Mac. `clawdive doctor` tries it on made-up text. See [docs/privacy-check.md](docs/privacy-check.md).
 
+**"Done" is checked where nobody watches.** A task another agent starts through MCP, and a scheduled one, has its result looked at by one more model call before it is reported as done: given the task, the steps with their results and the last screen, it says whether the evidence shows the task was carried out. A task found not done goes back to the agent once; if the check still says so, the result is reported as "Not confirmed", and the MCP result carries a `check` field. `completion_check` under `[agent]` is `"unwatched"`, `"always"` or `"off"`, and `[models.checker]` names another model for it. See [docs/completion-check.md](docs/completion-check.md).
+
 **The README leads with privacy.** What leaves the Mac at each stage, where each model runs, and every privacy setting are in one section. The long setup texts moved to [docs/mcp.md](docs/mcp.md), [docs/voice.md](docs/voice.md) and [docs/command-line-tools.md](docs/command-line-tools.md).
 
-None of the six features has run on a real Mac yet.
+None of the seven features has run on a real Mac yet.
 
 ## 0.2.0
 

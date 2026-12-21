@@ -662,7 +662,12 @@ fn cost_json(cost: Cost) -> Option<Value> {
     Some(json!({"dollars": cost.dollars(), "source": source}))
 }
 
-fn finished(outcome: &Outcome, totals: &Totals, timings: &Timings) -> Value {
+fn finished(
+    outcome: &Outcome,
+    totals: &Totals,
+    timings: &Timings,
+    check: Option<&crate::completion::Completion>,
+) -> Value {
     let (kind, steps, text) = match outcome {
         Outcome::Done { summary, steps } => ("done", *steps, summary.clone()),
         Outcome::StepLimit { steps } => {
@@ -677,6 +682,7 @@ fn finished(outcome: &Outcome, totals: &Totals, timings: &Timings) -> Value {
         "outcome": kind,
         "steps": steps,
         "text": text,
+        "check": check.map(|check| json!({"verdict": check.verdict.name(), "note": check.note, "by": check.by})),
         "usage": {
             "calls": totals.calls,
             "input": totals.tokens.prompt(),
@@ -812,13 +818,19 @@ pub fn serve(
                     ui.report(&Report::Info(notice));
                 }
                 let commander = commands.commander.as_deref().unwrap_or(model);
-                let mut agent = Agent::new(model, &mut desktop, ui, config, options.clone()).with_commands(
+                // A task the host says nobody is watching, a scheduled one
+                // for instance, has its result checked.
+                let options = RunOptions {
+                    unwatched: message.get("unwatched").and_then(Value::as_bool) == Some(true),
+                    ..options.clone()
+                };
+                let mut agent = Agent::new(model, &mut desktop, ui, config, options).with_commands(
                     commander,
                     commands.mode,
                     &mut commands.tools,
                 );
                 let outcome = agent.run_words(&task);
-                let message = finished(&outcome, &agent.totals, &agent.timings);
+                let message = finished(&outcome, &agent.totals, &agent.timings, agent.completion.as_ref());
                 notify_finished(&config.approval, &outcome);
                 host.borrow_mut().send(message);
             }

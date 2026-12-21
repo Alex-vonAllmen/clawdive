@@ -54,6 +54,8 @@ Starts a task. One task runs at a time; a `run` sent while another is running is
 {"type": "run", "task": "open Notes and create a note titled Groceries"}
 ```
 
+`"unwatched": true` says that nobody asked for the task just now: it started by itself, on a schedule for instance. The engine then has the result checked by one more model call before it reports the task as done, unless the user switched that off (`completion_check` under `[agent]`; see [completion-check.md](completion-check.md)). Leave it out for a task the user started.
+
 ### `stop`
 
 Asks the running task to stop. The engine checks before each model call and before each action, so an action already sent to the host completes, and a model call in progress finishes first. The task then ends with a `finished` event whose `outcome` is `stopped`. To stop at once, end the engine process.
@@ -336,10 +338,10 @@ Events have no `id` and need no reply.
 | `model_text` | `text` | Text the model wrote outside an action. |
 | `info` | `text` | A notice for the user, such as a warning about the model server's setup. |
 | `cancel` | `id` | The `confirm` request with this `id` no longer needs an answer, because the user answered on their phone or the time ran out. Take the prompt down. A reply sent anyway is ignored. |
-| `finished` | `outcome`, `steps`, `text`, `usage`, `timings_ms` | The task ended. |
+| `finished` | `outcome`, `steps`, `text`, `check`, `usage`, `timings_ms` | The task ended. |
 
 Where the user has listed command-line tools, a task starts with them. Commands run in the engine, not in the host: the host sees their `step` and `result` events and any `confirm` request, and is asked to `capture` only if the task moves on to the screen.
 
-`finished.outcome` is `done`, `step_limit`, `stopped` or `failed`. `text` is the model's summary, or the reason. `usage` holds `calls`, token counts, `dollars` and a ready-made `summary`; `timings_ms` holds `total`, `model`, `slowest_call`, `capture`, `action`, `pauses`, `user` and `decision` (the first reply of the command-line stage, part of `model`; zero when that stage did not run).
+`finished.outcome` is `done`, `step_limit`, `stopped` or `failed`. `text` is the model's summary, or the reason. `check` is `null` unless the result was checked; then it holds `verdict` (`confirmed`, `not_confirmed` or `unclear`), `note` and `by`. A `text` that begins with "Not confirmed." is a result the check did not confirm, and one that begins with "Not achieved:" is the agent's own word that it did not get there; neither should be shown as done. `usage` holds `calls`, token counts, `dollars` and a ready-made `summary`; `timings_ms` holds `total`, `model`, `slowest_call`, `capture`, `action`, `pauses`, `user` and `decision` (the first reply of the command-line stage, part of `model`; zero when that stage did not run).
 
 A host should ignore event types and fields it does not know, so that the engine can add more.

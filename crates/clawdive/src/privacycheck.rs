@@ -23,7 +23,8 @@
 //! more net under the list of private apps, not a guarantee.
 
 use crate::config::{GuardCheck, GuardConfig};
-use crate::llm::{Model, Part, Request, Turn};
+pub use crate::llm::Reader;
+use crate::llm::{Part, Request, Turn};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
@@ -92,27 +93,6 @@ pub struct Found {
     pub why: String,
     /// The source was not read: the model failed, or there was too much.
     pub unread: bool,
-}
-
-/// The model that reads.
-pub enum Reader<'a> {
-    /// One built for this check.
-    Own(Box<dyn Model>),
-    /// One that belongs to the caller.
-    Lent(&'a dyn Model),
-    /// None: why there is no model to ask. Everything then counts as not
-    /// read.
-    Missing(String),
-}
-
-impl Reader<'_> {
-    fn model(&self) -> Result<&dyn Model, &str> {
-        match self {
-            Reader::Own(model) => Ok(model.as_ref()),
-            Reader::Lent(model) => Ok(*model),
-            Reader::Missing(why) => Err(why),
-        }
-    }
 }
 
 /// The check, for one task.
@@ -496,7 +476,7 @@ pub fn try_out(model: Reader<'_>, settings: &GuardConfig) -> Result<String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{AssistantTurn, LlmError};
+    use crate::llm::{AssistantTurn, LlmError, Model};
     use std::cell::RefCell;
 
     /// A model that gives the replies it was handed, in order, and keeps
