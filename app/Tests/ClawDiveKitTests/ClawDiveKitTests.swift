@@ -1116,3 +1116,70 @@ final class CredentialTests: XCTestCase {
         XCTAssertNil(task.json["credentials"])
     }
 }
+
+final class SchedulingTests: XCTestCase {
+    private let zurich = TimeZone(identifier: "Europe/Zurich")!
+
+    func testWhatIsDueIsReadFromTheEngineInTheClocksOwnTime() throws {
+        let output = #"{"claimed": true, "now": "2026-12-22T08:31:00", "due": [{"name": "Morning report", "planned": "2026-12-22T08:30:00", "start_by": "2026-12-22T09:30:00", "unasked": true}, {"name": "broken"}], "missed": [{"name": "Night job", "planned": "2026-12-22T02:00:00"}], "next": {"name": "Evening", "at": "2026-12-22T17:00:00"}}"#
+        let outlook = try XCTUnwrap(ScheduleOutlook(output: output, zone: zurich))
+        XCTAssertEqual(outlook.due.count, 1)
+        XCTAssertEqual(outlook.due[0].name, "Morning report")
+        XCTAssertTrue(outlook.due[0].unasked)
+        XCTAssertEqual(outlook.due[0].startBy.timeIntervalSince(outlook.due[0].planned), 3600)
+        XCTAssertEqual(ScheduleOutlook.clock(outlook.due[0].planned, zone: zurich), "08:30")
+        // In winter Zurich is an hour ahead of UTC.
+        XCTAssertEqual(ScheduleOutlook.clock(outlook.due[0].planned, zone: TimeZone(identifier: "UTC")!), "07:30")
+        XCTAssertEqual(outlook.missed.map(\.name), ["Night job"])
+        XCTAssertEqual(outlook.next?.name, "Evening")
+        XCTAssertEqual(outlook.next.map { ScheduleOutlook.clock($0.at, zone: zurich) }, "17:00")
+
+        let quiet = try XCTUnwrap(ScheduleOutlook(output: #"{"due": [], "missed": [], "next": null}"#))
+        XCTAssertTrue(quiet.due.isEmpty && quiet.missed.isEmpty)
+        XCTAssertNil(quiet.next)
+        XCTAssertNil(ScheduleOutlook(output: "error: nothing"))
+    }
+
+    func testAScheduleTypedInTheReviewIsHandedToTheEngineAsTyped() {
+        var draft = ScheduleDraft()
+        draft.times = " 8:30, 17:00 ,"
+        draft.days = " mon-fri "
+        // Switched off, it is no schedule at all.
+        XCTAssertNil(draft.arguments(name: "Weekly report"))
+        draft.enabled = true
+        XCTAssertEqual(
+            draft.arguments(name: " Weekly report "),
+            ["task", "schedule", "--at=8:30", "--at=17:00", "--days=mon-fri", "--late=60", "--", "Weekly report"])
+        // Whatever is typed, nothing of it is read as an option.
+        draft.times = "--remove"
+        draft.days = ""
+        draft.lateMinutes = -5
+        XCTAssertEqual(
+            draft.arguments(name: "--pause"),
+            ["task", "schedule", "--at=--remove", "--days=", "--late=0", "--", "--pause"])
+        draft.times = " , "
+        XCTAssertNil(draft.arguments(name: "x"))
+    }
+
+    func testALockedScreenAndASessionOffTheConsoleAreNotWorkedOn() {
+        XCTAssertFalse(ScreenLock.isLocked(in: nil))
+        XCTAssertFalse(ScreenLock.isLocked(in: [:]))
+        XCTAssertFalse(ScreenLock.isLocked(in: ["kCGSSessionOnConsoleKey": 1]))
+        XCTAssertTrue(ScreenLock.isLocked(in: ["CGSSessionScreenIsLocked": 1]))
+        XCTAssertTrue(ScreenLock.isLocked(in: ["CGSSessionScreenIsLocked": true, "kCGSSessionOnConsoleKey": 1]))
+        XCTAssertTrue(ScreenLock.isLocked(in: ["kCGSSessionOnConsoleKey": 0]))
+        // The real call comes back.
+        _ = ScreenLock.isLocked
+    }
+
+    func testASavedTasksScheduleIsShownInWordsAndNotHandedBack() throws {
+        let described: JSONObject = [
+            "name": "Morning report", "steps": [["text": "Open it"]], "schedule_text": "weekdays at 08:30",
+            "schedule": ["at": ["08:30"], "days": ["mon"], "late_minutes": 60],
+        ]
+        let task = try XCTUnwrap(SavedTaskDraft(json: described))
+        XCTAssertEqual(task.scheduleText, "weekdays at 08:30")
+        XCTAssertNil(task.json["schedule"])
+        XCTAssertNil(task.json["schedule_text"])
+    }
+}

@@ -82,6 +82,9 @@ pub struct SavedTask {
     /// When it was saved. For the record only.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub made: String,
+    /// When it starts by itself, if it does. Set by the user only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<crate::schedule::Schedule>,
     /// The steps, in order.
     pub steps: Vec<SavedStep>,
 }
@@ -143,6 +146,9 @@ impl SavedTask {
             .map_err(|problem| anyhow!("the sites of the saved task {name:?}: {problem}"))?;
         if self.apps.iter().any(|app| app.trim().is_empty()) {
             bail!("the saved task {name:?} lists an app without a name");
+        }
+        if let Some(schedule) = &self.schedule {
+            schedule.validate().with_context(|| format!("the schedule of the saved task {name:?}"))?;
         }
         if let Some(wrong) =
             self.credentials.iter().find(|credential| !clawdive_core::action::is_credential_name(credential))
@@ -382,6 +388,7 @@ mod tests {
             credentials: Vec::new(),
             source: "recording".into(),
             made: "2026-12-21".into(),
+            schedule: None,
             steps: vec![
                 step("Open dashboard.example/week in Safari", false),
                 step("Copy the total", false),

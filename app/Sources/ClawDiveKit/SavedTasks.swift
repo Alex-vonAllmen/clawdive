@@ -30,6 +30,10 @@ public struct SavedTaskDraft: Equatable {
     /// Where it came from and when, as the engine noted it.
     public var source = ""
     public var made = ""
+    /// When it starts by itself, in words, if it has a schedule. Read
+    /// from the engine and not handed back: a schedule is set with the
+    /// engine's own command.
+    public var scheduleText = ""
 
     public init() {}
 
@@ -44,6 +48,7 @@ public struct SavedTaskDraft: Equatable {
         credentials = json["credentials"] as? [String] ?? []
         source = json["source"] as? String ?? ""
         made = json["made"] as? String ?? ""
+        scheduleText = json["schedule_text"] as? String ?? ""
         self.steps = steps.compactMap { step in
             guard let text = step["text"] as? String else { return nil }
             return SavedTaskStep(text: text, ask: (step["ask"] as? NSNumber)?.boolValue ?? false)

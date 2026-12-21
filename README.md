@@ -337,7 +337,9 @@ clawdive task list
 clawdive task run "Weekly report"
 ```
 
-A task without questions is the approval gate switched off for that task, apart from the steps you marked, and is kept to its own apps and sites and your lists. Watch a task run with the usual approval before you choose that. [docs/saved-tasks.md](docs/saved-tasks.md) has how it works, how well derivation did in a first trial, and what is not built: a schedule, starting a task by describing it, and credentials. Recording and review have not run on a real Mac yet.
+A saved task can also start by itself, at times of day you set (`clawdive task schedule "Weekly report" --at 08:30 --days mon-fri`). The app starts it after a 20-second countdown that Esc twice skips; it waits while the Mac is busy or locked, and a start that comes too late is skipped and reported, not made up for.
+
+A task without questions is the approval gate switched off for that task, apart from the steps you marked, and is kept to its own apps and sites and your lists. Watch a task run with the usual approval before you choose that. [docs/saved-tasks.md](docs/saved-tasks.md) has how it works, how well derivation did in a first trial, and what is not built, such as starting a task by describing it. Recording, review and the scheduled start have not run on a real Mac yet.
 
 ## Credentials: filled in by ClawDive, seen by no model
 

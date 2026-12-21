@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let stopItem = NSMenuItem(title: "Stop Task", action: #selector(stopTask), keyEquivalent: "")
     private let recordItem = NSMenuItem(title: "Record a Task…", action: #selector(toggleRecording), keyEquivalent: "")
     private let savedTasksItem = NSMenuItem(title: "Saved Tasks", action: nil, keyEquivalent: "")
+    private let pauseScheduleItem = NSMenuItem(
+        title: "Pause Scheduled Starts", action: #selector(togglePauseSchedule), keyEquivalent: "")
     /// Shown once a newer build of the app is on disk.
     private let updateItem = NSMenuItem(
         title: "Restart to Update", action: #selector(restartToUpdate), keyEquivalent: "")
@@ -77,6 +79,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The saved tasks as last listed by the engine, and their folder.
     private var savedTasks: [SavedTaskDraft] = []
     private var savedTasksFolder = ""
+    /// Scheduled starts that were taken from the engine and wait for the
+    /// Mac to be free, earliest first.
+    private var scheduledStarts: [ScheduledStart] = []
+    /// The start that is being counted down to, and the seconds left.
+    private var countingDown: (start: ScheduledStart, left: Int)?
+    private var countdownTimer: Timer?
+    /// Whether another try at starting the waiting tasks is already set.
+    private var scheduleRetrySet = false
+    /// Looks at the schedules again: when the next start is due, and
+    /// every few minutes in any case.
+    private var scheduleTimer: Timer?
+    /// The next start by itself, for the menu.
+    private var nextScheduled: (name: String, at: Date)?
+    private static let pausedKey = "scheduledStartsPaused"
+    /// Whether the user has switched scheduled starts off for now.
+    private var schedulePaused: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.pausedKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.pausedKey) }
+    }
     private lazy var settings: SettingsModel = {
         let model = SettingsModel(
             cli: { [weak self] in self?.engineCLI() }, envFile: envFileURL, layout: KeyMap.currentLayout())
@@ -129,9 +150,146 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         checkPermissions()
         startEngine()
         watchForNewBuild()
-        reviewModel.onSave = { [weak self] task, replace in self?.saveReviewed(task, replace: replace) }
+        reviewModel.onSave = { [weak self] task, replace, schedule in
+            self?.saveReviewed(task, replace: replace, schedule: schedule)
+        }
         reviewModel.onDiscard = { [weak self] in self?.reviewWindow.close() }
         refreshSavedTasks()
+        // A Mac that wakes or is unlocked may have starts waiting.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(lookAtSchedule), name: NSWorkspace.didWakeNotification, object: nil)
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(lookAtSchedule), name: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil)
+        lookAtSchedule()
+    }
+
+    // MARK: Saved tasks that start by themselves
+
+    /// Asks the engine which scheduled tasks are due and takes those
+    /// starts. A start is handed out once, so what comes back here is this
+    /// app's to run or to let go.
+    @objc private func lookAtSchedule() {
+        scheduleTimer?.invalidate()
+        // In any case again in a few minutes: schedules change, and a
+        // timer set before a sleep does not fire on time after it.
+        scheduleTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: false) { [weak self] _ in
+            self?.lookAtSchedule()
+        }
+        guard !schedulePaused, let cli = engineCLI() else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let asked = cli.run(["task", "due", "--json", "--claim"])
+            guard asked.succeeded, let outlook = ScheduleOutlook(output: asked.stdout) else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                for missed in outlook.missed {
+                    self.overlay.show(
+                        "A scheduled task did not start",
+                        detail: "\"\(missed.name)\" was planned for \(ScheduleOutlook.clock(missed.planned)), "
+                            + "and it is too late for that now.",
+                        kind: .notice, for: 10)
+                }
+                self.scheduledStarts.append(contentsOf: outlook.due)
+                self.nextScheduled = outlook.next
+                self.showSavedTasks()
+                // Look again right after the next start is due.
+                if let next = outlook.next {
+                    let wait = min(max(next.at.timeIntervalSinceNow + 2, 5), 300)
+                    self.scheduleTimer?.invalidate()
+                    self.scheduleTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+                        self?.lookAtSchedule()
+                    }
+                }
+                self.startNextScheduled()
+            }
+        }
+    }
+
+    /// Starts the earliest waiting scheduled task if the Mac is free, with
+    /// a countdown first. While it is not free, this is tried again; a
+    /// start that waits past its lateness is let go.
+    private func startNextScheduled() {
+        guard countingDown == nil else { return }
+        while let first = scheduledStarts.first, Date() > first.startBy {
+            scheduledStarts.removeFirst()
+            overlay.show(
+                "A scheduled task did not start",
+                detail: "\"\(first.name)\" was planned for \(ScheduleOutlook.clock(first.planned)), and the Mac "
+                    + "was not free in time.",
+                kind: .notice, for: 10)
+        }
+        guard let first = scheduledStarts.first else { return }
+        let free = !taskRunning && recorder == nil && !derivingSteps && !modalOpen && dictation == nil
+            && !composer.isVisible && !reviewWindow.isVisible && engineReady && !ScreenLock.isLocked
+        guard free, !schedulePaused else {
+            guard !scheduleRetrySet else { return }
+            scheduleRetrySet = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                self?.scheduleRetrySet = false
+                self?.startNextScheduled()
+            }
+            return
+        }
+        scheduledStarts.removeFirst()
+        countingDown = (first, 20)
+        showCountdown()
+        countdownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.countDown()
+        }
+    }
+
+    private func showCountdown() {
+        guard let countingDown else { return }
+        var detail = "Starts in \(countingDown.left) seconds. Press Esc twice to skip it this time."
+        if countingDown.start.unasked {
+            detail += " It runs without questions."
+        }
+        overlay.show("Scheduled: \(countingDown.start.name)", detail: detail, kind: .notice)
+    }
+
+    private func countDown() {
+        guard var current = countingDown else { return }
+        current.left -= 1
+        countingDown = current
+        if current.left > 0 {
+            showCountdown()
+            return
+        }
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        countingDown = nil
+        // Something may have come up in the last seconds.
+        if taskRunning || recorder != nil || ScreenLock.isLocked {
+            scheduledStarts.insert(current.start, at: 0)
+            startNextScheduled()
+            return
+        }
+        start(current.start.name)
+    }
+
+    /// Lets the start that is being counted down to go, for this time.
+    private func skipScheduledStart() {
+        guard let current = countingDown else { return }
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        countingDown = nil
+        overlay.show("Skipped", detail: "\"\(current.start.name)\" does not start this time.", kind: .notice, for: 5)
+        startNextScheduled()
+    }
+
+    @objc private func togglePauseSchedule() {
+        schedulePaused.toggle()
+        pauseScheduleItem.state = schedulePaused ? .on : .off
+        if schedulePaused {
+            // What was taken and has not started is let go.
+            if countingDown != nil { skipScheduledStart() }
+            scheduledStarts.removeAll()
+            overlay.show(
+                "Scheduled starts are paused", detail: "No saved task starts by itself until you switch this off.",
+                kind: .notice, for: 6)
+        } else {
+            lookAtSchedule()
+        }
     }
 
     // MARK: Recording a task and saved tasks
@@ -145,8 +303,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             none.isEnabled = false
             menu.addItem(none)
         }
+        if let next = nextScheduled, !schedulePaused {
+            let line = NSMenuItem(
+                title: "Next by itself: \(next.name) at \(ScheduleOutlook.clock(next.at))", action: nil,
+                keyEquivalent: "")
+            line.isEnabled = false
+            menu.addItem(line)
+            menu.addItem(.separator())
+        }
         for task in savedTasks {
-            let item = NSMenuItem(title: task.name, action: #selector(runSavedTask(_:)), keyEquivalent: "")
+            let title = task.scheduleText.isEmpty ? task.name : "\(task.name)  ·  \(task.scheduleText)"
+            let item = NSMenuItem(title: title, action: #selector(runSavedTask(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = task.name
             var tip = task.about
@@ -312,22 +479,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Hands the reviewed task to the engine to keep.
-    private func saveReviewed(_ task: SavedTaskDraft, replace: Bool) {
+    /// Hands the reviewed task to the engine to keep, and then its
+    /// schedule, if the user gave it one.
+    private func saveReviewed(_ task: SavedTaskDraft, replace: Bool, schedule: ScheduleDraft) {
         guard let cli = engineCLI(), let encoded = task.encoded else {
             reviewModel.note("The engine was not found, so nothing was saved.", failed: true)
             return
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let saved = cli.run(replace ? ["task", "save", "--replace"] : ["task", "save"], input: encoded)
+            // The schedule is the engine's to read: times and days as typed.
+            var scheduled: EngineCLI.Output?
+            if saved.succeeded, let arguments = schedule.arguments(name: task.name) {
+                scheduled = cli.run(arguments)
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard saved.succeeded else {
                     self.reviewModel.note(saved.problem, failed: true)
                     return
                 }
-                self.reviewWindow.close()
                 self.refreshSavedTasks()
+                if let scheduled, !scheduled.succeeded {
+                    // The task is kept; its schedule was not understood.
+                    self.reviewModel.replace = true
+                    self.reviewModel.note(
+                        "Saved, but without its schedule: \(scheduled.problem)", failed: true)
+                    return
+                }
+                self.reviewWindow.close()
+                self.lookAtSchedule()
                 self.overlay.show(
                     "Saved", detail: "\"\(task.name)\" is under Saved Tasks in the menu.", kind: .done, for: 6)
             }
@@ -380,6 +561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if modalOpen { return "a question is open" }
         if dictation != nil { return "it is listening" }
         if recorder != nil || derivingSteps { return "a task is being recorded" }
+        if countingDown != nil { return "a scheduled task is about to start" }
         if reviewWindow.isVisible { return "a recorded task is open for review" }
         if composer.isVisible { return "the task window is open" }
         if settingsWindow.isVisible { return "the Settings window is open" }
@@ -514,6 +696,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(recordItem)
         savedTasksItem.submenu = NSMenu()
         menu.addItem(savedTasksItem)
+        pauseScheduleItem.target = self
+        pauseScheduleItem.state = schedulePaused ? .on : .off
+        menu.addItem(pauseScheduleItem)
         showSavedTasks()
         updateItem.target = self
         updateItem.isHidden = true
@@ -1171,12 +1356,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func noteKeyDown(_ event: NSEvent) {
-        guard taskRunning, event.keyCode == UInt16(kVK_Escape) else { return }
+        guard taskRunning || countingDown != nil, event.keyCode == UInt16(kVK_Escape) else { return }
         // Ignore Escape presses the agent itself made.
         if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == InputDriver.eventTag { return }
         let now = Date()
         if now.timeIntervalSince(lastEscape) < 0.6 {
-            stopTask()
+            // Twice in quick succession: stop what runs, or what is about to.
+            if countingDown != nil {
+                skipScheduledStart()
+            } else {
+                stopTask()
+            }
         }
         lastEscape = now
     }

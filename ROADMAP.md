@@ -417,7 +417,7 @@ The hard part, and the place for an early trial, is deriving steps from frame di
 
 Where it meets what exists: comparing frames is built, for settling and for the stall guard. The trace of a run (each screenshot and what was done) is a second source for steps, and a far easier one than a recording of a person. A task that runs unattended with its approvals decided beforehand changes what the approval gate promises, and has to be designed with it, not around it.
 
-**Status: steps 1 to 6 are built, 7 is not. The engine is tested; the app's part has not run on a real Mac.** See [docs/saved-tasks.md](docs/saved-tasks.md).
+**Status: all seven steps are built. The engine is tested; the app's part has not run on a real Mac.** See [docs/saved-tasks.md](docs/saved-tasks.md).
 
 1. Record: in the Mac app. A picture a second, plus where the person clicks, which shortcuts they press and how many characters they type, never which.
 2. Frame analysis: the frames at which the screen has changed and come to rest.
@@ -425,11 +425,11 @@ Where it meets what exists: comparing frames is built, for settling and for the 
 4. Confirmation: a review window. Nothing is saved before it.
 5. Execution policy: per task the usual approval or none, per step "ask on every run". The gate was designed in: a marked step runs as a stretch of its own in the gate's strictest mode, so the question is the gate's, not the model's. A task without questions is confined to its own apps and sites and the user's lists.
 6. Invocation: from a list in the menu, or by the task's exact name. Not by describing it: that would cost a model call before every task or be a guess, and a task that may run without questions should not start on a guess.
-7. Scheduler: not built.
+7. Scheduler: a saved task can have times of day and days of the week. The Mac app starts it after a countdown the user can stop, waits while the Mac is busy or locked, and lets a start go that comes too late. A start is handed out once, under a lock, and a new schedule looks forward only. Without the app, `clawdive task due --run` from a timer of the user's own.
 
 Still open:
 
-- The scheduler.
+- For the scheduler: the app is not opened at login by itself, the Mac is not woken, and there is no service that runs scheduled tasks without the app.
 - Derivation on a recording of a real screen. The trial was on a drawn one.
 - What the person read without touching anything is not seen.
 - Secrets in the pictures of a recording are not blacked out.

@@ -93,6 +93,56 @@ Use it for a task you have watched run with the usual approval first.
 
 If a stretch ends without getting there, the task ends: the later steps build on it.
 
+## Starting by itself
+
+A saved task can have a schedule: times of day, and days of the week.
+
+```bash
+clawdive task schedule "Weekly report" --at 08:30 --days mon-fri
+```
+
+```bash
+clawdive task schedule "Weekly report" --pause
+```
+
+In the app, the review of a recorded task has the same fields. In the task's file it is a section:
+
+```toml
+[schedule]
+at = ["08:30", "17:00"]
+days = ["mon", "tue", "wed", "thu", "fri"]   # none: every day
+late_minutes = 60
+```
+
+Only you set a schedule. Nothing a model says and nothing in a recording puts one on a task.
+
+### What starts it
+
+**The Mac app, while it is running.** At the time, it shows the task's name and counts down from 20 seconds. Press Esc twice to skip that start. Then the task runs as if you had chosen it from the menu, with the same prompts, the same Stop, the same record.
+
+- **If the Mac is busy** (a task is running, you are recording, a prompt or the task window is open) the start waits.
+- **If the screen is locked or the Mac asleep** the start waits too: a task on the screen has nothing to work on. ClawDive does not wake or unlock the Mac.
+- **How long it waits** is the schedule's lateness, an hour unless you set it. A start that cannot happen within it is skipped, and you are told once. It is not made up for later: a report planned for 08:30 does not go out at noon.
+- **Pause Scheduled Starts** in the menu holds all of them until you switch it off.
+- A schedule you set or change looks forward only. Giving a task the time 08:30 in the afternoon does not start it for this morning.
+
+**Without the app**, on a Mac where only the command line is used, a timer of your own can ask what is due and run it:
+
+```bash
+clawdive task due --run
+```
+
+A start is handed out once, under a lock, so the app and such a timer do not both run the same one.
+
+### What a schedule means for approval
+
+A scheduled task runs when you may not be looking.
+
+- With the **usual approval**, anything that asks waits for you, on the screen or on your phone if you set that up, and is declined when the approval timeout passes. The task then goes on without that action or ends.
+- **Without questions**, it runs with nobody asked. What holds it is what holds that kind of task anyway: its own apps and sites, your lists, the steps you marked, the step and cost limits. The countdown says that it runs without questions.
+
+Let a task run by hand a few times before you give it a schedule.
+
 ## From the command line
 
 ```bash
@@ -133,7 +183,7 @@ ask = true
 
 ## Not built yet
 
-- **A schedule.** Running a saved task at set times.
+- **Starting with the Mac.** The app is not opened at login by itself, and a scheduled task needs it running. Nor does ClawDive wake a sleeping Mac.
 - **Starting one by describing it.** Only the name starts it. Matching a description would cost a model call before every task, or guess; and a task that may run without questions should not start on a guess.
 - **Steps from a run.** A task the agent just carried out could be saved the same way, from its own record.
 - **Secrets blacked out in the pictures of a recording.**
@@ -142,4 +192,6 @@ ask = true
 
 The frame analysis, the choice of pictures, the store, the stretches and the modes are covered by the test suite, and one test goes from a recording through a stand-in model to a saved task and runs it by name through the engine. Derivation was tried live on the drawn recording above.
 
-Recording itself, the review window and the menu exist only in the Mac app and have not run on a real Mac.
+The schedule's rules are tested the same way: what is due, that a start is handed out once, what counts as missed, and one run from a timer through the command line.
+
+Recording itself, the review window, the menu and the app's countdown exist only in the Mac app and have not run on a real Mac.

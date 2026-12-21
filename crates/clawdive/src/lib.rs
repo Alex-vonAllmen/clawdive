@@ -14,6 +14,7 @@
 //! * [`lists`]: the user's lists of web sites and apps, and the answers of one task.
 //! * [`privacy`]: blanking secrets in text before it leaves the Mac.
 //! * [`saved`]: tasks kept as a name and steps, to be carried out again.
+//! * [`schedule`]: saved tasks that start by themselves, and what is due.
 //! * [`settings`]: reading and changing the config file for the app's settings window.
 //! * [`settle`]: telling when the screen has stopped changing after an action.
 //! * [`ui`]: progress, confirmations and questions.
@@ -42,6 +43,7 @@ pub mod mcp;
 pub mod privacy;
 pub mod prompt;
 pub mod saved;
+pub mod schedule;
 pub mod screenguard;
 pub mod secrets;
 pub mod service;

@@ -3868,3 +3868,81 @@ fn engine_has_the_host_type_a_stored_password_and_tells_it_to_nobody_else() {
         .unwrap()
         .success());
 }
+
+#[test]
+fn binary_runs_a_scheduled_task_when_it_is_due_and_only_once() {
+    use std::io::Write;
+    let folder = tempfile::tempdir().unwrap();
+    let tasks = folder.path().join("tasks");
+    let task = |arguments: &[&str]| {
+        let mut command = clawdive();
+        command.env("CLAWDIVE_TASKS", &tasks).arg("task").args(arguments);
+        command
+    };
+    let written =
+        json!({"name": "Morning report", "approval": "none", "steps": [{"text": "Open the report"}]});
+    let mut child = task(&["save"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(written.to_string().as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+
+    // Planned for a minute ago, every day.
+    let planned =
+        (chrono::Local::now().naive_local() - chrono::Duration::minutes(1)).format("%H:%M").to_string();
+    assert!(task(&["schedule", "Morning report", "--at", &planned]).status().unwrap().success());
+    let shown =
+        String::from_utf8_lossy(&task(&["show", "Morning report"]).output().unwrap().stdout).to_string();
+    assert!(
+        shown.contains(&format!("Starts by itself: every day at {planned}, at most 60 minutes late")),
+        "{shown}"
+    );
+    let due = |arguments: &[&str]| -> Value {
+        let mut all = vec!["due", "--json"];
+        all.extend_from_slice(arguments);
+        serde_json::from_slice(&task(&all).output().unwrap().stdout).unwrap()
+    };
+
+    // A schedule that was just set looks forward only: a minute ago is not its concern.
+    let fresh = due(&["--claim"]);
+    assert_eq!(fresh["due"], json!([]));
+    assert_eq!(fresh["next"]["name"], "Morning report");
+
+    // As if the schedule had been there since long before.
+    let state = tasks.join("schedule-state.json");
+    let remembered: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    let mut older = remembered.clone();
+    older["morning report"]["since"] = json!("2020-01-01T00:00:00");
+    std::fs::write(&state, older.to_string()).unwrap();
+
+    // Looking does not take the start.
+    let looking = due(&[]);
+    assert_eq!(looking["due"][0]["name"], "Morning report");
+    assert_eq!(looking["due"][0]["unasked"], true);
+    assert_eq!(due(&[])["due"].as_array().unwrap().len(), 1);
+
+    // Run from a timer of the user's own: it is carried out, as the saved task.
+    let (address, seen) = serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Opened."}])))]);
+    let ran = task(&["due", "--run", "--base-url", &address, "--model", "fake", "--confirm-ui", "terminal"])
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert!(String::from_utf8_lossy(&ran.stdout).contains("due: \"Morning report\""));
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].body.to_string().contains("Carry out the saved task \\\"Morning report\\\""));
+
+    // Taken once: it is not due again, for looking or for running.
+    assert_eq!(due(&[])["due"], json!([]));
+    let again =
+        task(&["due", "--run", "--base-url", "http://127.0.0.1:9", "--model", "fake"]).output().unwrap();
+    assert!(again.status.success());
+    assert!(String::from_utf8_lossy(&again.stdout).contains("Nothing is due."));
+
+    // Paused and removed.
+    assert!(task(&["schedule", "Morning report", "--pause"]).status().unwrap().success());
+    assert_eq!(due(&[])["next"], Value::Null);
+    assert!(task(&["schedule", "Morning report", "--remove"]).status().unwrap().success());
+    assert!(!String::from_utf8_lossy(&task(&["show", "Morning report"]).output().unwrap().stdout)
+        .contains("Starts by itself"));
+    assert!(!task(&["schedule", "Morning report", "--at", "25:00"]).status().unwrap().success());
+    assert!(!task(&["schedule", "No such task", "--at", "08:00"]).status().unwrap().success());
+}

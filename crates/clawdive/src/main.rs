@@ -288,6 +288,52 @@ enum TaskCommand {
         #[command(flatten)]
         run: RunFlags,
     },
+    /// Have a saved task start by itself, or stop it from doing so. The
+    /// Mac app starts it while the app runs; without the app, see `due`.
+    Schedule {
+        /// The task's name.
+        name: String,
+        /// A time of day, on a 24-hour clock: 08:30. Give it more than
+        /// once for several times a day.
+        #[arg(long)]
+        at: Vec<String>,
+        /// The days: "mon-fri", "weekdays", "mon,wed", "weekend". Every
+        /// day if left out.
+        #[arg(long)]
+        days: Option<String>,
+        /// How many minutes late a start may still happen, when the Mac
+        /// was asleep or busy at the time. 60 unless set.
+        #[arg(long)]
+        late: Option<u32>,
+        /// Keep the schedule but start nothing.
+        #[arg(long, conflicts_with_all = ["resume", "remove"])]
+        pause: bool,
+        /// Start again after a pause.
+        #[arg(long, conflicts_with = "remove")]
+        resume: bool,
+        /// Take the schedule off the task.
+        #[arg(long, conflicts_with_all = ["at", "days", "late"])]
+        remove: bool,
+    },
+    /// Show which scheduled tasks are due now and which start next. With
+    /// --run, carry out the due ones, one after another: for a timer of
+    /// your own on a Mac where the app does not run.
+    Due {
+        /// As JSON, for programs.
+        #[arg(long)]
+        json: bool,
+        /// Take the due starts: each is handed out once, and whoever takes
+        /// it is expected to run the task.
+        #[arg(long)]
+        claim: bool,
+        /// Take the due starts and carry the tasks out.
+        #[arg(long, conflicts_with = "json")]
+        run: bool,
+        #[command(flatten)]
+        settings: Settings,
+        #[command(flatten)]
+        flags: RunFlags,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1529,6 +1575,13 @@ fn print_task(task: &clawdive::saved::SavedTask) {
     if !task.credentials.is_empty() {
         println!("  Credentials it may fill in unasked: {}", task.credentials.join(", "));
     }
+    if let Some(schedule) = &task.schedule {
+        println!(
+            "  Starts by itself: {}, at most {} minutes late",
+            schedule.describe(),
+            schedule.late_minutes
+        );
+    }
 }
 
 fn command_task(command: &TaskCommand) -> Result<ExitCode> {
@@ -1538,9 +1591,24 @@ fn command_task(command: &TaskCommand) -> Result<ExitCode> {
         TaskCommand::List { json } => {
             let (tasks, broken) = store.list()?;
             if *json {
+                // Each task as it is kept, with its schedule in words.
+                let described: Vec<serde_json::Value> = tasks
+                    .iter()
+                    .map(|task| {
+                        let mut value = serde_json::to_value(task).unwrap_or_default();
+                        if let Some(schedule) = &task.schedule {
+                            value["schedule_text"] = serde_json::json!(schedule.describe());
+                        }
+                        value
+                    })
+                    .collect();
                 println!(
                     "{}",
-                    serde_json::json!({"tasks": tasks, "unreadable": broken, "folder": store.dir().display().to_string()})
+                    serde_json::json!({
+                        "tasks": described,
+                        "unreadable": broken,
+                        "folder": store.dir().display().to_string(),
+                    })
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1555,6 +1623,9 @@ fn command_task(command: &TaskCommand) -> Result<ExitCode> {
                     task.steps.len(),
                     if about.is_empty() { "" } else { "  " }
                 );
+                if let Some(schedule) = &task.schedule {
+                    println!("    starts by itself: {}", schedule.describe());
+                }
             }
             for problem in &broken {
                 eprintln!("not usable: {problem}");
@@ -1639,6 +1710,124 @@ fn command_task(command: &TaskCommand) -> Result<ExitCode> {
                 eprintln!("there is no saved task named {name:?}");
                 Ok(ExitCode::from(1))
             }
+        }
+        TaskCommand::Schedule { name, at, days, late, pause, resume, remove } => {
+            use clawdive::schedule::{parse_days, parse_time, Schedule};
+            let mut task =
+                store.find(name)?.with_context(|| format!("there is no saved task named {name:?}"))?;
+            if *remove {
+                if task.schedule.take().is_none() {
+                    eprintln!("{:?} had no schedule.", task.name.trim());
+                    return Ok(ExitCode::SUCCESS);
+                }
+                store.save(&task, true)?;
+                eprintln!("{:?} no longer starts by itself.", task.name.trim());
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut schedule = task.schedule.take().unwrap_or_default();
+            if !at.is_empty() {
+                schedule.at = at.iter().map(|time| parse_time(time)).collect::<Result<Vec<_>>>()?;
+            }
+            if let Some(days) = days {
+                schedule.days = parse_days(days)?;
+            }
+            if let Some(late) = late {
+                schedule.late_minutes = *late;
+            }
+            if *pause {
+                schedule.paused = true;
+            }
+            if *resume {
+                schedule.paused = false;
+            }
+            schedule.validate()?;
+            let said = schedule.describe();
+            let unasked = task.unasked();
+            task.schedule = Some(Schedule { ..schedule });
+            store.save(&task, true)?;
+            eprintln!("{:?} starts by itself: {said}.", task.name.trim());
+            eprintln!(
+                "The Mac app starts it while the app is running and the screen is unlocked, after a countdown \
+                 you can stop. Without the app: `clawdive task due --run`, from a timer of your own."
+            );
+            if unasked {
+                eprintln!(
+                    "This task runs without questions. On a schedule it then runs with nobody asked and \
+                     possibly nobody watching, held only by its own apps and sites, your lists and its limits."
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        TaskCommand::Due { json, claim, run, settings, flags } => {
+            use clawdive::schedule::{look, now, written};
+            let outlook = look(&store, now(), *claim || *run)?;
+            if *json {
+                let due: Vec<serde_json::Value> = outlook
+                    .due
+                    .iter()
+                    .map(|due| {
+                        serde_json::json!({
+                            "name": due.task.name.trim(),
+                            "planned": written(due.planned),
+                            "start_by": written(due.start_by),
+                            "unasked": due.task.unasked(),
+                        })
+                    })
+                    .collect();
+                let missed: Vec<serde_json::Value> = outlook
+                    .missed
+                    .iter()
+                    .map(|(name, planned)| serde_json::json!({"name": name, "planned": written(*planned)}))
+                    .collect();
+                let next = outlook
+                    .next
+                    .as_ref()
+                    .map(|(name, at)| serde_json::json!({"name": name, "at": written(*at)}));
+                println!(
+                    "{}",
+                    serde_json::json!({"due": due, "missed": missed, "next": next, "now": written(now()), "claimed": *claim})
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            for (name, planned) in &outlook.missed {
+                eprintln!(
+                    "missed: {name:?} was to start at {} and it is too late for that now",
+                    planned.format("%H:%M on %A")
+                );
+            }
+            if outlook.due.is_empty() {
+                println!("Nothing is due.");
+            }
+            for due in &outlook.due {
+                println!(
+                    "due: {:?}, planned for {}{}",
+                    due.task.name.trim(),
+                    due.planned.format("%H:%M"),
+                    if *claim || *run { "" } else { " (not taken; --claim or --run takes it)" }
+                );
+            }
+            if let Some((name, at)) = &outlook.next {
+                println!("next: {name:?} at {}", at.format("%H:%M on %A"));
+            }
+            if !*run || outlook.due.is_empty() {
+                return Ok(ExitCode::SUCCESS);
+            }
+            let config = settings.resolve()?;
+            config.validate()?;
+            check_permissions(!flags.dry_run)?;
+            let mut all_done = true;
+            for due in &outlook.due {
+                // Another task may have taken its time: a start that is
+                // too late by now is let go.
+                if now() > due.start_by {
+                    eprintln!("missed: {:?} could not start in time", due.task.name.trim());
+                    all_done = false;
+                    continue;
+                }
+                let outcome = run_task(&config, flags, due.task.name.trim(), false)?;
+                all_done &= matches!(&outcome, Outcome::Done { summary, .. } if !summary.starts_with("Not achieved:"));
+            }
+            Ok(if all_done { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         TaskCommand::Run { name, settings, run } => {
             let task = store.find(name)?.with_context(|| format!("there is no saved task named {name:?}"))?;

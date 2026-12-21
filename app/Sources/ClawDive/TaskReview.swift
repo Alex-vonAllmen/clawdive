@@ -10,6 +10,8 @@ final class TaskReviewModel: ObservableObject {
     @Published var appsText = ""
     @Published var sitesText = ""
     @Published var credentialsText = ""
+    /// Whether and when the task starts by itself.
+    @Published var schedule = ScheduleDraft()
     /// What was sent to the model and what was left out.
     @Published var summary = ""
     @Published var replace = false
@@ -19,7 +21,7 @@ final class TaskReviewModel: ObservableObject {
 
     /// Called with the task as the user left it, and whether it may take
     /// the place of one of the same name.
-    var onSave: ((SavedTaskDraft, Bool) -> Void)?
+    var onSave: ((SavedTaskDraft, Bool, ScheduleDraft) -> Void)?
     var onDiscard: (() -> Void)?
 
     func show(_ derived: DerivedTask, model: String) {
@@ -27,6 +29,7 @@ final class TaskReviewModel: ObservableObject {
         appsText = derived.task.apps.joined(separator: ", ")
         sitesText = derived.task.sites.joined(separator: ", ")
         credentialsText = derived.task.credentials.joined(separator: ", ")
+        schedule = ScheduleDraft()
         summary = derived.summary(model: model)
         replace = false
         message = ""
@@ -129,6 +132,19 @@ struct TaskReviewView: View {
                         + "without a question; any other is asked about, each time. Credentials are stored in "
                         + "Settings, under Privacy.")
                 }
+                Section("Starting by itself") {
+                    Toggle("Start this task by itself", isOn: $model.schedule.enabled)
+                    if model.schedule.enabled {
+                        TextField("At", text: $model.schedule.times, prompt: Text("08:30, 17:00"))
+                        TextField("On", text: $model.schedule.days, prompt: Text("every day, or: mon-fri"))
+                        TextField("May start late by (minutes)", value: $model.schedule.lateMinutes, format: .number)
+                        hint("ClawDive starts it at those times while the app is running and the screen is "
+                            + "unlocked, after a countdown of 20 seconds that you can stop with Esc twice. If "
+                            + "the Mac is asleep, locked or busy for longer than the lateness allowed, that start "
+                            + "is skipped and you are told. Run a task yourself a few times before you let it "
+                            + "start alone, all the more if it runs without questions.")
+                    }
+                }
                 Section {
                     hint(model.summary)
                     Toggle("Replace a saved task of the same name", isOn: $model.replace)
@@ -145,7 +161,7 @@ struct TaskReviewView: View {
                 Button("Discard") { model.onDiscard?() }
                 Button("Save Task") {
                     model.busy = true
-                    model.onSave?(model.edited, model.replace)
+                    model.onSave?(model.edited, model.replace, model.schedule)
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(!model.canSave)
