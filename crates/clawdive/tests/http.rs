@@ -3645,3 +3645,125 @@ fn settings_can_be_read_and_changed_by_a_program() {
     let gog = tools["found"].as_array().unwrap().iter().find(|tool| tool["name"] == "gog").unwrap();
     assert_eq!((gog["in_use"].clone(), gog["reads_freely"].clone()), (json!(true), json!(true)));
 }
+
+#[test]
+fn binary_keeps_saved_tasks_derives_one_from_a_recording_and_runs_one_by_its_name() {
+    use std::io::Write;
+    let folder = tempfile::tempdir().unwrap();
+    let tasks = folder.path().join("tasks");
+    let task = |arguments: &[&str]| {
+        let mut command = clawdive();
+        command.env("CLAWDIVE_TASKS", &tasks).arg("task").args(arguments);
+        command
+    };
+
+    // A task written by hand, given as JSON on standard input.
+    let written = json!({
+        "name": "Weekly report",
+        "about": "Sends the week's numbers.",
+        "approval": "none",
+        "apps": ["Safari"],
+        "steps": [{"text": "Press the shortcut"}, {"text": "Send it", "ask": true}],
+    });
+    let mut child = task(&["save"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(written.to_string().as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+    // A second one of that name is refused; the same again replaces it.
+    let mut child = task(&["save"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(written.to_string().as_bytes()).unwrap();
+    assert!(!child.wait().unwrap().success());
+    let file = tasks.join("weekly-report.toml");
+    assert!(task(&["save", "--replace", "--file", file.to_str().unwrap()]).status().unwrap().success());
+
+    let shown = task(&["show", "weekly REPORT"]).output().unwrap();
+    let text = String::from_utf8_lossy(&shown.stdout);
+    assert!(text.contains("2. Send it  [asked about on every run]"), "{text}");
+    assert!(text.contains("Approval: none"), "{text}");
+    assert!(!task(&["show", "no such task"]).status().unwrap().success());
+
+    // A recording: three screens, each for two frames, and what was done.
+    let recording = folder.path().join("recording");
+    std::fs::create_dir(&recording).unwrap();
+    let mut list = String::from("{\"screen\": {\"w\": 640, \"h\": 400}}\n");
+    for (screen, block) in
+        [None, Some((40, 40, 200, 120)), Some((300, 200, 200, 120))].into_iter().enumerate()
+    {
+        for half in 0..2 {
+            let name = format!("{screen}-{half}.png");
+            std::fs::write(recording.join(&name), clawdive::desktop::mock::png_with(640, 400, block))
+                .unwrap();
+            list.push_str(&format!(
+                "{{\"t\": {}, \"frame\": \"{name}\", \"app\": \"Notes\"}}\n",
+                screen * 2 + half
+            ));
+        }
+        list.push_str(&format!("{{\"t\": {}.5, \"click\": {{\"x\": 320, \"y\": 200}}}}\n", screen * 2 + 1));
+    }
+    std::fs::write(recording.join("recording.jsonl"), list).unwrap();
+    let answer = json!({
+        "name": "Tidy the note",
+        "about": "Puts the note in order.",
+        "steps": [{"text": "Open the note"}, {"text": "Delete the old lines", "ask": true}],
+        "apps": ["Notes"],
+        "sites": [],
+    });
+    let reply = |text: String| json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}]});
+    let (address, seen) = serve(vec![(200, reply(format!("Here is the task:\n{answer}")))]);
+    let derived = task(&["derive", recording.to_str().unwrap(), "--json", "--save", "--name", "Tidy up"])
+        .args(["--base-url", &address, "--model", "fake"])
+        .output()
+        .unwrap();
+    assert!(derived.status.success(), "{}", String::from_utf8_lossy(&derived.stderr));
+    let derived: Value = serde_json::from_slice(&derived.stdout).unwrap();
+    assert_eq!(derived["task"]["name"], "Tidy up");
+    assert_eq!(derived["task"]["steps"][1]["ask"], true);
+    assert_eq!(derived["task"]["source"], "recording");
+    assert_eq!((derived["frames"].as_u64(), derived["pictures"].as_u64()), (Some(6), Some(3)));
+    // The model was sent the three pictures in which something was done,
+    // and told what the person did between them.
+    let request = seen.try_iter().next().expect("one request").body.to_string();
+    assert_eq!(
+        request.matches("data:image/jpeg;base64,").count(),
+        3,
+        "{}",
+        &request[..request.len().min(400)]
+    );
+    assert!(request.contains("Picture 1, where the recording starts. In front: Notes:"));
+    assert!(request.contains("Then the person clicked where the red ring is on the picture above."));
+
+    let listed = task(&["list", "--json"]).output().unwrap();
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let names: Vec<&str> =
+        listed["tasks"].as_array().unwrap().iter().map(|task| task["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Tidy up", "Weekly report"]);
+
+    // Given its name as the task, the saved task is what runs: without
+    // questions up to the step that is marked, with one there.
+    let (address, seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+return"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Pressed."}]))),
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+return"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Sent."}]))),
+    ]);
+    let mut host =
+        EngineHost::start_with(&["--base-url", &address, "--model", "fake"], &[("CLAWDIVE_TASKS", &tasks)]);
+    assert_eq!(host.recv()["type"], "ready");
+    let finished = host.run("weekly report", cooperative(true));
+    assert_eq!(finished["outcome"], "done");
+    assert_eq!(finished["text"], "Sent.");
+    assert_eq!(finished["steps"], 4);
+    assert_eq!(host.of_type("confirm").len(), 1);
+    assert_eq!(host.of_type("perform").len(), 2);
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    assert!(requests[0].body.to_string().contains("Carry out the saved task \\\"Weekly report\\\""));
+    assert!(requests[2]
+        .body
+        .to_string()
+        .contains("Step 1 has been carried out already in this run. Do step 2 now"));
+    let infos: Vec<String> =
+        host.of_type("info").iter().filter_map(|info| info["text"].as_str().map(str::to_string)).collect();
+    assert!(infos.iter().any(|info| info.contains("is a saved task with 2 steps")), "{infos:?}");
+
+    assert!(task(&["remove", "Weekly report"]).status().unwrap().success());
+    assert!(!task(&["remove", "Weekly report"]).status().unwrap().success());
+}

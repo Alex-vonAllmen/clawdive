@@ -161,6 +161,16 @@ impl Rules {
         self.allow.is_empty() && self.prohibited.is_empty()
     }
 
+    /// These rules with `more` listed for everything, whatever right they
+    /// had. An app on the list of those never used stays there.
+    pub fn allowing(&self, more: &[String]) -> Rules {
+        let more: Vec<String> = more.iter().map(|name| plain(name)).collect();
+        let mut rules = self.clone();
+        rules.allow.retain(|(name, _)| !more.contains(name));
+        rules.allow.extend(more.into_iter().map(|name| (name, Right::Full)));
+        rules
+    }
+
     /// Where `app` stands. An app on both lists is prohibited.
     pub fn standing(&self, app: &str) -> Standing {
         let app = plain(app);
@@ -274,5 +284,16 @@ mod tests {
         assert_eq!(rules.standing("Bear"), Standing::Prohibited);
         assert!(!rules.is_empty());
         assert!(Rules::default().is_empty());
+
+        // Listed for everything later: a lesser right is raised, an
+        // unlisted app is listed, and a prohibited one stays prohibited.
+        let more = Rules::new(&[("Notes".to_string(), Right::Read)], &["Messages".to_string()]).allowing(&[
+            "notes".to_string(),
+            "Mail".to_string(),
+            "Messages".to_string(),
+        ]);
+        assert_eq!(more.standing("Notes"), Standing::Allowed(Right::Full));
+        assert_eq!(more.standing("Mail"), Standing::Allowed(Right::Full));
+        assert_eq!(more.standing("Messages"), Standing::Prohibited);
     }
 }

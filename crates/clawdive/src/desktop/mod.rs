@@ -210,6 +210,12 @@ pub fn prepare(capture: &RawCapture, config: &ScreenConfig) -> Result<Shot> {
     encode(decoded, capture.screen, config, &[])
 }
 
+/// [`prepare`] for a picture that is decoded already, which shows a
+/// screen of `screen` units.
+pub fn prepare_decoded(decoded: image::DynamicImage, screen: Size, config: &ScreenConfig) -> Result<Shot> {
+    encode(decoded, screen, config, &[])
+}
+
 /// [`prepare`] for a capture that settle detection may already have looked
 /// at, so that it is not decoded a second time. `blank` lists the parts of
 /// the screen that must not leave the machine; they are painted over.

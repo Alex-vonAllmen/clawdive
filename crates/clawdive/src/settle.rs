@@ -106,6 +106,34 @@ impl Print {
         differing > CHANGED
     }
 
+    /// The part of the screen in which two fine prints differ, as
+    /// fractions of its width and height: left, top, right, bottom. `None`
+    /// if they do not differ, or are not fine prints of the same kind.
+    pub fn changed_part(&self, other: &Print) -> Option<[f32; 4]> {
+        let (columns, rows) = (FINE_COLUMNS as usize, FINE_ROWS as usize);
+        if self.cells.len() != columns * rows || self.cells.len() != other.cells.len() {
+            return None;
+        }
+        let (mut left, mut top, mut right, mut bottom) = (columns, rows, 0, 0);
+        for (cell, (a, b)) in self.cells.iter().zip(&other.cells).enumerate() {
+            if a.abs_diff(*b) > NOTICEABLE {
+                let (column, row) = (cell % columns, cell / columns);
+                left = left.min(column);
+                right = right.max(column + 1);
+                top = top.min(row);
+                bottom = bottom.max(row + 1);
+            }
+        }
+        (right > left).then(|| {
+            [
+                left as f32 / columns as f32,
+                top as f32 / rows as f32,
+                right as f32 / columns as f32,
+                bottom as f32 / rows as f32,
+            ]
+        })
+    }
+
     /// The share of cells, 0 to 1, whose brightness differs noticeably.
     pub fn changed(&self, other: &Print) -> f32 {
         let differing =

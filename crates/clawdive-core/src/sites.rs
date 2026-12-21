@@ -295,6 +295,16 @@ impl Rules {
         self.allow.is_empty() && self.block.is_empty()
     }
 
+    /// These rules with `more` added to the allow list. The block list
+    /// keeps its say: an entry there that is as specific still wins.
+    pub fn allowing(&self, more: &[String]) -> Result<Rules, String> {
+        let mut rules = self.clone();
+        for entry in more {
+            rules.allow.push(Pattern::parse(entry)?);
+        }
+        Ok(rules)
+    }
+
     /// Where `place` stands. The most specific entry that covers it
     /// decides, and the block list wins a tie.
     pub fn standing(&self, place: &Place) -> Standing {
@@ -423,6 +433,14 @@ mod tests {
         }
         assert!(Rules::new(&["fine.example".to_string(), "not fine".to_string()], &[]).is_err());
         assert!(rules(&[], &[]).is_empty());
+
+        // Entries added later are allowed, and what was blocked stays blocked.
+        let more = rules(&[], &["shop.example"])
+            .allowing(&["news.example".to_string(), "shop.example".to_string()])
+            .expect("usable entries");
+        assert_eq!(more.standing(&at("https://news.example/")), Standing::Allowed);
+        assert_eq!(more.standing(&at("https://shop.example/")), Standing::Blocked);
+        assert!(rules(&[], &[]).allowing(&["not one".to_string()]).is_err());
     }
 
     #[test]

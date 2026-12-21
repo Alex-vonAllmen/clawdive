@@ -785,7 +785,7 @@ pub fn serve(
                     commands.mode,
                     &mut commands.tools,
                 );
-                let outcome = agent.run(&task);
+                let outcome = agent.run_words(&task);
                 let message = finished(&outcome, &agent.totals, &agent.timings);
                 notify_finished(&config.approval, &outcome);
                 host.borrow_mut().send(message);

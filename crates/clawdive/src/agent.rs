@@ -10,6 +10,7 @@ use crate::lists::{is_browser, Lists, Ruling};
 use crate::llm::pricing::{CallUsage, Totals};
 use crate::llm::{images_to_skip, AssistantTurn, Model, Part, Request, ToolResult, Turn};
 use crate::prompt;
+use crate::saved::SavedTask;
 use crate::screenguard::{Guarded, ScreenGuard};
 use crate::settle::{Look, Print, Verdict, Watch};
 use crate::ui::{Report, Ui};
@@ -173,6 +174,9 @@ pub struct Agent<'a> {
     idle_steps: u32,
     /// The user's lists of sites and apps, and this task's answers.
     lists: Lists,
+    /// The approval gate's mode for the stretch of a saved task that is
+    /// running, where that differs from the configured one.
+    confirm_override: Option<ConfirmMode>,
     /// Whether the user has been told that the desktop cannot say which
     /// app an action goes to.
     told_no_apps: bool,
@@ -331,6 +335,7 @@ impl<'a> Agent<'a> {
             seen_before: None,
             idle_steps: 0,
             lists,
+            confirm_override: None,
             told_no_apps: false,
         }
     }
@@ -895,8 +900,107 @@ impl<'a> Agent<'a> {
         ));
     }
 
+    /// The approval gate's mode for what is running now.
+    fn confirm_mode(&self) -> ConfirmMode {
+        self.confirm_override.unwrap_or_else(|| self.config.agent.confirm.into())
+    }
+
+    /// Runs what the user asked for in `words`: the saved task of that
+    /// name if there is one, and otherwise the words as a task.
+    ///
+    /// Only the exact name starts a saved task, without regard to case. A
+    /// saved task may run without questions, so a sentence that merely
+    /// resembles its name must not start it.
+    pub fn run_words(&mut self, words: &str) -> Outcome {
+        let saved = crate::saved::Store::of_the_user().and_then(|store| store.find(words));
+        match saved {
+            Ok(Some(task)) => {
+                self.ui.report(&Report::Info(format!(
+                    "\"{}\" is a saved task with {} steps; carrying it out",
+                    task.name.trim(),
+                    task.steps.len()
+                )));
+                self.run_saved(&task)
+            }
+            Ok(None) => self.run(words),
+            // A saved task of that name is there and cannot be read. Doing
+            // the words as a fresh task would not be what was meant.
+            Err(error) => Outcome::Failed { error: format!("{error:#}"), steps: 0 },
+        }
+    }
+
+    /// Carries out a saved task and reports how it ended.
+    ///
+    /// The task's own apps and sites are allowed for the run. Its steps are
+    /// done in stretches, each a run of the loop with its own mode of the
+    /// approval gate: the steps the user marked to be asked about run with
+    /// every action put to the user, the others as the task's approval
+    /// says. The limits on steps and cost are for the whole task.
+    pub fn run_saved(&mut self, task: &SavedTask) -> Outcome {
+        self.totals = Totals::default();
+        self.timings = Timings::default();
+        let started = Instant::now();
+        let outcome = self.run_stretches(task);
+        self.confirm_override = None;
+        self.timings.total = started.elapsed();
+        outcome
+    }
+
+    fn run_stretches(&mut self, task: &SavedTask) -> Outcome {
+        if let Err(error) =
+            task.validate().and_then(|()| self.lists.for_task(&task.sites, &task.apps, task.unasked()))
+        {
+            return Outcome::Failed { error: format!("{error:#}"), steps: 0 };
+        }
+        if task.unasked() {
+            self.ui.report(&Report::Info(format!(
+                "\"{}\" runs without questions, and uses only the apps and sites it was saved with and \
+                 the ones on your lists",
+                task.name.trim()
+            )));
+        }
+        let segments = task.segments();
+        let mut used = 0u32;
+        let last = segments.len().saturating_sub(1);
+        for (index, segment) in segments.iter().enumerate() {
+            let left = self.config.agent.max_steps.saturating_sub(used);
+            if left == 0 {
+                return Outcome::StepLimit { steps: used };
+            }
+            if let Some(line) = &segment.announce {
+                self.ui.report(&Report::Info(line.clone()));
+            }
+            self.confirm_override = segment.confirm;
+            // Each stretch starts from the screen as it is.
+            self.settled = None;
+            self.seen = None;
+            self.seen_before = None;
+            self.idle_steps = 0;
+            match self.run_steps_within(&segment.text, left) {
+                Outcome::Done { summary, steps } => {
+                    used += steps;
+                    // A stretch that did not get there ends the task: the
+                    // steps after it build on it.
+                    if index == last || summary.starts_with("Not achieved:") {
+                        return Outcome::Done { summary, steps: used };
+                    }
+                }
+                Outcome::StepLimit { steps } => return Outcome::StepLimit { steps: used + steps },
+                Outcome::Stopped { reason, steps } => {
+                    return Outcome::Stopped { reason, steps: used + steps }
+                }
+                Outcome::Failed { error, steps } => return Outcome::Failed { error, steps: used + steps },
+            }
+        }
+        Outcome::Failed { error: "the saved task has no steps".into(), steps: used }
+    }
+
     fn run_steps(&mut self, task: &str) -> Outcome {
-        let mut budget = Budget::new(self.config.agent.max_steps);
+        self.run_steps_within(task, self.config.agent.max_steps)
+    }
+
+    fn run_steps_within(&mut self, task: &str, max_steps: u32) -> Outcome {
+        let mut budget = Budget::new(max_steps);
         // Command-line tools first, where there are any. The screen only if
         // they cannot do the task.
         let stage = match (self.commander, self.runner.take()) {
@@ -955,7 +1059,7 @@ impl<'a> Agent<'a> {
         tool_mode: ToolMode,
         runner: &mut dyn CommandRunner,
     ) -> Stage {
-        let mode: ConfirmMode = self.config.agent.confirm.into();
+        let mode = self.confirm_mode();
         let native = tool_mode == ToolMode::Native;
         let system = prompt::commander_prompt(tool_mode, runner.tools());
         let tools = if native { vec![prompt::commander_tool_spec()] } else { Vec::new() };
@@ -1293,7 +1397,7 @@ impl<'a> Agent<'a> {
     /// ran; `budget` carries the steps it used.
     fn screen_stage(&mut self, task: &str, mut budget: Budget, tried: Option<String>) -> Outcome {
         let space: CoordSpace = self.config.model.coordinates.into();
-        let mode: ConfirmMode = self.config.agent.confirm.into();
+        let mode = self.confirm_mode();
         let native = self.config.model.tool_mode == ToolMode::Native;
 
         let first = match self.shoot("step-000") {

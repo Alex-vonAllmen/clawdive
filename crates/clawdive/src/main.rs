@@ -121,6 +121,13 @@ enum Command {
         #[command(subcommand)]
         command: ApprovalCommand,
     },
+    /// Saved tasks: tasks kept as a name and steps, to be carried out
+    /// again. Made from a recording of you doing the task, or written by
+    /// hand.
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
     /// Show or change which web sites ClawDive may use: the sites it uses
     /// without asking, the sites it never uses, and what happens with the
     /// rest.
@@ -214,6 +221,67 @@ struct ToolChoice {
     allow: Vec<String>,
     read_freely: bool,
     remove: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum TaskCommand {
+    /// Show the saved tasks.
+    List {
+        /// As JSON, for programs.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one saved task: its steps, how it is approved, what it may use.
+    Show {
+        /// Its name.
+        name: String,
+        /// As JSON, for programs.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Work out a task's steps from a recording of you doing it: a folder
+    /// of screenshots, with a list of your clicks and key presses if the
+    /// recorder kept one. The pictures in which you did something are sent
+    /// to the model. Nothing is saved unless you say so.
+    Derive {
+        /// The recording's folder.
+        recording: PathBuf,
+        /// Keep the task under the name the model gave it, or `--name`.
+        #[arg(long)]
+        save: bool,
+        /// The name to keep it under.
+        #[arg(long)]
+        name: Option<String>,
+        /// Print the task as JSON, for programs.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        settings: Settings,
+    },
+    /// Keep a task, given as JSON or as the TOML of a task file, on
+    /// standard input or in a file.
+    Save {
+        /// Read the task from this file instead of standard input.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Replace a saved task of the same name.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Remove a saved task.
+    Remove {
+        /// Its name.
+        name: String,
+    },
+    /// Carry out a saved task.
+    Run {
+        /// Its name.
+        name: String,
+        #[command(flatten)]
+        settings: Settings,
+        #[command(flatten)]
+        run: RunFlags,
+    },
 }
 
 #[derive(Subcommand)]
@@ -655,7 +723,7 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
         commands.mode,
         &mut commands.tools,
     );
-    let outcome = agent.run(task);
+    let outcome = agent.run_words(task);
     let (totals, timings) = (agent.totals, agent.timings);
     approval::notify_finished(&config.approval, &outcome);
 
@@ -1304,6 +1372,150 @@ fn unlisted_note(unlisted: config::Unlisted, what: &str) -> String {
     }
 }
 
+/// A saved task as a person reads it.
+fn print_task(task: &clawdive::saved::SavedTask) {
+    use clawdive::saved::Approval;
+    println!("{}", task.name.trim());
+    if !task.about.trim().is_empty() {
+        println!("  {}", task.about.trim());
+    }
+    for (number, step) in task.steps.iter().enumerate() {
+        let asked = if step.ask { "  [asked about on every run]" } else { "" };
+        println!("  {}. {}{asked}", number + 1, step.text.trim());
+    }
+    println!(
+        "  Approval: {}",
+        match task.approval {
+            Approval::Usual => "as you configured it",
+            Approval::None => "none; it uses only the apps and sites below and the ones on your lists",
+        }
+    );
+    if !task.apps.is_empty() {
+        println!("  Apps: {}", task.apps.join(", "));
+    }
+    if !task.sites.is_empty() {
+        println!("  Sites: {}", task.sites.join(", "));
+    }
+}
+
+fn command_task(command: &TaskCommand) -> Result<ExitCode> {
+    use clawdive::saved::{SavedTask, Store};
+    let store = Store::of_the_user()?;
+    match command {
+        TaskCommand::List { json } => {
+            let (tasks, broken) = store.list()?;
+            if *json {
+                println!("{}", serde_json::json!({"tasks": tasks, "unreadable": broken}));
+                return Ok(ExitCode::SUCCESS);
+            }
+            if tasks.is_empty() {
+                println!("No saved tasks yet. They are kept in {}", store.dir().display());
+            }
+            for task in &tasks {
+                let about = task.about.trim();
+                println!(
+                    "{}  ({} steps){}{about}",
+                    task.name.trim(),
+                    task.steps.len(),
+                    if about.is_empty() { "" } else { "  " }
+                );
+            }
+            for problem in &broken {
+                eprintln!("not usable: {problem}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        TaskCommand::Show { name, json } => {
+            let task = store.find(name)?.with_context(|| format!("there is no saved task named {name:?}"))?;
+            if *json {
+                println!("{}", serde_json::to_string(&task)?);
+            } else {
+                print_task(&task);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        TaskCommand::Derive { recording, save, name, json, settings } => {
+            let config = settings.resolve()?;
+            config.validate()?;
+            let model = llm::build(&config.model)?;
+            let mut derived = clawdive::derive::derive(recording, &config, model.as_ref())?;
+            if let Some(name) = name {
+                derived.task.name = name.trim().to_string();
+                derived.task.validate()?;
+            }
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "task": derived.task,
+                        "frames": derived.frames,
+                        "pictures": derived.pictures,
+                        "passed": derived.passed,
+                    })
+                );
+            } else {
+                eprintln!(
+                    "{} of the recording's {} frames were sent to {}",
+                    derived.pictures,
+                    derived.frames,
+                    model.describe()
+                );
+                if !derived.passed.is_empty() {
+                    eprintln!("left out, as only looked at: {}", derived.passed.join(", "));
+                }
+                print_task(&derived.task);
+            }
+            if *save {
+                let file = store.save(&derived.task, false)?;
+                eprintln!("saved to {}", file.display());
+            } else if !*json {
+                eprintln!("Not saved. Run this again with --save to keep it, or edit and keep it with `clawdive task save`.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        TaskCommand::Save { file, replace } => {
+            let text = match file {
+                Some(file) => {
+                    std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
+                }
+                None => {
+                    let mut text = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut text)
+                        .context("reading the task from standard input")?;
+                    text
+                }
+            };
+            // JSON if it is JSON, a task file otherwise.
+            let task: SavedTask = if text.trim_start().starts_with('{') {
+                serde_json::from_str(&text).context("the task is not valid JSON")?
+            } else {
+                toml::from_str(&text).context("the task is neither JSON nor a task file")?
+            };
+            let file = store.save(&task, *replace)?;
+            eprintln!("saved {:?} to {}", task.name.trim(), file.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        TaskCommand::Remove { name } => {
+            if store.remove(name)? {
+                eprintln!("removed {name:?}");
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!("there is no saved task named {name:?}");
+                Ok(ExitCode::from(1))
+            }
+        }
+        TaskCommand::Run { name, settings, run } => {
+            let task = store.find(name)?.with_context(|| format!("there is no saved task named {name:?}"))?;
+            let config = settings.resolve()?;
+            config.validate()?;
+            check_permissions(!run.dry_run)?;
+            // Its name is how a saved task is started, here as anywhere.
+            let outcome = run_task(&config, run, task.name.trim(), true)?;
+            Ok(exit_code(&outcome))
+        }
+    }
+}
+
 fn command_sites(command: &SitesCommand) -> Result<ExitCode> {
     use clawdive::lists::{self, List, Lists, Ruling};
     let change = |file: &Option<PathBuf>, sites: &[String], onto: Option<List>| -> Result<ExitCode> {
@@ -1811,6 +2023,7 @@ fn main() -> ExitCode {
             command_mcp(settings, *dry_run, trace_dir.clone(), *wait_secs, &transport)
         }
         Command::Approval { command } => command_approval(command),
+        Command::Task { command } => command_task(command),
         Command::Sites { command } => command_sites(command),
         Command::Apps { command } => command_apps(command),
         Command::Key { command } => command_key(command),

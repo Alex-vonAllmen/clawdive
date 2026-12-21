@@ -89,6 +89,8 @@ pub struct Lists {
     apps_yes: Vec<(String, Right)>,
     /// Apps the user said no to during this task, with the right asked for.
     apps_no: Vec<(String, Right)>,
+    /// Nobody is asked in this run: what would be asked about is refused.
+    confined: bool,
 }
 
 impl Default for Lists {
@@ -105,6 +107,7 @@ impl Default for Lists {
             sites_no: Vec::new(),
             apps_yes: Vec::new(),
             apps_no: Vec::new(),
+            confined: false,
         }
     }
 }
@@ -142,6 +145,25 @@ impl Lists {
         if self.apps_unlisted == Unlisted::Ask {
             self.apps_unlisted = Unlisted::Allow;
         }
+    }
+
+    /// For a run of a saved task: the sites and apps it was saved with are
+    /// allowed on top of the user's lists, the apps for everything. What
+    /// the user blocked stays blocked.
+    ///
+    /// With `confine`, the run is kept to that: for a task that runs
+    /// without questions, nothing outside the lists is used, since nobody
+    /// would be asked about it.
+    pub fn for_task(&mut self, sites: &[String], apps: &[String], confine: bool) -> Result<()> {
+        self.sites = self.sites.allowing(sites).map_err(|problem| anyhow::anyhow!(problem))?;
+        self.apps = self.apps.allowing(apps);
+        if confine {
+            self.sites_unlisted = Unlisted::Block;
+            self.apps_unlisted = Unlisted::Block;
+            self.apps_restrict = true;
+            self.confined = true;
+        }
+        Ok(())
     }
 
     /// Whether any site could be asked about or refused. When not, the
@@ -224,6 +246,13 @@ impl Lists {
             return Ruling::Free;
         }
         let asked = OffApp { name: name.clone(), needs, listed };
+        if self.confined {
+            return Ruling::Refuse(format!(
+                "{name} may not be used for this in this run: the task runs without questions, and only \
+                 the apps it was saved with and the ones on the user's list may be used. Do what the \
+                 steps call for with those, or say that the task needs {name}."
+            ));
+        }
         match (listed, self.apps_unlisted) {
             // The user gave this app a right, and this goes beyond it:
             // that is always theirs to decide.
@@ -453,6 +482,48 @@ mod tests {
         assert!(plain.apps_matter() && !plain.apps_restrict());
         let free = Lists::default();
         assert!(!free.apps_matter() && !free.sites_matter());
+    }
+
+    #[test]
+    fn a_saved_task_brings_its_own_apps_and_sites_and_can_be_confined_to_them() {
+        let user = |config: &mut Config| {
+            config.sites.block = vec!["facebook.com".into()];
+            config.apps.read = vec!["Bear".into()];
+            config.apps.never = vec!["Messages".into()];
+        };
+        let task_sites = vec!["dashboard.example".to_string(), "facebook.com".to_string()];
+        let task_apps = vec!["Bear".to_string(), "Mail".to_string(), "Messages".to_string()];
+
+        // Asked about as usual: the task's own are free, the rest asks.
+        let mut usual = lists(user);
+        usual.for_task(&task_sites, &task_apps, false).unwrap();
+        assert_eq!(usual.site(&place("https://dashboard.example/week")), Ruling::Free);
+        assert!(matches!(usual.site(&place("https://other.example/")), Ruling::Ask(_)));
+        assert_eq!(usual.app("Mail", Right::Full), Ruling::Free);
+        // Saved with Bear, the task may type there though the list says reading.
+        assert_eq!(usual.app("Bear", Right::Full), Ruling::Free);
+        assert!(matches!(usual.app("Notes", Right::Read), Ruling::Ask(_)));
+        // What the user blocked stays blocked, whatever the task was saved with.
+        assert!(matches!(usual.site(&place("https://facebook.com/")), Ruling::Refuse(_)));
+        assert!(matches!(usual.app("Messages", Right::Read), Ruling::Refuse(_)));
+
+        // Without questions: nothing outside the lists, and nothing asked.
+        let mut confined = lists(|config| {
+            user(config);
+            config.apps.read.push("Notes".into());
+            config.apps.full = vec!["Safari".into()];
+        });
+        confined.for_task(&task_sites, &task_apps, true).unwrap();
+        assert_eq!(confined.site(&place("https://dashboard.example/week")), Ruling::Free);
+        assert!(matches!(confined.site(&place("https://other.example/")), Ruling::Refuse(_)));
+        assert_eq!(confined.app("Mail", Right::Full), Ruling::Free);
+        assert_eq!(confined.app("Safari", Right::Full), Ruling::Free);
+        assert!(matches!(confined.app("Finder", Right::Read), Ruling::Refuse(_)));
+        // Listed by the user for reading only: reading is free, more is refused.
+        assert_eq!(confined.app("Notes", Right::Read), Ruling::Free);
+        assert!(matches!(confined.app("Notes", Right::Full), Ruling::Refuse(_)));
+        assert!(confined.apps_restrict());
+        assert!(lists(|_| {}).for_task(&["not one".to_string()], &[], false).is_err());
     }
 
     #[test]

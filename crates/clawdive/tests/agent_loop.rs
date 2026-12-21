@@ -2837,3 +2837,192 @@ fn a_window_that_is_not_an_apps_own_is_looked_through() {
     assert_eq!(desktop.performed().len(), 1);
     assert!(told(&model, 2).contains("Messages is on the user's list of apps that ClawDive never uses"));
 }
+
+// --- Saved tasks -----------------------------------------------------------
+
+use clawdive::saved::{Approval, SavedStep, SavedTask};
+
+fn saved(approval: Approval, steps: &[(&str, bool)]) -> SavedTask {
+    SavedTask {
+        name: "Weekly report".into(),
+        about: "Sends the week's numbers.".into(),
+        approval,
+        sites: vec!["dashboard.example".into()],
+        apps: vec!["Safari".into()],
+        steps: steps.iter().map(|(text, ask)| SavedStep { text: (*text).into(), ask: *ask }).collect(),
+        ..SavedTask::default()
+    }
+}
+
+fn run_saved(
+    config: &Config,
+    model: &ScriptedModel,
+    desktop: &mut MockDesktop,
+    ui: &mut ScriptedUi,
+    task: &SavedTask,
+) -> Outcome {
+    Agent::new(model, desktop, ui, config, RunOptions::default()).run_saved(task)
+}
+
+/// The task as the model was given it at the start of a request's conversation.
+fn task_given(model: &ScriptedModel, request: usize) -> String {
+    match model.turn(request, 0) {
+        Turn::User(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Text(text) => Some(text.clone()),
+                Part::Image(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("expected the task, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_saved_task_runs_in_stretches_and_a_marked_step_asks_about_every_action() {
+    let steps = [("Open the dashboard", false), ("Send the numbers", true), ("Close the tab", false)];
+    let script = || {
+        ScriptedModel::new(vec![
+            // Steps before the marked one. Sending something here is not
+            // asked about when the task runs without questions.
+            call(json!({"action": "key", "keys": "cmd+return"})),
+            done(),
+            // The marked step: each action is put to the user.
+            call(json!({"action": "scroll", "x": 100, "y": 100, "dy": 2})),
+            call(json!({"action": "key", "keys": "cmd+return"})),
+            done(),
+            // The rest.
+            call(json!({"action": "key", "keys": "cmd+w"})),
+            call(json!({"action": "done", "summary": "Sent and closed."})),
+        ])
+    };
+
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [true, true].into(), ..ScriptedUi::default() };
+    let task = saved(Approval::None, &steps);
+    let outcome = run_saved(&config(), &model, &mut desktop, &mut ui, &task);
+    // The steps of all three stretches count as one task's.
+    assert_eq!(outcome, Outcome::Done { summary: "Sent and closed.".into(), steps: 7 });
+    assert_eq!(desktop.performed().len(), 4);
+    // Asked about exactly the two actions of the marked step: the routine
+    // one for being in it, the other for what it is.
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::EveryAction, Reason::SendShortcut]);
+    // Each stretch was given the whole task and told its own part.
+    assert!(task_given(&model, 0).contains("Carry out the saved task \"Weekly report\""));
+    assert!(task_given(&model, 0).contains("Do step 1 now and nothing beyond"));
+    assert!(task_given(&model, 2).contains("Step 1 has been carried out already in this run. Do step 2 now"));
+    assert!(task_given(&model, 5).contains("Do step 3 now, which ends the task"));
+    // And the user was told why the questions come.
+    assert!(infos(&ui).iter().any(|info| info.contains("step 2 of \"Weekly report\" is marked")));
+    assert!(infos(&ui).iter().any(|info| info.contains("runs without questions")));
+
+    // A no in the marked step: that action does not run.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [true, false].into(), ..ScriptedUi::default() };
+    run_saved(&config(), &model, &mut desktop, &mut ui, &task);
+    assert_eq!(desktop.performed().len(), 3);
+
+    // With the usual approval the other stretches go through the gate as
+    // configured: the send in step 1 is asked about as well.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [true, true, true].into(), ..ScriptedUi::default() };
+    run_saved(&config(), &model, &mut desktop, &mut ui, &saved(Approval::Usual, &steps));
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::SendShortcut, Reason::EveryAction, Reason::SendShortcut]);
+
+    // A marked step asks even where the configuration never does.
+    let mut never = config();
+    never.agent.confirm = Confirm::Never;
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [true, true].into(), ..ScriptedUi::default() };
+    run_saved(&never, &model, &mut desktop, &mut ui, &saved(Approval::Usual, &steps));
+    assert_eq!(ui.confirmations.len(), 2);
+}
+
+#[test]
+fn a_saved_task_without_questions_is_kept_to_its_own_apps_and_sites() {
+    let task = saved(Approval::None, &[("Look the numbers up", false)]);
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "open_app", "app": "Safari"})),
+        call(json!({"action": "type", "text": "https://dashboard.example/week\n"})),
+        // Neither was saved with the task, and nobody is asked.
+        call(json!({"action": "type", "text": "https://elsewhere.example/\n"})),
+        call(json!({"action": "open_app", "app": "Mail"})),
+        done(),
+    ]);
+    let mut desktop = browsing(None);
+    let mut ui = ScriptedUi::default();
+    // Under the configuration that asks about what is on no list.
+    run_saved(&asking(), &model, &mut desktop, &mut ui, &task);
+    assert!(ui.confirmations.is_empty(), "{:?}", ui.confirmations);
+    assert_eq!(desktop.performed().len(), 2);
+    assert!(told(&model, 3).contains("only listed sites may be used"), "{}", told(&model, 3));
+    assert!(told(&model, 4).contains("Mail may not be used for this in this run"), "{}", told(&model, 4));
+
+    // The same task with the usual approval asks about them instead.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "type", "text": "https://dashboard.example/week\n"})),
+        call(json!({"action": "open_app", "app": "Mail"})),
+        done(),
+    ]);
+    let mut desktop = browsing(None);
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run_saved(
+        &asking(),
+        &model,
+        &mut desktop,
+        &mut ui,
+        &saved(Approval::Usual, &[("Look the numbers up", false)]),
+    );
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::App]);
+    assert_eq!(desktop.performed().len(), 2);
+}
+
+#[test]
+fn a_stretch_that_does_not_get_there_ends_the_saved_task_and_the_step_limit_is_for_all_of_it() {
+    let steps = [("First", false), ("Second", true), ("Third", false)];
+    // The first stretch gives up, and says so three times: twice it is
+    // sent back, as any task is.
+    let giving_up = || call(json!({"action": "done", "summary": "The page is gone.", "achieved": false}));
+    let model = ScriptedModel::new(vec![giving_up(), giving_up(), giving_up()]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run_saved(&config(), &model, &mut desktop, &mut ui, &saved(Approval::None, &steps));
+    assert_eq!(outcome, Outcome::Done { summary: "Not achieved: The page is gone.".into(), steps: 3 });
+    // The later stretches never began.
+    assert_eq!(model.calls(), 3);
+
+    // Four steps for the whole task: the second stretch has what the
+    // first left.
+    let mut short = config();
+    short.agent.max_steps = 4;
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "key", "keys": "down"})),
+        call(json!({"action": "key", "keys": "down"})),
+        done(),
+        call(json!({"action": "key", "keys": "down"})),
+        call(json!({"action": "key", "keys": "down"})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    let outcome = run_saved(&short, &model, &mut desktop, &mut ui, &saved(Approval::None, &steps));
+    assert_eq!(outcome, Outcome::StepLimit { steps: 4 });
+    assert_eq!(model.calls(), 4);
+
+    // A task that cannot be kept cannot be run either.
+    let outcome = run_saved(
+        &config(),
+        &ScriptedModel::new(vec![]),
+        &mut MockDesktop::new(),
+        &mut ui,
+        &SavedTask::default(),
+    );
+    assert!(matches!(outcome, Outcome::Failed { steps: 0, .. }), "{outcome:?}");
+}

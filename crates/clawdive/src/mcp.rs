@@ -476,7 +476,7 @@ fn run_job(
         let commander = commands.commander.as_deref().unwrap_or(model.as_ref());
         let mut agent = Agent::new(model.as_ref(), &mut desktop, &mut tracker, config, options)
             .with_commands(commander, commands.mode, &mut commands.tools);
-        let outcome = agent.run(task);
+        let outcome = agent.run_words(task);
         let totals = agent.totals;
         notify_finished(&config.approval, &outcome);
         Ok((outcome, totals))
