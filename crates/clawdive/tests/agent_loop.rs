@@ -1176,7 +1176,8 @@ fn a_command_the_user_did_not_mark_safe_is_asked_about_and_a_no_means_it_does_no
     let outcome =
         run_with_tools(&commander, &operator, &mut desktop, &mut ui, &mut toolbox(), RunOptions::default());
 
-    assert_eq!(outcome, Outcome::Done { summary: "Not sent.".into(), steps: 2 });
+    // Ended right after the no: not achieved, whatever the model called it.
+    assert_eq!(outcome, Outcome::Done { summary: "Not achieved: Not sent.".into(), steps: 2 });
     assert_eq!(ui.confirmations, vec![("run echo send \"the mail\"".to_string(), Reason::Command)]);
     let told = result_text(&commander, 1);
     assert!(told.contains("1. run echo send \"the mail\": The user declined this command."), "{told}");
@@ -3044,12 +3045,18 @@ fn a_saved_task_runs_in_stretches_and_a_marked_step_asks_about_every_action() {
     assert!(infos(&ui).iter().any(|info| info.contains("step 2 of \"Weekly report\" is marked")));
     assert!(infos(&ui).iter().any(|info| info.contains("runs without questions")));
 
-    // A no in the marked step: that action does not run.
+    // A no in the marked step: that action does not run, the step was
+    // not achieved, and the steps after it, which build on it, are not
+    // carried out.
     let model = script();
     let mut desktop = MockDesktop::new();
     let mut ui = ScriptedUi { confirm_answers: [true, false].into(), ..ScriptedUi::default() };
-    run_saved(&config(), &model, &mut desktop, &mut ui, &task);
-    assert_eq!(desktop.performed().len(), 3);
+    let outcome = run_saved(&config(), &model, &mut desktop, &mut ui, &task);
+    assert_eq!(desktop.performed().len(), 2);
+    assert!(
+        matches!(&outcome, Outcome::Done { summary, .. } if summary.starts_with("Not achieved:")),
+        "{outcome:?}"
+    );
 
     // With the usual approval the other stretches go through the gate as
     // configured: the send in step 1 is asked about as well.
@@ -4330,7 +4337,7 @@ fn a_task_leaves_a_record_of_every_call_action_and_result() {
         (end["outcome"].as_str(), end["steps"].as_u64(), end["model_calls"].as_u64()),
         (Some("done"), Some(3), Some(3))
     );
-    assert_eq!(end["text"], "Wrote the mail; sending was declined.");
+    assert_eq!(end["text"], "Not achieved: Wrote the mail; sending was declined.");
     // A step's events share a span, and the next step has another.
     assert_eq!(events[2]["span"], events[4]["span"]);
     assert_ne!(events[2]["span"], events[6]["span"]);
@@ -4696,7 +4703,7 @@ fn a_script_is_held_to_the_lists_of_apps_and_sites() {
         ui.prompts
     );
     assert!(
-        ui.prompts[1].contains("in Notes, which your list of apps allows for reading only"),
+        ui.prompts[1].ends_with("end tell\n(in Notes, which your list of apps allows for reading only)"),
         "{:?}",
         ui.prompts
     );
@@ -4726,4 +4733,48 @@ fn a_task_the_lists_refused_is_not_sent_back_to_try_another_way() {
         other => panic!("expected an end, got {other:?}"),
     }
     assert_eq!(model.requests.borrow().len(), 2);
+}
+
+#[test]
+fn a_task_that_ends_after_a_no_was_not_achieved() {
+    // The user declines the only thing the task was about, and the model
+    // calls it done. It is reported as not achieved, and the screen is not
+    // tried for the same thing.
+    let commander = ScriptedModel::new(vec![
+        call(run_command(&["applescript", "tell application \"Notes\" to make new note"])),
+        call(json!({"action": "done", "summary": "I did not create the note: you declined."})),
+    ]);
+    let mut tools = ToolBox::default()
+        .with_builtins(&BuiltinsConfig { applescript_anywhere: true, ..BuiltinsConfig::default() });
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    match run_commands(&config(), &commander, &mut ui, &mut tools) {
+        Outcome::Done { summary, .. } => {
+            assert!(summary.starts_with("Not achieved: I did not create"), "{summary}")
+        }
+        other => panic!("expected an end, got {other:?}"),
+    }
+
+    // On the screen the same. A no that is followed by other work which
+    // the model then calls done does not mark the task.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "key", "keys": "cmd+return"})),
+        call(json!({"action": "done", "summary": "Not sent: you declined."})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    match run(&config(), &model, &mut desktop, &mut ui, RunOptions::default()) {
+        Outcome::Done { summary, .. } => assert!(summary.starts_with("Not achieved:"), "{summary}"),
+        other => panic!("expected an end, got {other:?}"),
+    }
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "key", "keys": "cmd+return"})),
+        call(json!({"action": "type", "text": "saved as a draft"})),
+        call(json!({"action": "done", "summary": "Left as a draft."})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    match run(&config(), &model, &mut desktop, &mut ui, RunOptions::default()) {
+        Outcome::Done { summary, .. } => assert_eq!(summary, "Left as a draft."),
+        other => panic!("expected an end, got {other:?}"),
+    }
 }

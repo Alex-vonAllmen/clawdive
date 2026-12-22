@@ -1965,7 +1965,9 @@ fn binary_takes_approval_from_the_phone() {
         assert_eq!(published.len(), 2, "{published:?}");
         assert!(published[0]["message"].as_str().unwrap().contains("press cmd+delete"));
         assert_eq!(published[1]["title"], "ClawDive finished");
-        assert_eq!(published[1]["message"], "Finished the job.");
+        // A task that ends right after a no was not achieved.
+        let ended = if allowed { "Finished the job." } else { "Not achieved: Finished the job." };
+        assert_eq!(published[1]["message"], ended);
     }
 }
 

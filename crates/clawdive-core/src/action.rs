@@ -413,6 +413,11 @@ impl Step {
         if let Some(site) = &self.off_site {
             text.push_str(&format!(", at {site}, which is not on your list of sites"));
         }
+        // After a script shown on lines of its own, what the lists say
+        // stands on a line of its own too.
+        if let Some((script, about)) = text.rsplit_once("\n, ") {
+            return format!("{script}\n({about})");
+        }
         text
     }
 

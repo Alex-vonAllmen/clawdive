@@ -223,6 +223,10 @@ pub struct Agent<'a> {
     /// because an app is private. That is final: a task that then says it
     /// could not be done is not sent back to try another way.
     barred: bool,
+    /// The user declined something, or their lists refused it, and nothing
+    /// has been done since. A task that ends in that state was not
+    /// achieved, whatever its model calls it.
+    setback: bool,
     /// The agent has opened a browser tab or window of its own in this task.
     own_tab: bool,
     /// The model has been told once not to load a page into a tab the user
@@ -585,6 +589,7 @@ impl<'a> Agent<'a> {
             filled: Vec::new(),
             told_no_apps: false,
             barred: false,
+            setback: false,
             own_tab: false,
             told_tab: false,
             check,
@@ -1614,6 +1619,7 @@ impl<'a> Agent<'a> {
             let id = self.desktop.app_id(app).unwrap_or_default();
             if self.guard.is_private(app, &id) {
                 self.barred = true;
+                self.setback = true;
                 return Err(format!(
                     "Not run: {app} is one of the apps the user keeps private. ClawDive does not script it \
                      or read anything from it. Finish what can be done without it, or tell the user."
@@ -1622,6 +1628,7 @@ impl<'a> Agent<'a> {
             match self.lists.app(app, &id, Right::Full) {
                 Ruling::Refuse(why) => {
                     self.barred = true;
+                    self.setback = true;
                     return Err(format!("Not run. {why}"));
                 }
                 Ruling::Ask(asked) => pass.app = pass.app.or(Some(asked)),
@@ -1634,6 +1641,7 @@ impl<'a> Agent<'a> {
             match self.lists.site(&place) {
                 Ruling::Refuse(why) => {
                     self.barred = true;
+                    self.setback = true;
                     return Err(format!("Not run. {why}"));
                 }
                 Ruling::Ask(site) => pass.site = pass.site.or(Some(site)),
@@ -1653,6 +1661,7 @@ impl<'a> Agent<'a> {
                 if let Some((app, id)) = self.front_app() {
                     if self.guard.is_private(&app, &id) {
                         self.barred = true;
+                        self.setback = true;
                         return Err(format!(
                             "Not run: the script sends keys to the app in front, which is {app}, an app the \
                              user keeps private."
@@ -2453,6 +2462,16 @@ impl<'a> Agent<'a> {
                 }
 
                 match &step.action {
+                    // Ending right after the user declined something, or
+                    // their lists refused it, the task was not achieved.
+                    // It does not go on to the screen either: that would
+                    // be trying the same another way.
+                    Action::Done { summary, .. } if self.setback => {
+                        return Stage::Finished(Outcome::Done {
+                            summary: format!("Not achieved: {}", summary.trim()),
+                            steps: number,
+                        });
+                    }
                     Action::Done { summary, achieved: true } => {
                         // Its own word, checked where nobody is watching.
                         // A task found not done goes back once.
@@ -2629,6 +2648,7 @@ impl<'a> Agent<'a> {
                                     ok: false,
                                     text: "declined by the user".into(),
                                 });
+                                self.setback = true;
                                 self.trace(&format!("{number}\tdeclined"));
                                 tried.push(format!("{}: the user declined it", step.action.describe()));
                                 results.push(ActionResult::failed(
@@ -2752,6 +2772,9 @@ impl<'a> Agent<'a> {
                             }
                         };
                         self.timings.action += acting.elapsed();
+                        if !failed {
+                            self.setback = false;
+                        }
                         self.ui.report(&Report::Result { ok: !failed, text: short.clone() });
                         tried.push(format!("{}: {short}", step.action.describe()));
                         if failed {
@@ -3058,7 +3081,7 @@ impl<'a> Agent<'a> {
                         // back, twice at most: the model is to try the ways
                         // it has not tried before it may say so again.
                         let left = budget.max().saturating_sub(number);
-                        if *achieved {
+                        if *achieved && !self.setback {
                             // Its own word, checked where nobody is
                             // watching. A task found not done goes back
                             // once, with what the check found missing.
@@ -3082,7 +3105,7 @@ impl<'a> Agent<'a> {
                                 }
                             }
                         }
-                        if early_ends >= MAX_EARLY_ENDS || left < 3 || self.barred {
+                        if early_ends >= MAX_EARLY_ENDS || left < 3 || self.barred || self.setback {
                             return Outcome::Done {
                                 summary: format!("Not achieved: {}", summary.trim()),
                                 steps: number,
@@ -3303,6 +3326,7 @@ impl<'a> Agent<'a> {
                         // and the user is not asked about it either.
                         if let Some(objection) = self.private_objection(&step.action, &frame) {
                             self.barred = true;
+                            self.setback = true;
                             self.ui.report(&Report::Result { ok: false, text: "a private app".into() });
                             self.trace(&format!("{number}\tprivate: {}", step.action.describe()));
                             results.push(ActionResult::failed(objection));
@@ -3328,6 +3352,7 @@ impl<'a> Agent<'a> {
                             Ok(beyond) => beyond,
                             Err(objection) => {
                                 self.barred = true;
+                                self.setback = true;
                                 self.ui.report(&Report::Result {
                                     ok: false,
                                     text: "not done: your lists of sites and apps do not allow it".into(),
@@ -3429,6 +3454,7 @@ impl<'a> Agent<'a> {
                                     ok: false,
                                     text: "declined by the user".into(),
                                 });
+                                self.setback = true;
                                 self.trace(&format!("{number}\tdeclined"));
                                 results.push(ActionResult::failed(
                                     "The user declined this action. Do not try to reach the same result \
@@ -3486,6 +3512,9 @@ impl<'a> Agent<'a> {
                                     }
                                 };
                                 self.timings.action += acting.elapsed();
+                                if !failed {
+                                    self.setback = false;
+                                }
                                 if !self.options.dry_run {
                                     agent_pointer = match approved.action() {
                                         Action::Click { at, .. }
