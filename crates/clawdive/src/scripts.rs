@@ -156,9 +156,9 @@ const CONSEQUENTIAL: &[&str] = &[
 /// Whether a script holds a word that makes it one to ask about. The whole
 /// text is searched, what it says to an app and what is in its literals: a
 /// button to click is named in a literal.
-pub fn is_consequential(script: &str) -> bool {
+pub fn consequential_word(script: &str) -> Option<&'static str> {
     let lower = script.to_lowercase();
-    CONSEQUENTIAL.iter().any(|word| {
+    CONSEQUENTIAL.iter().copied().find(|word| {
         lower.match_indices(word).any(|(at, _)| {
             let before = lower[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
             // "send" also in "sends" and "sending"; "post" not in "position".
@@ -171,6 +171,11 @@ pub fn is_consequential(script: &str) -> bool {
             before && after
         })
     })
+}
+
+/// Whether a script holds a word that makes it one to ask about.
+pub fn is_consequential(script: &str) -> bool {
+    consequential_word(script).is_some()
 }
 
 fn is_system_events(name: &str) -> bool {

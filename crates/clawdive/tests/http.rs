@@ -1782,6 +1782,7 @@ fn send_step() -> Step {
         lands_on: None,
         off_site: None,
         off_app: None,
+        caution: None,
     }
 }
 

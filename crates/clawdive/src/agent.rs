@@ -409,6 +409,9 @@ struct ScriptPass {
     app: Option<OffApp>,
     /// A site it loads that is on neither of the user's lists.
     site: Option<String>,
+    /// What the user is told with the question, where the script holds a
+    /// word that sends, deletes, pays or runs something else.
+    caution: Option<String>,
     /// Apart from `app` and `site`, nothing is left to ask: it names its
     /// apps, each is on the user's list or asked about here, and it does
     /// nothing that is asked about there by hand.
@@ -968,6 +971,7 @@ impl<'a> Agent<'a> {
                     lands_on: None,
                     off_site: None,
                     off_app: None,
+                    caution: None,
                 };
                 let asked = Instant::now();
                 let answer = self.ui.confirm(&step, Reason::Private);
@@ -1713,8 +1717,14 @@ impl<'a> Agent<'a> {
         }
         // What is left to ask about an app or a site is asked under that
         // name, by the gate. `free` says that nothing else is.
-        pass.free =
-            pass.free && reach.unnamed.is_none() && !reach.front && !crate::scripts::is_consequential(script);
+        // Driven by hand, a button that sends or deletes is asked about by
+        // its label. For a script the user is told which word was found.
+        pass.caution = crate::scripts::consequential_word(script).map(|word| {
+            format!(
+                "Note: this script contains \"{word}\". It may send, delete, pay, quit or run something else."
+            )
+        });
+        pass.free = pass.free && reach.unnamed.is_none() && !reach.front && pass.caution.is_none();
         Ok(pass)
     }
 
@@ -2665,6 +2675,7 @@ impl<'a> Agent<'a> {
                         let mut asked_step = step.clone();
                         asked_step.off_site = beyond.site.clone();
                         asked_step.off_app = beyond.app.clone();
+                        asked_step.caution = script.caution;
                         let ui = &mut self.ui;
                         let mut asked = false;
                         let mut answered: Option<(Reason, bool)> = None;

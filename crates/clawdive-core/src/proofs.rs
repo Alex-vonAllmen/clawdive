@@ -146,6 +146,7 @@ fn check_token(action: Action) {
         lands_on: None,
         off_site: None,
         off_app: None,
+        caution: None,
     };
 
     let mut asked: u8 = 0;

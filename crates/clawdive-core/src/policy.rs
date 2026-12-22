@@ -412,6 +412,7 @@ mod tests {
             lands_on: None,
             off_site: None,
             off_app: None,
+            caution: None,
         }
     }
 

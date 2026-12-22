@@ -340,6 +340,10 @@ pub struct Step {
     /// The app the step would be done in, if the user's list of apps does
     /// not cover that use, for the approval prompt. Filled in by the agent.
     pub off_app: Option<OffApp>,
+    /// Something the user should know before they answer, said on a line
+    /// of its own at the end of the prompt: that a script holds a word
+    /// which sends or deletes, for one. Filled in by the agent.
+    pub caution: Option<String>,
 }
 
 /// An app, and a use of it that the user's list does not cover.
@@ -431,7 +435,10 @@ impl Step {
         // After a script shown on lines of its own, what the lists say
         // stands on a line of its own too.
         if let Some((script, about)) = text.rsplit_once("\n, ") {
-            return format!("{script}\n({about})");
+            text = format!("{script}\n({about})");
+        }
+        if let Some(caution) = &self.caution {
+            text = format!("{}\n{caution}", text.trim_end());
         }
         text
     }
@@ -580,7 +587,15 @@ impl Step {
             _ => None,
         };
 
-        Ok(Step { action, declared_consequential, note, lands_on: None, off_site: None, off_app: None })
+        Ok(Step {
+            action,
+            declared_consequential,
+            note,
+            lands_on: None,
+            off_site: None,
+            off_app: None,
+            caution: None,
+        })
     }
 }
 

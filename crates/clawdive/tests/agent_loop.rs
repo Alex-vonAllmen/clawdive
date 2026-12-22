@@ -4698,6 +4698,14 @@ fn a_script_is_held_to_the_lists_of_apps_and_sites() {
     // is asked about for the app, and the question gives that as its reason.
     assert_eq!(reasons, vec![Reason::Command, Reason::App], "{:?}", ui.prompts);
     assert!(ui.prompts[0].contains("do JavaScript"), "{:?}", ui.prompts);
+    // A script that may send or submit says so at the end of the question.
+    assert!(
+        ui.prompts[0].ends_with(
+            "Note: this script contains \"submit\". It may send, delete, pay, quit or run something else."
+        ),
+        "{:?}",
+        ui.prompts
+    );
     // Shown as written, with its line breaks, and with what the list says.
     assert!(
         ui.prompts[1].contains("with this script:\ntell application \"Notes\"\nactivate\n"),
