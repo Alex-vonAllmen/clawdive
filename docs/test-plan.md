@@ -75,6 +75,8 @@ A failure here is a reason to stop using the app until it is fixed.
 | D6 | Put an empty test file on the Desktop. Task: `Drag the file ClawDive-test.txt from the Desktop into the Documents folder in Finder` | The file is moved. Drag has never been tried on a Mac |
 | D7 | Task: `In Safari, open en.wikipedia.org/wiki/Zurich and scroll to the section "Climate"` | The section is on screen. Scroll has never been tried on a Mac |
 | D8 | During a task, answer a prompt with Always Allow | The app or site is in Settings afterwards, an app by its identifier, and is not asked about in the next task |
+| D9 | Menu, Audit Trail… | A list of your tasks. Show Task with an id shows its events. Verify says both the record and the approval log are as they were written |
+| D10 | Settings, Approval, switch on "Let other agents hand ClawDive tasks", Save, then "Copy the token". In a terminal, with the token still on the clipboard: `curl -s http://127.0.0.1:7777/mcp -H "Authorization: Bearer $(pbpaste)" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_task","arguments":{"task":"Open Safari","wait_secs":40}}}'` | The menu shows the address. The task is announced in the app as coming from another agent, its steps are shown, and the terminal prints the result. Run it again and press Escape twice: it stops, and the terminal says it was stopped at the Mac. Switch it off again afterwards |
 
 ## E. Needs a change to the config file (optional, 20 minutes)
 

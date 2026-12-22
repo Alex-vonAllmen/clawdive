@@ -1475,4 +1475,18 @@ final class UpdateTests: XCTestCase {
         let set = try XCTUnwrap(Wire.decode(arguments[index + 1]))
         XCTAssertEqual(set["app.updates"] as? String, "check")
     }
+
+    func testServingOtherAgentsIsOffUntilSwitchedOn() throws {
+        let saved = SettingsSnapshot()
+        XCTAssertFalse(saved.agentsInApp)
+        XCTAssertEqual(saved.agentsListen, "127.0.0.1:7777")
+        var draft = saved
+        draft.agentsInApp = true
+        let arguments = try XCTUnwrap(draft.arguments(changingFrom: saved))
+        let index = try XCTUnwrap(arguments.firstIndex(of: "--json"))
+        let set = try XCTUnwrap(Wire.decode(arguments[index + 1]))
+        XCTAssertEqual(set["mcp.in_app"] as? Bool, true)
+        // The address is shown, not changed from here.
+        XCTAssertNil(set["mcp.listen"])
+    }
 }

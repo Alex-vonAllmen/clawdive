@@ -73,7 +73,7 @@ enum Command {
         trace_dir: Option<PathBuf>,
         /// Seconds a call waits for a task before answering "still
         /// running". Keep it below the client's time limit for a tool call.
-        #[arg(long, default_value_t = 45)]
+        #[arg(long, default_value_t = clawdive::mcp::DEFAULT_WAIT_SECS)]
         wait_secs: u64,
         /// Serve over HTTP instead, for an agent that cannot launch programs
         /// on this Mac (one in a container, say). Start it yourself and
@@ -87,6 +87,10 @@ enum Command {
         /// token stops working. Starts no server.
         #[arg(long, conflicts_with_all = ["http", "listen"])]
         new_token: bool,
+        /// Print the token for --http, making one if there is none yet.
+        /// Starts no server. The Mac app uses this for its Copy button.
+        #[arg(long, conflicts_with_all = ["http", "listen", "new_token"])]
+        token: bool,
     },
     /// Check permissions, the screenshot pipeline and the model connection.
     Doctor {
@@ -983,6 +987,7 @@ struct McpTransport {
     http: bool,
     listen: Option<String>,
     new_token: bool,
+    token: bool,
 }
 
 fn command_mcp(
@@ -992,6 +997,16 @@ fn command_mcp(
     wait_secs: u64,
     transport: &McpTransport,
 ) -> Result<ExitCode> {
+    if transport.token {
+        // The one that is in use, so that a caller already set up keeps
+        // working. A new one only where there is none.
+        let token = match clawdive::mcp::read_token() {
+            Ok(token) => token,
+            Err(_) => clawdive::mcp::new_token()?.0,
+        };
+        println!("{token}");
+        return Ok(ExitCode::SUCCESS);
+    }
     if transport.new_token {
         let (token, path) = clawdive::mcp::new_token()?;
         println!("{token}");
@@ -2641,8 +2656,9 @@ fn main() -> ExitCode {
         Command::Engine { settings, dry_run, trace_dir } => {
             command_engine(settings, *dry_run, trace_dir.clone())
         }
-        Command::Mcp { settings, dry_run, trace_dir, wait_secs, http, listen, new_token } => {
-            let transport = McpTransport { http: *http, listen: listen.clone(), new_token: *new_token };
+        Command::Mcp { settings, dry_run, trace_dir, wait_secs, http, listen, new_token, token } => {
+            let transport =
+                McpTransport { http: *http, listen: listen.clone(), new_token: *new_token, token: *token };
             command_mcp(settings, *dry_run, trace_dir.clone(), *wait_secs, &transport)
         }
         Command::Approval { command } => command_approval(command),

@@ -132,6 +132,29 @@ The service file holds no secret: the token for callers is read from `~/.config/
 
 Limits: this has not run on a real Mac yet. It needs a session at the Mac's screen to install, not SSH, and the Mac has to log in by itself after a restart (automatic login) for the server to come up unattended. After an update of `clawdive`, macOS may take the new file for another program and want both permissions granted again; that stops with a build signed by a stable identity, which the downloads are not yet.
 
+## The Mac app as the server
+
+The app can serve other agents itself. Settings, Approval, "Let other agents hand ClawDive tasks while this app runs", or in the config file:
+
+```toml
+[mcp]
+in_app = true
+```
+
+While the app runs, it then answers at `[mcp] listen` (`http://127.0.0.1:7777/mcp` unless changed), with the same token, tools and rules as `clawdive mcp --http`. The differences are in how a task runs:
+
+- **It runs through the app.** The app captures the screen and moves the pointer, so the task uses the permissions the app already has. Nothing else needs Screen Recording or Accessibility.
+- **You see it and can stop it.** The task is announced on the screen as coming from another agent, its steps are shown like those of your own tasks, Stop and Escape end it, and its result stays up afterwards. It is in Show Last Task and in the audit trail, with the origin `mcp`.
+- **Prompts appear in the app's own dialog**, and on your phone if you use that.
+- **One at a time, yours first.** While a task of yours runs, or while you are recording one, an agent's task is turned away and the agent is told why. While an agent's task runs, the app says that a task is already running.
+- **The app has to be running.** For a Mac nobody sits at, `clawdive service install` is still the way.
+
+The menu shows the address while the app is serving. If the address is taken, for instance by an installed `clawdive service`, the app says so and serves nobody: run one of the two. The app makes a token if there is none; Settings has a button that copies it.
+
+Not served this way: `confirm = "never"`, as everywhere, and an app older than this feature.
+
+Limits: built and tested against a stand-in for the app. The app's part has not run on a real Mac.
+
 ## One task at a time
 
 A task from the app, one from a terminal and one from an agent would fight over the same pointer. Each takes a lock on the screen for as long as it runs, and a second one is turned away with a message saying who holds it.

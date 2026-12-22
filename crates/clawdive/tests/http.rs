@@ -1030,6 +1030,212 @@ fn engine_goes_by_the_lists_as_they_are_when_a_task_starts() {
     assert!(finished["text"].as_str().unwrap().starts_with("Not achieved:"), "{finished}");
 }
 
+/// Calls a tool of the server for other agents at `url`, as an agent
+/// would, and returns the result.
+fn agent_call(url: &str, tool: &str, arguments: Value) -> Value {
+    let message = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments},
+    });
+    let response = ureq::post(url)
+        .timeout(Duration::from_secs(60))
+        .set("Authorization", &format!("Bearer {MCP_TOKEN}"))
+        .set("Content-Type", "application/json")
+        .send_string(&message.to_string())
+        .expect("the server for other agents did not answer");
+    let answer: Value = serde_json::from_str(&response.into_string().unwrap()).unwrap();
+    answer["result"].clone()
+}
+
+/// An engine set to serve other agents itself, and where it does.
+fn engine_serving_agents(model: &str, can: Value, extra: &str) -> (EngineHost, String, tempfile::TempDir) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    std::fs::write(&config, format!("{extra}\n[mcp]\nin_app = true\nlisten = \"127.0.0.1:0\"\n")).unwrap();
+    let mut host = EngineHost::start_with(
+        &[
+            "--base-url",
+            model,
+            "--model",
+            "fake",
+            "--completion-check",
+            "off",
+            "--config",
+            config.to_str().unwrap(),
+        ],
+        &[("CLAWDIVE_MCP_TOKEN", std::path::Path::new(MCP_TOKEN))],
+    );
+    host.send(json!({"type": "hello", "can": can}));
+    assert_eq!(host.recv()["type"], "ready");
+    let agents = host.recv();
+    assert_eq!(agents["type"], "agents", "{agents}");
+    let url = agents["address"].as_str().unwrap_or_default().to_string();
+    (host, url, directory)
+}
+
+#[test]
+fn the_app_runs_a_task_from_another_agent_through_its_own_engine() {
+    let (address, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+l"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "The address bar has the focus."}]))),
+    ]);
+    let (mut host, url, _directory) = engine_serving_agents(&address, json!(["windows", "agent_tasks"]), "");
+    assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/mcp"), "{url}");
+
+    // The agent starts a task and waits for it. Meanwhile the app is asked
+    // whether the task may begin, shows its steps and performs its actions.
+    let agent = {
+        let url = url.clone();
+        thread::spawn(move || {
+            agent_call(&url, "run_task", json!({"task": "focus the address bar", "wait_secs": 30}))
+        })
+    };
+    let finished =
+        host.run_as(json!({"type": "hello", "can": ["windows", "agent_tasks"]}), cooperative(true));
+    assert_eq!(finished["outcome"], "done", "{finished}");
+    let begun = host.of_type("begin");
+    assert_eq!(begun.len(), 1);
+    assert_eq!(
+        (begun[0]["task"].as_str(), begun[0]["origin"].as_str()),
+        (Some("focus the address bar"), Some("agent"))
+    );
+    assert_eq!(host.of_type("perform").len(), 1);
+    assert!(!host.of_type("step").is_empty());
+    // The agent hears the same.
+    let result = agent.join().unwrap();
+    let content = &result["structuredContent"];
+    assert_eq!(content["state"], "done", "{result}");
+    assert_eq!(content["summary"], "The address bar has the focus.", "{result}");
+    assert_eq!(content["steps"], 2);
+}
+
+#[test]
+fn a_task_from_another_agent_waits_for_the_apps_word_and_for_a_free_mac() {
+    let (address, _seen) =
+        serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Nothing to do."}])))]);
+    let (mut host, url, _directory) = engine_serving_agents(&address, json!(["windows", "agent_tasks"]), "");
+
+    // The app is recording, say, and does not let the task begin. Nothing
+    // is performed, and the agent is told why.
+    let agent = {
+        let url = url.clone();
+        thread::spawn(move || agent_call(&url, "run_task", json!({"task": "tidy up", "wait_secs": 30})))
+    };
+    let begin = host.recv();
+    assert_eq!(begin["type"], "begin", "{begin}");
+    host.send(json!({"type": "reply", "id": begin["id"], "ok": false, "error": "A task is being recorded."}));
+    let result = agent.join().unwrap();
+    assert_eq!(result["structuredContent"]["state"], "failed", "{result}");
+    assert_eq!(result["isError"], true);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("A task is being recorded."), "{result}");
+    assert!(host.of_type("capture").is_empty() && host.of_type("perform").is_empty());
+
+    // While a task of the app's own runs, an agent's task is turned away.
+    host.send(json!({"type": "run", "task": "look around"}));
+    let capture = loop {
+        let message = host.recv();
+        if message["type"] == "capture" {
+            break message;
+        }
+    };
+    let busy = agent_call(&url, "run_task", json!({"task": "tidy up", "wait_secs": 30}));
+    assert_eq!(busy["structuredContent"]["state"], "failed", "{busy}");
+    assert!(busy["content"][0]["text"].as_str().unwrap().contains("busy with a task"), "{busy}");
+    // The app's task goes on as if nothing had been asked.
+    let mut reply = capture_reply();
+    reply["type"] = json!("reply");
+    reply["id"] = capture["id"].clone();
+    host.send(reply);
+    let finished =
+        host.run_as(json!({"type": "hello", "can": ["windows", "agent_tasks"]}), cooperative(true));
+    assert_eq!(
+        (finished["outcome"].as_str(), finished["text"].as_str()),
+        (Some("done"), Some("Nothing to do."))
+    );
+}
+
+#[test]
+fn an_agents_task_is_approved_and_stopped_in_the_app_like_one_of_its_own() {
+    let (address, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+return"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "The message was not sent."}]))),
+        (200, openai_batch(json!([{"action": "key", "keys": "cmd+l"}]))),
+    ]);
+    let (mut host, url, _directory) = engine_serving_agents(&address, json!(["windows", "agent_tasks"]), "");
+    let hello = || json!({"type": "hello", "can": ["windows", "agent_tasks"]});
+
+    // What needs a yes is asked in the app. A no there holds for the agent.
+    let agent = {
+        let url = url.clone();
+        thread::spawn(move || agent_call(&url, "run_task", json!({"task": "send it", "wait_secs": 30})))
+    };
+    let finished = host.run_as(hello(), cooperative(false));
+    assert_eq!(host.of_type("confirm").len(), 1);
+    assert!(host.of_type("perform").is_empty());
+    assert!(finished["text"].as_str().unwrap().starts_with("Not achieved:"), "{finished}");
+    let result = agent.join().unwrap();
+    assert!(
+        result["structuredContent"]["summary"].as_str().unwrap().starts_with("Not achieved:"),
+        "{result}"
+    );
+
+    // Stop in the app ends the agent's task, and the agent is told where
+    // it was stopped.
+    let agent = {
+        let url = url.clone();
+        thread::spawn(move || agent_call(&url, "run_task", json!({"task": "focus the bar", "wait_secs": 30})))
+    };
+    let finished = host.run_as(hello(), |request, host| {
+        if request["type"] == "perform" {
+            host.send(json!({"type": "stop"}));
+        }
+        cooperative(true)(request, host)
+    });
+    assert_eq!(finished["outcome"], "stopped", "{finished}");
+    let result = agent.join().unwrap();
+    assert_eq!(result["structuredContent"]["state"], "stopped", "{result}");
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("at the Mac"), "{result}");
+}
+
+#[test]
+fn other_agents_are_served_from_the_app_only_where_the_user_said_so() {
+    // Not asked for: no word of it, and the first message after `ready` is
+    // the answer to a task.
+    let (address, _seen) = serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "ok"}])))]);
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.run("anything", cooperative(true));
+    assert!(host.of_type("agents").is_empty());
+
+    // Asked for with the approval gate off: not served, and the app is told.
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[agent]\nconfirm = \"never\"\n\n[mcp]\nin_app = true\nlisten = \"127.0.0.1:0\"\n",
+    )
+    .unwrap();
+    let mut host = EngineHost::start_with(
+        &["--base-url", &address, "--model", "fake", "--config", config.to_str().unwrap()],
+        &[("CLAWDIVE_MCP_TOKEN", std::path::Path::new(MCP_TOKEN))],
+    );
+    assert_eq!(host.recv()["type"], "ready");
+    let agents = host.recv();
+    assert_eq!(
+        (agents["type"].as_str(), agents["serving"].as_bool()),
+        (Some("agents"), Some(false)),
+        "{agents}"
+    );
+    assert!(agents["error"].as_str().unwrap().contains("confirm = \"never\""), "{agents}");
+
+    // An app that cannot show such tasks is not given any.
+    let (mut host, url, _directory) = engine_serving_agents(&address, json!(["windows"]), "");
+    let refused = agent_call(&url, "run_task", json!({"task": "tidy up", "wait_secs": 30}));
+    assert_eq!(refused["structuredContent"]["state"], "failed", "{refused}");
+    assert!(refused["content"][0]["text"].as_str().unwrap().contains("cannot run tasks from other agents"));
+    host.send(json!({"type": "stop"}));
+}
+
 #[test]
 fn engine_asks_the_host_what_a_click_lands_on_if_the_host_can_say() {
     let script = || {

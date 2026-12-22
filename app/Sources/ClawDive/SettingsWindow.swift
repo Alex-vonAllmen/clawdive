@@ -569,6 +569,38 @@ final class SettingsModel: ObservableObject {
         note("Copied. Paste it into the ntfy app, and treat it as a password.")
     }
 
+    /// The address other agents reach ClawDive at, as they are given it.
+    var agentsAddress: String {
+        "http://\(draft.agentsListen)/mcp"
+    }
+
+    func copyAgentsAddress() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(agentsAddress, forType: .string)
+        note("Copied the address.")
+    }
+
+    /// Puts the token other agents present on the clipboard. The engine
+    /// reads it from where it is kept, and makes one if there is none.
+    func copyAgentsToken() {
+        guard let cli = cli() else { return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = cli.run(["mcp", "--token"], timeout: 15)
+            let token = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                self.busy = false
+                if result.succeeded, !token.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(token, forType: .string)
+                    self.note("Copied. The agent sends it as its bearer token. Treat it as a password.")
+                } else {
+                    self.note("The token could not be read: \(result.problem)", failed: true)
+                }
+            }
+        }
+    }
+
     func testPhone() {
         guard !changed else {
             note("Save first; the test uses the saved settings.", failed: true)
@@ -860,6 +892,24 @@ struct SettingsView: View {
                 .disabled(model.busy)
                 hint("The topic works as a password: whoever knows it can read the prompts and answer them. "
                     + "Subscribe to it in the ntfy app on your phone. The prompts pass through the ntfy server.")
+            }
+            Section("Other agents, such as OpenClaw or Claude Code") {
+                Toggle("Let other agents hand ClawDive tasks while this app runs", isOn: $model.draft.agentsInApp)
+                if model.draft.agentsInApp {
+                    LabeledContent("Address") {
+                        Text(model.agentsAddress).textSelection(.enabled)
+                    }
+                    HStack {
+                        Button("Copy the address") { model.copyAgentsAddress() }
+                        Button("Copy the token") { model.copyAgentsToken() }
+                    }
+                    .disabled(model.busy)
+                }
+                hint("ClawDive then answers the Model Context Protocol at that address, for programs on this Mac. "
+                    + "The token works as a password: whoever has it can start tasks here. Such a task runs "
+                    + "like one of yours: it is shown on the screen, held to your lists of sites and apps, asked "
+                    + "about where yours are, and stopped the same way. Leave this off if you run "
+                    + "`clawdive service`: the two would want the same address.")
             }
         }
         .formStyle(.grouped)

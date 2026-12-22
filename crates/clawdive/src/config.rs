@@ -503,6 +503,11 @@ pub struct McpConfig {
     /// beside the screen and the phone. Off unless the user turns it on:
     /// ClawDive cannot tell whether the agent asked a person first.
     pub agent_may_approve: bool,
+    /// Have the Mac app serve other agents itself, on `listen`, for as
+    /// long as it runs. Their tasks then run through the app: with its
+    /// permissions, shown on its screen, stopped with its Stop. Off unless
+    /// the user turns it on, since it opens a port on this Mac.
+    pub in_app: bool,
 }
 
 impl Default for McpConfig {
@@ -512,6 +517,7 @@ impl Default for McpConfig {
             allow_lan: false,
             abandon_after_secs: 300,
             agent_may_approve: false,
+            in_app: false,
         }
     }
 }
@@ -1438,6 +1444,12 @@ abandon_after_secs = 300
 # answer it gives is logged as such, and announced on your phone if you use
 # phone approval.
 agent_may_approve = false
+# Have the Mac app serve other agents itself, on the address above, while it
+# runs. Their tasks then go through the app: with its permissions, shown on
+# its screen and stopped with its Stop. Needs a token (clawdive mcp --new-token;
+# the app makes one if there is none). Leave it off if `clawdive service` is
+# installed: the two would want the same address.
+in_app = false
 
 # Which web sites ClawDive may use. A site on `allow` is used without a
 # question, a site on `block` never, and you are not asked about it. An

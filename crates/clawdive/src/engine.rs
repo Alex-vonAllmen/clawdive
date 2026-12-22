@@ -50,9 +50,27 @@ const HOST_TIMEOUT: Duration = Duration::from_secs(60);
 /// unanswered confirmation declines the action.
 const USER_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// What a task from another agent is told when the Mac is busy.
+const BUSY: &str = "ClawDive is busy with a task that was started at the Mac. Try again when it has ended.";
+
+/// How long the app has to say whether a task from another agent may
+/// begin. It only looks at its own state.
+const BEGIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the loop does next.
+enum Next {
+    /// A message from the host.
+    Message(Value),
+    /// A task from another agent.
+    Job(crate::mcp::HostedJob),
+}
+
 /// What arrived from the host.
 enum Incoming {
     Message(Value),
+    /// A task from another agent, handed over by the server for other
+    /// agents that runs beside this loop.
+    Job(crate::mcp::HostedJob),
     /// A line that was not a JSON object.
     Garbage(String),
     /// The host closed its end.
@@ -65,6 +83,9 @@ enum Incoming {
 struct Host {
     output: Box<dyn Write>,
     inbox: Receiver<Incoming>,
+    /// The other end of `inbox`, for whoever else has something for the
+    /// loop: the server for other agents.
+    door: mpsc::Sender<Incoming>,
     next_id: u64,
     stop_requested: bool,
     closed: bool,
@@ -94,6 +115,7 @@ const READ_TEXT_TIMEOUT: Duration = Duration::from_secs(150);
 impl Host {
     fn new(input: Box<dyn BufRead + Send>, output: Box<dyn Write>) -> Host {
         let (sender, inbox) = mpsc::channel();
+        let door = sender.clone();
         std::thread::spawn(move || {
             for line in input.lines() {
                 let Ok(line) = line else { break };
@@ -113,6 +135,7 @@ impl Host {
         Host {
             output,
             inbox,
+            door,
             next_id: 1,
             stop_requested: false,
             closed: false,
@@ -159,6 +182,7 @@ impl Host {
         while let Ok(incoming) = self.inbox.try_recv() {
             match incoming {
                 Incoming::Message(message) => self.note(&message),
+                Incoming::Job(job) => job.refuse(BUSY),
                 Incoming::Garbage(_) => {}
                 Incoming::Closed => self.closed = true,
             }
@@ -191,6 +215,7 @@ impl Host {
                     return Ok(Some(reply));
                 }
                 Ok(Incoming::Message(other)) => self.note(&other),
+                Ok(Incoming::Job(job)) => job.refuse(BUSY),
                 Ok(Incoming::Garbage(_)) => {}
                 Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
                     self.closed = true;
@@ -211,11 +236,13 @@ impl Host {
         }
     }
 
-    /// Waits for the next message from the host. `None` when it has closed.
-    fn next(&mut self) -> Option<Value> {
+    /// Waits for the next thing to do: a message from the host, or a task
+    /// from another agent. `None` when the host has closed.
+    fn next(&mut self) -> Option<Next> {
         loop {
             match self.inbox.recv() {
-                Ok(Incoming::Message(message)) => return Some(message),
+                Ok(Incoming::Message(message)) => return Some(Next::Message(message)),
+                Ok(Incoming::Job(job)) => return Some(Next::Job(job)),
                 Ok(Incoming::Garbage(line)) => {
                     let shown: String = line.chars().take(80).collect();
                     self.send(
@@ -755,6 +782,104 @@ fn wire_keys(keys: &str) -> Result<Value> {
     Ok(json!({"action": "key", "keys": keys, "modifiers": modifiers, "key": key}))
 }
 
+/// Starts the server for other agents inside this engine. Its tasks come
+/// in through `door`, like the host's messages.
+fn serve_agents(
+    config: &Config,
+    options: &RunOptions,
+    door: mpsc::Sender<Incoming>,
+) -> Result<std::net::SocketAddr> {
+    // The tasks come from another program, which may itself be acting on
+    // text it read somewhere. The approval gate stays on for them.
+    if config.agent.confirm == crate::config::Confirm::Never {
+        bail!("it does not run with confirm = \"never\"; use \"risky\" or \"always\"");
+    }
+    // A token is what stands between this port and any program on the Mac.
+    let token = match crate::mcp::read_token() {
+        Ok(token) => token,
+        Err(_) => crate::mcp::new_token()?.0,
+    };
+    let http = crate::mcp::HttpOptions {
+        listen: config.mcp.listen.clone(),
+        token,
+        allow_lan: config.mcp.allow_lan,
+        abandon_after: (config.mcp.abandon_after_secs > 0)
+            .then(|| Duration::from_secs(config.mcp.abandon_after_secs)),
+    };
+    let served = crate::mcp::Options { run: options.clone(), wait_secs: crate::mcp::DEFAULT_WAIT_SECS };
+    let dispatch: crate::mcp::Dispatch = std::sync::Arc::new(move |job| {
+        // With the loop gone there is nobody to run it.
+        if let Err(mpsc::SendError(Incoming::Job(job))) = door.send(Incoming::Job(job)) {
+            job.refuse("ClawDive is shutting down.");
+        }
+    });
+    crate::mcp::start_hosted(config, served, &http, dispatch)
+}
+
+/// Runs a task that another agent handed over, through the host: on its
+/// screen, with its permissions, and stopped from there like its own. The
+/// agent hears how it ended from the server it called; the host is told
+/// like after a task of its own.
+fn run_for_agent(
+    job: crate::mcp::HostedJob,
+    host: &Rc<RefCell<Host>>,
+    config: &Config,
+    model: &dyn Model,
+    options: &RunOptions,
+    lock: Option<&std::path::Path>,
+) {
+    if !host.borrow().can.iter().any(|name| name == "agent_tasks") {
+        job.refuse("This version of the ClawDive app cannot run tasks from other agents.");
+        return;
+    }
+    // The settings are read again before every task. With the gate
+    // switched off since, there is nothing between the caller and the Mac.
+    if config.agent.confirm == crate::config::Confirm::Never {
+        job.refuse("ClawDive is set to confirm = \"never\", and takes no tasks from other agents that way.");
+        return;
+    }
+    // One task at a time on the screen, whoever starts it.
+    let held = lock.map(|path| crate::desktop::lock::DesktopLock::acquire(path, "a task from another agent"));
+    let _held = match held.transpose() {
+        Ok(held) => held,
+        Err(error) => {
+            job.refuse(&format!("{error:#}"));
+            return;
+        }
+    };
+    // The app says whether it is free: it may be recording, or the user
+    // may be in the middle of something of theirs.
+    let asked = host
+        .borrow_mut()
+        .request(json!({"type": "begin", "task": job.task(), "origin": "agent"}), BEGIN_TIMEOUT);
+    match asked {
+        Ok(reply) => {
+            if let Some(error) = reply_error(&reply) {
+                job.refuse(&format!("The ClawDive app did not start the task: {error}"));
+                return;
+            }
+        }
+        Err(error) => {
+            job.refuse(&format!("The ClawDive app did not start the task: {error:#}"));
+            return;
+        }
+    }
+    host.borrow_mut().stop_requested = false;
+    let desktop = RemoteDesktop { host: host.clone(), typing: config.agent.typing, keep_out: Vec::new() };
+    let mut screen = RemoteUi { host: host.clone() };
+    let message = match job.run(config, options.clone(), model, Box::new(desktop), &mut screen) {
+        Ok(came) => {
+            let mut message = finished(&came.outcome, &came.totals, &came.timings, came.check.as_ref());
+            message["record"] = json!(came.record);
+            message
+        }
+        Err(error) => {
+            json!({"type": "finished", "outcome": "failed", "steps": 0, "text": format!("{error:#}")})
+        }
+    };
+    host.borrow_mut().send(message);
+}
+
 /// Serves a host until it closes its end. `input` is read on its own thread.
 ///
 /// `reload` reads the configuration afresh, and is asked before every
@@ -808,8 +933,36 @@ pub fn serve(
         },
     }));
 
+    // Where the user asked for it, other agents are served from here, so
+    // that their tasks run through the app like its own.
+    if config.mcp.in_app {
+        let door = host.borrow().door.clone();
+        // The host is told either way: an open port is something the
+        // user should be able to see, and so is one that did not open.
+        let message = match serve_agents(config, &options, door) {
+            Ok(address) => {
+                json!({"type": "agents", "serving": true, "address": format!("http://{address}/mcp")})
+            }
+            Err(error) => json!({"type": "agents", "serving": false, "error": format!("{error:#}")}),
+        };
+        host.borrow_mut().send(message);
+    }
+
     loop {
-        let Some(message) = host.borrow_mut().next() else { return Ok(()) };
+        // Taken first: what follows uses the host itself.
+        let next = host.borrow_mut().next();
+        let message = match next {
+            None => return Ok(()),
+            Some(Next::Message(message)) => message,
+            Some(Next::Job(job)) => {
+                if let Some(now) = reload() {
+                    fresh = Some(now);
+                }
+                let config = fresh.as_ref().unwrap_or(config);
+                run_for_agent(job, &host, config, model, &options, lock.as_deref());
+                continue;
+            }
+        };
         match message.get("type").and_then(Value::as_str) {
             Some("hello") => host.borrow_mut().greet(&message),
             // Between tasks the user's own input is nobody's business.

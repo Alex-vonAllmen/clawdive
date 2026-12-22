@@ -172,6 +172,10 @@ public struct SettingsSnapshot: Equatable {
 
     public var ask = "screen"
     public var ntfyServer = "https://ntfy.sh"
+    /// Whether the app serves other agents itself, over the Model Context
+    /// Protocol, and the address it does so on.
+    public var agentsInApp = false
+    public var agentsListen = "127.0.0.1:7777"
     public var ntfyTopic = ""
     public var timeoutSecs = 300
 
@@ -270,6 +274,9 @@ public struct SettingsSnapshot: Equatable {
         maxCost = (agent["max_cost"] as? NSNumber)?.doubleValue ?? maxCost
         typing = text(agent, "typing", typing)
 
+        let agents = section("mcp")
+        agentsInApp = (agents["in_app"] as? NSNumber)?.boolValue ?? agentsInApp
+        agentsListen = text(agents, "listen", agentsListen)
         let approval = section("approval")
         ask = text(approval, "ask", ask)
         timeoutSecs = (approval["timeout_secs"] as? NSNumber)?.intValue ?? timeoutSecs
@@ -351,6 +358,7 @@ public struct SettingsSnapshot: Equatable {
         if typing != old.typing { set["agent.typing"] = typing }
         // The phone's details before the choice to use it, which needs them.
         if ntfyServer != old.ntfyServer { set["approval.ntfy.server"] = ntfyServer }
+        if agentsInApp != old.agentsInApp { set["mcp.in_app"] = agentsInApp }
         if ntfyTopic != old.ntfyTopic { set["approval.ntfy.topic"] = ntfyTopic }
         if ask != old.ask { set["approval.ask"] = ask }
         if timeoutSecs != old.timeoutSecs { set["approval.timeout_secs"] = timeoutSecs }

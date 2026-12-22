@@ -24,6 +24,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         title: "Restart to Update", action: #selector(restartToUpdate), keyEquivalent: "")
     /// Looks for a newer release when the user asks. Its title names the
     /// release once one is known.
+    /// Says, while the app serves other agents, where it does. Hidden
+    /// otherwise.
+    private let agentsItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let checkUpdatesItem = NSMenuItem(
         title: "Check for Updates…", action: #selector(checkForUpdatesFromMenu), keyEquivalent: "")
     /// Whether the app looks for a newer release by itself: "off", "check"
@@ -726,6 +729,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let lastTask = NSMenuItem(title: "Show Last Task", action: #selector(showLastTask), keyEquivalent: "")
         lastTask.target = self
         menu.addItem(lastTask)
+        agentsItem.isHidden = true
+        menu.addItem(agentsItem)
         let audit = NSMenuItem(title: "Audit Trail…", action: #selector(showAudit), keyEquivalent: "")
         audit.target = self
         menu.addItem(audit)
@@ -1187,7 +1192,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // What this app can answer beyond the basic requests: what
             // control is at a screen position, which windows are on the
             // screen, and what text its last capture holds.
-            engine.send(["type": "hello", "can": ["inspect", "windows", "read_text", "focus", "page", "tree", "app"]])
+            // The last says that a task from another agent can be shown and
+            // stopped here like one of the user's own.
+            engine.send([
+                "type": "hello",
+                "can": ["inspect", "windows", "read_text", "focus", "page", "tree", "app", "agent_tasks"],
+            ])
+            // A newly started engine says anew whether it serves others.
+            agentsItem.isHidden = true
             setMood(.idle)
             modelName = message["model"] as? String ?? "model unknown"
             setState("Ready · \(modelName)")
@@ -1381,6 +1393,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 let answer = self.ask(message["question"] as? String ?? "")
                 engine.reply(to: message, ["answer": answer ?? NSNull()])
+            }
+
+        case "agents":
+            // Whether the engine serves other agents, and where. An open
+            // port is something the user should be able to see.
+            if message["serving"] as? Bool == true {
+                let address = message["address"] as? String ?? ""
+                agentsItem.title = "Serving other agents at \(address)"
+                agentsItem.isHidden = false
+            } else {
+                agentsItem.isHidden = true
+                overlay.show(
+                    "Other agents are not served", detail: message["error"] as? String ?? "", kind: .problem, for: 12)
+            }
+
+        case "begin":
+            // A task from another agent, which the engine runs through
+            // this app. It begins only if nothing of the user's own is
+            // under way; from then on it is shown and stopped like theirs.
+            let task = message["task"] as? String ?? ""
+            if taskRunning {
+                engine.reply(to: message, ["ok": false, "error": "A task is already running."])
+            } else if recorder != nil {
+                engine.reply(to: message, ["ok": false, "error": "A task is being recorded."])
+            } else {
+                taskRunning = true
+                taskLog.begin(task: task)
+                taskLog.note("from another agent")
+                taskLog.note("model: \(modelName)")
+                setMood(.working)
+                stopItem.isEnabled = true
+                overlay.show("A task from another agent", detail: task, kind: .working)
+                engine.reply(to: message, ["ok": true])
             }
 
         case "step":

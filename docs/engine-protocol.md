@@ -74,7 +74,7 @@ Optional. Says which of the engine's optional requests the host answers. A host 
 {"type": "hello", "can": ["inspect", "windows", "read_text"]}
 ```
 
-Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows`, `read_text`, `focus`, `page`, `tree` and `app`. With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
+Send it after `ready` and before the first `run`. Optional requests so far: `inspect`, `windows`, `read_text`, `focus`, `page`, `tree`, `app` and `agent_tasks` (the `begin` request below). With the default settings the engine needs `windows`: the user's private apps are blanked from that list, and a host that cannot give it is sent no task past its first screenshot (see `windows` below).
 
 ### `user_input`
 
@@ -334,6 +334,18 @@ A prompt that nobody answers within `[approval] timeout_secs` (five minutes unle
 
 The engine records every prompt and its outcome in the approval log (see the README). The host does not need to. If the log cannot be written, the engine declines the action without sending `confirm`.
 
+### `begin` (optional, `agent_tasks`)
+
+With `[mcp] in_app = true` the engine serves other agents itself (see [mcp.md](mcp.md)), and runs their tasks through the host: the same `capture`, `perform` and `confirm` requests, the same `step` events, and a `finished` at the end. Before such a task starts, the host is asked whether it may:
+
+```json
+{"type": "begin", "id": 9, "task": "Add milk to the shopping list", "origin": "agent"}
+```
+
+Reply `{"type": "reply", "id": 9, "ok": true}` and treat the task as running from then on: show it, and let the user stop it with `stop`. Reply `{"ok": false, "error": "A task is being recorded."}` to turn it away; the agent is told the reason and nothing runs. A host that does not list `agent_tasks` in its `hello` is never asked, and tasks from other agents are refused on its behalf.
+
+While a task the host started with `run` is running, a task from another agent is refused by the engine without the host being asked. While an agent's task runs, a `run` from the host gets the usual notice that a task is already running.
+
 ### `ask`
 
 Put the model's question to the user.
@@ -358,6 +370,7 @@ Events have no `id` and need no reply.
 | `info` | `text` | A notice for the user, such as a warning about the model server's setup. |
 | `cancel` | `id` | The `confirm` request with this `id` no longer needs an answer, because the user answered on their phone or the time ran out. Take the prompt down. A reply sent anyway is ignored. |
 | `finished` | `outcome`, `steps`, `text`, `check`, `record`, `usage`, `timings_ms` | The task ended. |
+| `agents` | `serving`, `address` or `error` | Sent once after `ready` where `[mcp] in_app` is on: whether the engine serves other agents, at which address, or why not. A host should show the user that a port is open. |
 
 Where the user has listed command-line tools, a task starts with them. Commands run in the engine, not in the host: the host sees their `step` and `result` events and any `confirm` request, and is asked to `capture` only if the task moves on to the screen.
 

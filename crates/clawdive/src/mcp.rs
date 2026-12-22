@@ -63,6 +63,10 @@ const UNSUPPORTED_VERSION: i64 = -32022;
 const MAX_WAIT_SECS: u64 = 600;
 /// The longest task text accepted.
 const MAX_TASK_CHARS: usize = 8000;
+/// How long a call waits for a task before it answers "still running",
+/// where nobody said otherwise. Below the usual 60 seconds after which a
+/// client gives up on a call.
+pub const DEFAULT_WAIT_SECS: u64 = 45;
 /// How long `stop_task` waits for the task to wind down before answering.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 /// How long a prompt has to be open before waiting calls are told of it.
@@ -252,15 +256,21 @@ impl Desktop for Cancellable {
 
 /// The interface under the approval layer: prompts go to a system dialog or
 /// nowhere, never to standard input, which carries the protocol.
-struct Prompts {
+struct Prompts<'a> {
     dialogs: bool,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
     events: mpsc::Sender<Event>,
+    /// The screen of the app this server runs in, where it runs in one:
+    /// prompts are shown there, and the task's steps too.
+    screen: Option<&'a mut dyn Ui>,
 }
 
-impl Ui for Prompts {
+impl Ui for Prompts<'_> {
     fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
+        if let Some(screen) = self.screen.as_mut() {
+            return screen.confirm(step, reason);
+        }
         if self.dialogs {
             if let Some(answer) = dialog_only_confirm(step, reason) {
                 return answer;
@@ -274,6 +284,9 @@ impl Ui for Prompts {
     }
 
     fn begin_confirm<'a>(&'a mut self, step: &Step, reason: Reason) -> Option<Box<dyn PendingConfirm + 'a>> {
+        if let Some(screen) = self.screen.as_mut() {
+            return screen.begin_confirm(step, reason);
+        }
         if self.dialogs {
             begin_dialog_confirm(step, reason)
         } else {
@@ -282,7 +295,8 @@ impl Ui for Prompts {
     }
 
     fn ask(&mut self, question: &str) -> Option<String> {
-        // Nobody on this side can answer. The question goes back to the
+        // Nobody on this side can answer: whoever is at the Mac did not
+        // start this task. The question goes back to the
         // caller, and the task ends so that it can be started again with
         // the answer in it.
         let mut progress = lock(&self.progress);
@@ -294,9 +308,19 @@ impl Ui for Prompts {
     }
 
     fn report(&mut self, report: &Report) {
+        // In an app, everything is shown there as for a task of its own.
+        let shown = match self.screen.as_mut() {
+            Some(screen) => {
+                screen.report(report);
+                true
+            }
+            None => false,
+        };
         match report {
             Report::Step { number, max, note, action } => {
-                eprintln!("clawdive: step {number}/{max}: {action}");
+                if !shown {
+                    eprintln!("clawdive: step {number}/{max}: {action}");
+                }
                 let mut progress = lock(&self.progress);
                 progress.steps = *number;
                 progress.activity = match note {
@@ -304,8 +328,8 @@ impl Ui for Prompts {
                     None => action.clone(),
                 };
             }
-            Report::Result { ok: false, text } => eprintln!("clawdive: failed: {text}"),
-            Report::Info(text) => eprintln!("clawdive: {text}"),
+            Report::Result { ok: false, text } if !shown => eprintln!("clawdive: failed: {text}"),
+            Report::Info(text) if !shown => eprintln!("clawdive: {text}"),
             _ => return,
         }
         let _ = self.events.send(Event::Job);
@@ -439,70 +463,91 @@ impl Drop for EndGuard {
     }
 }
 
-/// Runs one task to its end. This is the body of the task's thread.
-fn run_job(
+/// What a task came to, for whoever ran it.
+pub struct Conducted {
+    /// How it ended.
+    pub outcome: Outcome,
+    /// What it used.
+    pub totals: Totals,
+    /// Where its time went.
+    pub timings: crate::agent::Timings,
+    /// What a check of the result found, where one was made.
+    pub check: Option<crate::completion::Completion>,
+    /// The task's id in the record of what it did, if one is kept.
+    pub record: Option<String>,
+}
+
+/// What a task needs from the server that started it.
+struct Ties<'a> {
+    task: &'a str,
+    cancel: &'a Arc<AtomicBool>,
+    progress: &'a Arc<Mutex<Progress>>,
+    events: &'a mpsc::Sender<Event>,
+}
+
+/// Carries out one task on `desktop`, with `model`, and says what it came
+/// to. `screen` is the app's own, where the server runs inside an app.
+fn conduct(
     config: &Config,
     options: RunOptions,
-    open_desktop: &OpenDesktop,
-    task: &str,
-    cancel: &Arc<AtomicBool>,
-    progress: &Arc<Mutex<Progress>>,
-    events: &mpsc::Sender<Event>,
-) {
-    let started = Instant::now();
-    let _guard = EndGuard { progress: progress.clone(), events: events.clone(), started };
-
-    let run = || -> Result<(Outcome, Totals, Option<crate::completion::Completion>, Option<String>)> {
-        let model = llm::build(&config.model)?;
-        let mut desktop = Cancellable { inner: open_desktop()?, cancel: cancel.clone() };
-        let mut prompts = Prompts {
-            dialogs: config.agent.confirm_ui == ConfirmUi::Dialog,
-            cancel: cancel.clone(),
-            progress: progress.clone(),
-            events: events.clone(),
-        };
-        let agent_may_approve = config.mcp.agent_may_approve;
-        let mut agent_channel = AgentChannel { progress: progress.clone() };
-        let mut approvals = ApprovalUi::new(&mut prompts, &config.approval, task)?;
-        if agent_may_approve {
-            approvals = approvals.with_side_channel(&mut agent_channel);
-        }
-        let asked_on = match config.approval.ask {
-            AskWhere::Screen => json!(["screen"]),
-            AskWhere::Remote => json!(["phone"]),
-            AskWhere::Both => json!(["phone", "screen"]),
-        };
-        let mut tracker = Tracker {
-            inner: &mut approvals,
-            asked_on,
-            agent_may_approve,
-            progress: progress.clone(),
-            events: events.clone(),
-        };
-        let mut commands = crate::commands::Setup::from_config(config)?;
-        for notice in commands.notices() {
-            eprintln!("clawdive: {notice}");
-        }
-        let commander = commands.commander.as_deref().unwrap_or(model.as_ref());
-        let mut agent = Agent::new(model.as_ref(), &mut desktop, &mut tracker, config, options)
-            .with_commands(commander, commands.mode, &mut commands.tools)
-            .with_record(crate::record::TaskRecord::from_config(&config.record, "mcp"));
-        let outcome = agent.run_words(task);
-        let totals = agent.totals;
-        let recorded = agent.record_trace();
-        let check = agent.completion.take();
-        notify_finished(&config.approval, &outcome);
-        Ok((outcome, totals, check, recorded))
+    model: &dyn llm::Model,
+    desktop: Box<dyn Desktop>,
+    screen: Option<&mut dyn Ui>,
+    ties: &Ties<'_>,
+) -> Result<Conducted> {
+    let (task, cancel, progress, events) = (ties.task, ties.cancel, ties.progress, ties.events);
+    let mut desktop = Cancellable { inner: desktop, cancel: cancel.clone() };
+    let mut prompts = Prompts {
+        dialogs: config.agent.confirm_ui == ConfirmUi::Dialog,
+        cancel: cancel.clone(),
+        progress: progress.clone(),
+        events: events.clone(),
+        screen,
     };
-    let result = run();
+    let mut commands = crate::commands::Setup::from_config(config)?;
+    for notice in commands.notices() {
+        prompts.report(&Report::Info(notice));
+    }
+    let agent_may_approve = config.mcp.agent_may_approve;
+    let mut agent_channel = AgentChannel { progress: progress.clone() };
+    let mut approvals = ApprovalUi::new(&mut prompts, &config.approval, task)?;
+    if agent_may_approve {
+        approvals = approvals.with_side_channel(&mut agent_channel);
+    }
+    let asked_on = match config.approval.ask {
+        AskWhere::Screen => json!(["screen"]),
+        AskWhere::Remote => json!(["phone"]),
+        AskWhere::Both => json!(["phone", "screen"]),
+    };
+    let mut tracker = Tracker {
+        inner: &mut approvals,
+        asked_on,
+        agent_may_approve,
+        progress: progress.clone(),
+        events: events.clone(),
+    };
+    let commander = commands.commander.as_deref().unwrap_or(model);
+    let mut agent = Agent::new(model, &mut desktop, &mut tracker, config, options)
+        .with_commands(commander, commands.mode, &mut commands.tools)
+        .with_record(crate::record::TaskRecord::from_config(&config.record, "mcp"));
+    let outcome = agent.run_words(task);
+    let totals = agent.totals;
+    let timings = agent.timings;
+    let record = agent.record_trace();
+    let check = agent.completion.take();
+    notify_finished(&config.approval, &outcome);
+    Ok(Conducted { outcome, totals, timings, check, record })
+}
 
+/// Writes down for the caller how the task ended.
+fn conclude(result: &Result<Conducted>, started: Instant, progress: &Arc<Mutex<Progress>>) {
     let seconds = started.elapsed().as_secs_f64();
     let mut progress = lock(progress);
     let stop = progress.stop.take();
     let finished = match result {
-        Ok((outcome, totals, check, record)) => {
+        Ok(Conducted { outcome, totals, check, record, .. }) => {
             let priced = totals.reported + totals.configured + totals.list_priced > 0;
-            let (state, text, steps) = match outcome {
+            let (state, text, steps) = match outcome.clone() {
                 Outcome::Done { summary, steps } => ("done", summary, steps),
                 Outcome::StepLimit { steps } => {
                     ("step_limit", format!("It reached the limit of {steps} steps without finishing."), steps)
@@ -523,8 +568,8 @@ fn run_job(
                 seconds,
                 model_calls: totals.calls,
                 dollars: priced.then_some(totals.dollars),
-                check,
-                record,
+                check: check.clone(),
+                record: record.clone(),
             }
         }
         Err(error) => Finished {
@@ -540,6 +585,90 @@ fn run_job(
     };
     eprintln!("clawdive: task ended: {} ({})", finished.state, finished.text);
     progress.finished = Some(finished);
+}
+
+/// Runs one task to its end. This is the body of the task's thread.
+fn run_job(
+    config: &Config,
+    options: RunOptions,
+    open_desktop: &OpenDesktop,
+    task: &str,
+    cancel: &Arc<AtomicBool>,
+    progress: &Arc<Mutex<Progress>>,
+    events: &mpsc::Sender<Event>,
+) {
+    let started = Instant::now();
+    let _guard = EndGuard { progress: progress.clone(), events: events.clone(), started };
+    let run = || -> Result<Conducted> {
+        let model = llm::build(&config.model)?;
+        let ties = Ties { task, cancel, progress, events };
+        conduct(config, options, model.as_ref(), open_desktop()?, None, &ties)
+    };
+    conclude(&run(), started, progress);
+}
+
+/// A task that this server was handed and that somebody else carries out:
+/// the app the server runs in, on its own screen and with its own
+/// permissions. Whoever takes it either runs it or refuses it; the caller
+/// hears of the end either way.
+pub struct HostedJob {
+    task: String,
+    dry_run: bool,
+    started: Instant,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<Progress>>,
+    events: mpsc::Sender<Event>,
+}
+
+impl HostedJob {
+    /// The task, in the caller's words.
+    pub fn task(&self) -> &str {
+        &self.task
+    }
+
+    /// Whether the caller asked for a run that performs nothing.
+    pub fn dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    /// Ends the task without running it, with the reason for the caller.
+    pub fn refuse(self, why: &str) {
+        let _guard =
+            EndGuard { progress: self.progress.clone(), events: self.events.clone(), started: self.started };
+        conclude(&Err(anyhow::anyhow!("{why}")), self.started, &self.progress);
+    }
+
+    /// Carries the task out and tells the caller how it ended. What it
+    /// came to is returned as well, for the app to show.
+    pub fn run(
+        self,
+        config: &Config,
+        options: RunOptions,
+        model: &dyn llm::Model,
+        desktop: Box<dyn Desktop>,
+        screen: &mut dyn Ui,
+    ) -> Result<Conducted> {
+        let _guard =
+            EndGuard { progress: self.progress.clone(), events: self.events.clone(), started: self.started };
+        let options = RunOptions { dry_run: self.dry_run || options.dry_run, unwatched: true, ..options };
+        let ties =
+            Ties { task: &self.task, cancel: &self.cancel, progress: &self.progress, events: &self.events };
+        let result = conduct(config, options, model, desktop, Some(screen), &ties);
+        conclude(&result, self.started, &self.progress);
+        result
+    }
+}
+
+/// Where a hosted server sends its tasks.
+pub type Dispatch = Arc<dyn Fn(HostedJob) + Send + Sync>;
+
+/// Who carries out the tasks a server is handed.
+#[derive(Clone)]
+enum Runner {
+    /// The server itself, on a thread and a desktop of its own.
+    Own(OpenDesktop),
+    /// The app the server runs in.
+    Hosted(Dispatch),
 }
 
 /// A call that is waiting for the task to end.
@@ -742,7 +871,7 @@ fn wait_from(arguments: &Value, default: u64) -> std::result::Result<Duration, S
 struct Server {
     config: Config,
     options: Options,
-    open_desktop: OpenDesktop,
+    runner: Runner,
     out: Box<dyn Write>,
     events: mpsc::Sender<Event>,
     /// What the client said it is in `initialize`.
@@ -763,16 +892,11 @@ struct Server {
 }
 
 impl Server {
-    fn new(
-        config: &Config,
-        options: Options,
-        open_desktop: OpenDesktop,
-        events: mpsc::Sender<Event>,
-    ) -> Server {
+    fn new(config: &Config, options: Options, runner: Runner, events: mpsc::Sender<Event>) -> Server {
         Server {
             config: config.clone(),
             options,
-            open_desktop,
+            runner,
             out: Box::new(std::io::sink()),
             events,
             client: Value::Null,
@@ -1023,16 +1147,23 @@ impl Server {
             progress: Arc::new(Mutex::new(Progress::default())),
         };
         eprintln!("clawdive: task {} started: {task}", job.id);
-        let config = self.config.clone();
-        let options = RunOptions { dry_run, unwatched: true, ..self.options.run.clone() };
-        let open_desktop = self.open_desktop.clone();
         let (task, cancel, progress, events) =
             (job.task.clone(), job.cancel.clone(), job.progress.clone(), self.events.clone());
-        let spawned = std::thread::Builder::new().name("clawdive-task".into()).spawn(move || {
-            run_job(&config, options, &open_desktop, &task, &cancel, &progress, &events);
-        });
-        if let Err(error) = spawned {
-            return Err(format!("The task could not be started: {error}"));
+        match self.runner.clone() {
+            Runner::Own(open_desktop) => {
+                let config = self.config.clone();
+                let options = RunOptions { dry_run, unwatched: true, ..self.options.run.clone() };
+                let spawned = std::thread::Builder::new().name("clawdive-task".into()).spawn(move || {
+                    run_job(&config, options, &open_desktop, &task, &cancel, &progress, &events);
+                });
+                if let Err(error) = spawned {
+                    return Err(format!("The task could not be started: {error}"));
+                }
+            }
+            // The app takes it from here, when it is free to.
+            Runner::Hosted(dispatch) => {
+                dispatch(HostedJob { task, dry_run, started: job.started, cancel, progress, events });
+            }
         }
         self.job = Some(job);
         self.announced = 0;
@@ -1364,7 +1495,7 @@ pub fn serve(
         let _ = lines.send(Event::Closed);
     })?;
 
-    let mut server = Server::new(config, options, open_desktop, events);
+    let mut server = Server::new(config, options, Runner::Own(open_desktop), events);
     server.out = output;
     server.run(&inbox);
     Ok(())
@@ -1635,6 +1766,43 @@ pub fn serve_http(
     open_desktop: OpenDesktop,
     http: &HttpOptions,
 ) -> Result<()> {
+    let (listener, bound) = open_http(http)?;
+    eprintln!("clawdive mcp: listening on http://{bound}{ENDPOINT}");
+    if !bound.ip().is_loopback() {
+        eprintln!("clawdive mcp: warning: reachable from other machines, without encryption");
+    }
+    let (events, inbox) = mpsc::channel();
+    accept_http(listener, &http.token, &events)?;
+    let mut server = Server::new(config, options, Runner::Own(open_desktop), events);
+    server.abandon_after = http.abandon_after;
+    server.run(&inbox);
+    Ok(())
+}
+
+/// Starts the HTTP server inside an app, and returns the address it
+/// listens on. It runs on threads of its own from then on, for as long as
+/// the program does. Each task it is handed goes to `dispatch`, which
+/// passes it to whoever carries tasks out there.
+pub fn start_hosted(
+    config: &Config,
+    options: Options,
+    http: &HttpOptions,
+    dispatch: Dispatch,
+) -> Result<std::net::SocketAddr> {
+    let (listener, bound) = open_http(http)?;
+    let (events, inbox) = mpsc::channel();
+    accept_http(listener, &http.token, &events)?;
+    let (config, abandon_after) = (config.clone(), http.abandon_after);
+    std::thread::Builder::new().name("clawdive-mcp".into()).spawn(move || {
+        let mut server = Server::new(&config, options, Runner::Hosted(dispatch), events);
+        server.abandon_after = abandon_after;
+        server.run(&inbox);
+    })?;
+    Ok(bound)
+}
+
+/// Checks the transport's settings and opens its port.
+fn open_http(http: &HttpOptions) -> Result<(tiny_http::Server, std::net::SocketAddr)> {
     use std::net::ToSocketAddrs;
     if http.token.chars().count() < MIN_TOKEN_CHARS {
         bail!("the MCP token must be at least {MIN_TOKEN_CHARS} characters. Run `clawdive mcp --new-token`");
@@ -1655,13 +1823,12 @@ pub fn serve_http(
     let listener = tiny_http::Server::http(address)
         .map_err(|error| anyhow::anyhow!("listening on {address}: {error}"))?;
     let bound = listener.server_addr().to_ip().unwrap_or(address);
-    eprintln!("clawdive mcp: listening on http://{bound}{ENDPOINT}");
-    if !bound.ip().is_loopback() {
-        eprintln!("clawdive mcp: warning: reachable from other machines, without encryption");
-    }
+    Ok((listener, bound))
+}
 
-    let (events, inbox) = mpsc::channel();
-    let (incoming, token) = (events.clone(), Arc::new(http.token.clone()));
+/// Takes requests in on a thread of its own, each answered on another.
+fn accept_http(listener: tiny_http::Server, token: &str, events: &mpsc::Sender<Event>) -> Result<()> {
+    let (incoming, token) = (events.clone(), Arc::new(token.to_string()));
     let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::Builder::new().name("clawdive-mcp-http".into()).spawn(move || {
         for request in listener.incoming_requests() {
@@ -1682,10 +1849,6 @@ pub fn serve_http(
             }
         }
     })?;
-
-    let mut server = Server::new(config, options, open_desktop, events);
-    server.abandon_after = http.abandon_after;
-    server.run(&inbox);
     Ok(())
 }
 

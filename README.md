@@ -381,6 +381,7 @@ The log and the task records are readable by your account only. Screenshots are 
 | `audit_log` | `[approval]` | Where the approval log is kept; `"off"` for none | `~/Library/Logs/ClawDive` |
 | `updates` | `[app]` | Whether the app asks GitHub for a newer release by itself | `"off"` |
 | `enabled`, `detail` | `[record]` | Whether a record of each task is kept, and whether it holds what models were told and answered or only that they were | `true`, `"actions"` |
+| `in_app` | `[mcp]` | Have the Mac app serve other agents itself while it runs. Off by default. |
 | `allow_lan`, `agent_may_approve` | `[mcp]` | Whether other machines reach the MCP server, and whether a calling agent may answer prompts | `false` |
 
 The settings window of the Mac app has the common ones; all of them are in `~/.config/clawdive/config.toml`, with a comment each.
@@ -849,7 +850,7 @@ clawdive mcp --new-token
 clawdive mcp --http
 ```
 
-It listens on `127.0.0.1:7777`, this Mac only, and every request needs the token. `clawdive service install` starts it at every login.
+It listens on `127.0.0.1:7777`, this Mac only, and every request needs the token. `clawdive service install` starts it at every login. The Mac app can serve instead, while it runs: Settings, Approval, "Let other agents hand ClawDive tasks". An agent's task then runs through the app, with the app's permissions, shown on the screen and stopped like one of your own ([docs/mcp.md](docs/mcp.md#the-mac-app-as-the-server)).
 
 Three tools:
 
