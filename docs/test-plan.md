@@ -5,7 +5,11 @@ Twelve features are built and none has been run by hand. This plan goes through 
 ## How to use it
 
 - Run the tests in order and note pass or fail with the test's number. A sentence on what happened is enough.
-- The engine in the app is `build/ClawDive.app/Contents/MacOS/clawdive-engine` in the checkout. Below it is written `clawdive`.
+- `clawdive` below means the engine inside the app, `build/ClawDive.app/Contents/MacOS/clawdive-engine` in the checkout. A `clawdive` installed earlier with `cargo install` is an older program: it does not know the newer sections of the config file and reports them as errors. Check with `clawdive --version`, which should name the same commit as Settings does. To have the name always mean the app's engine:
+
+  ```bash
+  ln -sf ~/Workdir/clawdive/build/ClawDive.app/Contents/MacOS/clawdive-engine ~/.cargo/bin/clawdive
+  ```
 - Every task leaves a log in `~/Library/Logs/ClawDive/tasks`, which now ends with a line that begins `time:`. For a failed test, the log of that task is what is needed to find the cause.
 - Stop a task that goes wrong with Escape or by moving the pointer into a screen corner.
 - Use throwaway content. Nothing here needs a real message sent, a real file deleted or a real password.
