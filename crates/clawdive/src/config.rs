@@ -1479,8 +1479,10 @@ never = []
 #                this Mac or your local network.
 #   download     saves a web address as a file in your Downloads folder,
 #                never over an existing file. Asks unless download_asks = false.
-#   applescript  runs a script through macOS's osascript. Always asks: a
-#                script can do whatever you can.
+#   applescript  runs a script through macOS's osascript. Asks, except
+#                for a script that stays within apps listed under [apps]
+#                full and neither sends, deletes, pays nor runs something
+#                else. A script that reaches a private app is not run.
 [builtins]
 web = true
 download_asks = true

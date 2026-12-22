@@ -4657,3 +4657,73 @@ fn a_script_that_reaches_into_private_apps_is_not_run_and_nobody_is_asked() {
     run_commands(&open, &commander, &mut ui, &mut tools);
     assert_eq!(ui.confirmations.len(), 1);
 }
+
+#[test]
+fn a_script_is_held_to_the_lists_of_apps_and_sites() {
+    let mut config = config();
+    config.apps.full = vec!["Safari".into()];
+    config.apps.read = vec!["Notes".into()];
+    config.apps.never = vec!["Messages".into()];
+    config.sites.block = vec!["blocked.example".into()];
+    let script = |text: &str| call(run_command(&["applescript", text]));
+    let commander = ScriptedModel::new(vec![
+        // Within an app listed for everything, and nothing that is asked
+        // about there by hand: not asked about.
+        script("tell application \"Safari\"\nactivate\nopen location \"https://example.com\"\nend tell"),
+        // The same app, but it submits a form: asked about.
+        script("tell application \"Safari\" to do JavaScript \"document.forms[0].submit()\" in document 1"),
+        // An app listed for looking: asked about, and the question says so.
+        script(
+            "tell application \"Notes\"\nactivate\nmake new note with properties {body:\"test\"}\nend tell",
+        ),
+        // A blocked site and a never-used app: refused, nobody is asked.
+        script("tell application \"Safari\" to open location \"https://blocked.example/x\""),
+        script("tell application \"Messages\" to get name of chats"),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut tools = ToolBox::default()
+        .with_builtins(&BuiltinsConfig { applescript_anywhere: true, ..BuiltinsConfig::default() });
+    let mut ui = ScriptedUi { confirm_answers: [false, false].into(), ..ScriptedUi::default() };
+    run_commands(&config, &commander, &mut ui, &mut tools);
+
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons.len(), 2, "{:?}", ui.prompts);
+    assert!(ui.prompts[0].contains("do JavaScript"), "{:?}", ui.prompts);
+    // Shown as written, with its line breaks, and with what the list says.
+    assert!(
+        ui.prompts[1].contains("with this script:\ntell application \"Notes\"\nactivate\n"),
+        "{:?}",
+        ui.prompts
+    );
+    assert!(
+        ui.prompts[1].contains("in Notes, which your list of apps allows for reading only"),
+        "{:?}",
+        ui.prompts
+    );
+    assert!(result_text(&commander, 4).contains("blocked.example is on the user's list of blocked sites"));
+    assert!(result_text(&commander, 5)
+        .contains("Messages is on the user's list of apps that ClawDive never uses"));
+}
+
+#[test]
+fn a_task_the_lists_refused_is_not_sent_back_to_try_another_way() {
+    let mut config = config();
+    config.apps.never = vec!["Messages".into()];
+    // Refused by the list, the model says it cannot be done. That is taken
+    // as the answer: there is no other way that the list would allow.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "open_app", "app": "Messages"})),
+        call(json!({"action": "done", "summary": "Not achieved: Messages may not be used."})),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    match outcome {
+        Outcome::Done { summary, steps } => {
+            assert!(summary.starts_with("Not achieved:"), "{summary}");
+            assert_eq!(steps, 2);
+        }
+        other => panic!("expected an end, got {other:?}"),
+    }
+    assert_eq!(model.requests.borrow().len(), 2);
+}

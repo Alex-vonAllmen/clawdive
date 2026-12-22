@@ -219,6 +219,10 @@ pub struct Agent<'a> {
     /// Whether the user has been told that the desktop cannot say which
     /// app an action goes to.
     told_no_apps: bool,
+    /// Something the task tried was refused by the user's own lists or
+    /// because an app is private. That is final: a task that then says it
+    /// could not be done is not sent back to try another way.
+    barred: bool,
     /// The agent has opened a browser tab or window of its own in this task.
     own_tab: bool,
     /// The model has been told once not to load a page into a tab the user
@@ -381,6 +385,18 @@ struct Beyond {
     site: Option<String>,
     /// An app, and a use of it that its place on the list does not cover.
     app: Option<OffApp>,
+}
+
+/// What a script, read before it runs, leaves to ask the user about.
+#[derive(Debug, Default)]
+struct ScriptPass {
+    /// An app it names that the user's list does not cover for this.
+    app: Option<OffApp>,
+    /// A site it loads that is on neither of the user's lists.
+    site: Option<String>,
+    /// Nothing is left to ask: it stays within apps the user listed for
+    /// everything and does nothing that is asked about there by hand.
+    free: bool,
 }
 
 /// Turns the names in a model's actions into places on the screen: an
@@ -568,6 +584,7 @@ impl<'a> Agent<'a> {
             assigned: Vec::new(),
             filled: Vec::new(),
             told_no_apps: false,
+            barred: false,
             own_tab: false,
             told_tab: false,
             check,
@@ -1570,52 +1587,87 @@ impl<'a> Agent<'a> {
         names
     }
 
-    /// Why a script is not run, in words for the model: it names an app
-    /// the user keeps private or never has used, or, while any app is
-    /// private, it looks at apps it does not name. `None` if it may be
-    /// put to the gate. See [`crate::scripts`].
-    fn script_objection(&mut self, args: &[String]) -> Option<String> {
+    /// Reads a script before it is put to the gate. See [`crate::scripts`].
+    ///
+    /// `Err` is why it is not run, in words for the model: it names an
+    /// app the user keeps private or never has used, or a blocked site,
+    /// or, while any app is private, it looks at apps it does not name.
+    ///
+    /// `Ok` says what the user is to be asked about, by the same lists
+    /// that hold when the app is driven by hand. A script that names only
+    /// apps the user listed for everything, loads only sites that are
+    /// free, and holds nothing that sends, deletes, pays or runs something
+    /// else, is not asked about: the user has said that ClawDive may do
+    /// everything there. Any other script is asked about, and where it
+    /// names an app that is listed for looking only or not at all, the
+    /// question says so.
+    fn script_ruling(&mut self, args: &[String]) -> std::result::Result<ScriptPass, String> {
         let (jxa, script) = match args {
             [script] => (false, script),
             [flag, script] if flag == "--jxa" => (true, script),
-            _ => return None,
+            _ => return Ok(ScriptPass::default()),
         };
         let private = self.guard.wants_windows();
         let reach = crate::scripts::reach(script, jxa);
+        let mut pass = ScriptPass { free: !reach.apps.is_empty(), ..ScriptPass::default() };
         for app in &reach.apps {
             let id = self.desktop.app_id(app).unwrap_or_default();
             if self.guard.is_private(app, &id) {
-                return Some(format!(
+                self.barred = true;
+                return Err(format!(
                     "Not run: {app} is one of the apps the user keeps private. ClawDive does not script it \
                      or read anything from it. Finish what can be done without it, or tell the user."
                 ));
             }
-            if let Ruling::Refuse(why) = self.lists.app(app, &id, Right::Full) {
-                return Some(format!("Not run. {why}"));
+            match self.lists.app(app, &id, Right::Full) {
+                Ruling::Refuse(why) => {
+                    self.barred = true;
+                    return Err(format!("Not run. {why}"));
+                }
+                Ruling::Ask(asked) => pass.app = pass.app.or(Some(asked)),
+                Ruling::Free => {}
+            }
+            pass.free &= self.lists.listed_for_everything(app, &id);
+        }
+        for address in &reach.addresses {
+            let Some(place) = sites::place(address) else { continue };
+            match self.lists.site(&place) {
+                Ruling::Refuse(why) => {
+                    self.barred = true;
+                    return Err(format!("Not run. {why}"));
+                }
+                Ruling::Ask(site) => pass.site = pass.site.or(Some(site)),
+                Ruling::Free => {}
             }
         }
-        if !private {
-            return None;
-        }
-        if let Some(why) = reach.unnamed {
-            return Some(format!(
-                "Not run: {why}, so it could read from an app the user keeps private. To see what is on \
-                 the screen, send \"use_screen\": the screen is then shown to you with those apps left out. \
-                 To work with one app, name it in the script, as in tell application \"Safari\" or tell \
-                 process \"Safari\"."
-            ));
-        }
-        if reach.front {
-            if let Some((app, id)) = self.front_app() {
-                if self.guard.is_private(&app, &id) {
-                    return Some(format!(
-                        "Not run: the script sends keys to the app in front, which is {app}, an app the \
-                         user keeps private."
-                    ));
+        if private {
+            if let Some(why) = reach.unnamed {
+                return Err(format!(
+                    "Not run: {why}, so it could read from an app the user keeps private. To see what is on \
+                     the screen, send \"use_screen\": the screen is then shown to you with those apps left \
+                     out. To work with one app, name it in the script, as in tell application \"Safari\" or \
+                     tell process \"Safari\"."
+                ));
+            }
+            if reach.front {
+                if let Some((app, id)) = self.front_app() {
+                    if self.guard.is_private(&app, &id) {
+                        self.barred = true;
+                        return Err(format!(
+                            "Not run: the script sends keys to the app in front, which is {app}, an app the \
+                             user keeps private."
+                        ));
+                    }
                 }
             }
         }
-        None
+        pass.free = pass.free
+            && pass.app.is_none()
+            && pass.site.is_none()
+            && reach.unnamed.is_none()
+            && !reach.front
+            && !crate::scripts::is_consequential(script);
+        Ok(pass)
     }
 
     /// Why typed text is held back because it would load an address into a
@@ -2497,17 +2549,21 @@ impl<'a> Agent<'a> {
                                 tool.name == "applescript"
                                     && matches!(tool.builtin, Some(crate::commands::Builtin::AppleScript))
                             });
-                        if let Some(objection) = scripted.then(|| self.script_objection(args)).flatten() {
-                            self.ui.report(&Report::Result {
-                                ok: false,
-                                text: "not run: the script reaches where it may not".into(),
-                            });
-                            self.trace(&format!("{number}\tscript refused: {objection}"));
-                            tried.push(format!("{}: refused before it ran", step.action.describe()));
-                            results.push(ActionResult::failed(objection));
-                            stopped = Some("an earlier action in this call failed");
-                            break;
-                        }
+                        let script = match scripted.then(|| self.script_ruling(args)) {
+                            Some(Ok(pass)) => pass,
+                            None => ScriptPass::default(),
+                            Some(Err(objection)) => {
+                                self.ui.report(&Report::Result {
+                                    ok: false,
+                                    text: "not run: the script reaches where it may not".into(),
+                                });
+                                self.trace(&format!("{number}\tscript refused: {objection}"));
+                                tried.push(format!("{}: refused before it ran", step.action.describe()));
+                                results.push(ActionResult::failed(objection));
+                                stopped = Some("an earlier action in this call failed");
+                                break;
+                            }
+                        };
                         // A tool that loads a web address is held to the
                         // user's list of sites: a blocked site is refused
                         // unasked, one on neither list is put to the user.
@@ -2535,11 +2591,19 @@ impl<'a> Agent<'a> {
                         // The gate, as for every action. The user's own mark
                         // on this command is the only thing that spares it
                         // the question.
-                        let marked_safe = runner.is_safe(program, args);
-                        let facts =
-                            Facts { unlisted_site: beyond.site.is_some(), ..Facts::command(marked_safe) };
+                        // A script goes by the user's lists of apps and
+                        // sites too: see `script_ruling`.
+                        beyond.site = beyond.site.or(script.site);
+                        beyond.app = script.app;
+                        let marked_safe = runner.is_safe(program, args) || script.free;
+                        let facts = Facts {
+                            unlisted_site: beyond.site.is_some(),
+                            unlisted_app: beyond.app.is_some(),
+                            ..Facts::command(marked_safe)
+                        };
                         let mut asked_step = step.clone();
                         asked_step.off_site = beyond.site.clone();
+                        asked_step.off_app = beyond.app.clone();
                         let ui = &mut self.ui;
                         let mut asked = false;
                         let mut answered: Option<(Reason, bool)> = None;
@@ -3018,7 +3082,7 @@ impl<'a> Agent<'a> {
                                 }
                             }
                         }
-                        if early_ends >= MAX_EARLY_ENDS || left < 3 {
+                        if early_ends >= MAX_EARLY_ENDS || left < 3 || self.barred {
                             return Outcome::Done {
                                 summary: format!("Not achieved: {}", summary.trim()),
                                 steps: number,
@@ -3238,6 +3302,7 @@ impl<'a> Agent<'a> {
                         // Nothing is done in an app the user keeps private,
                         // and the user is not asked about it either.
                         if let Some(objection) = self.private_objection(&step.action, &frame) {
+                            self.barred = true;
                             self.ui.report(&Report::Result { ok: false, text: "a private app".into() });
                             self.trace(&format!("{number}\tprivate: {}", step.action.describe()));
                             results.push(ActionResult::failed(objection));
@@ -3262,6 +3327,7 @@ impl<'a> Agent<'a> {
                         let beyond = match self.listed(&step.action, &frame) {
                             Ok(beyond) => beyond,
                             Err(objection) => {
+                                self.barred = true;
                                 self.ui.report(&Report::Result {
                                     ok: false,
                                     text: "not done: your lists of sites and apps do not allow it".into(),

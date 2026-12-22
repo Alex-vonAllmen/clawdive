@@ -29,6 +29,8 @@ pub struct Reach {
     pub unnamed: Option<&'static str>,
     /// It sends keys or clicks to whichever app is in front.
     pub front: bool,
+    /// The web addresses written in it.
+    pub addresses: Vec<String>,
 }
 
 const EVERY_APP: &str = "it goes through processes or applications without naming one";
@@ -89,6 +91,88 @@ fn after_word<'a>(text: &'a str, word: &str) -> Vec<&'a str> {
     found
 }
 
+/// The web addresses among a script's string literals.
+fn addresses_in(literals: &[String]) -> Vec<String> {
+    literals
+        .iter()
+        .map(|literal| literal.trim())
+        .filter(|literal| literal.starts_with("https://") || literal.starts_with("http://"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Words that mark a script as one to ask about even in an app the user
+/// has listed for everything: it may send, delete, pay, publish, end a
+/// session, run something else or reach for a secret. Driven by hand, the
+/// same things are asked about by the label of the button. The list errs
+/// towards asking.
+const CONSEQUENTIAL: &[&str] = &[
+    "send",
+    "delete",
+    "remove",
+    "trash",
+    "erase",
+    "empty",
+    "quit",
+    "shut down",
+    "shutdown",
+    "restart",
+    "log out",
+    "logout",
+    "sleep",
+    "pay",
+    "buy",
+    "purchase",
+    "order",
+    "checkout",
+    "post",
+    "publish",
+    "submit",
+    "reply",
+    "forward",
+    "print",
+    "do javascript",
+    "do shell script",
+    "doshellscript",
+    "dojavascript",
+    "password",
+    "keychain",
+    "install",
+    "eject",
+    "format",
+    "move",
+    "duplicate",
+    "share",
+    "export",
+    "upload",
+    "download",
+    "sign",
+    "confirm",
+    "accept",
+    "transfer",
+    "book",
+];
+
+/// Whether a script holds a word that makes it one to ask about. The whole
+/// text is searched, what it says to an app and what is in its literals: a
+/// button to click is named in a literal.
+pub fn is_consequential(script: &str) -> bool {
+    let lower = script.to_lowercase();
+    CONSEQUENTIAL.iter().any(|word| {
+        lower.match_indices(word).any(|(at, _)| {
+            let before = lower[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+            // "send" also in "sends" and "sending"; "post" not in "position".
+            let rest = &lower[at + word.len()..];
+            let after = rest.chars().next().is_none_or(|c| !c.is_alphanumeric())
+                || ["s", "ing", "ed", "d"].iter().any(|ending| {
+                    rest.strip_prefix(ending)
+                        .is_some_and(|more| more.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+                });
+            before && after
+        })
+    })
+}
+
 fn is_system_events(name: &str) -> bool {
     matches!(name.trim().to_lowercase().as_str(), "system events" | "com.apple.systemevents")
 }
@@ -132,6 +216,7 @@ pub fn reach(script: &str, jxa: bool) -> Reach {
             reach.unnamed = Some(HIDDEN);
         }
         reach.front = ["keystroke(", "keycode("].iter().any(|key| text.contains(key));
+        reach.addresses = addresses_in(&literals);
         return reach;
     }
 
@@ -166,6 +251,7 @@ pub fn reach(script: &str, jxa: bool) -> Reach {
         reach.unnamed = Some(HIDDEN);
     }
     reach.front = !after_word(&text, "keystroke").is_empty() || text.contains("key code");
+    reach.addresses = addresses_in(&literals);
     reach
 }
 
@@ -208,7 +294,7 @@ mod tests {
         let menu =
             "tell application \"System Events\"\n tell process \"Safari\"\n  click menu item \"Export as \
                     PDF…\" of menu \"File\" of menu bar 1\n end tell\nend tell";
-        assert_eq!(reach(menu, false), Reach { apps: vec!["Safari".into()], unnamed: None, front: false });
+        assert_eq!(reach(menu, false), Reach { apps: vec!["Safari".into()], ..Reach::default() });
         assert_eq!(
             apps("TELL APPLICATION PROCESS \"Notes\" of application \"System Events\" to get windows"),
             ["Notes"]
@@ -257,12 +343,12 @@ mod tests {
     #[test]
     fn javascript_for_automation_is_read_the_same_way() {
         let named = reach("const s = Application('Safari'); s.documents[0].url()", true);
-        assert_eq!(named, Reach { apps: vec!["Safari".into()], unnamed: None, front: false });
+        assert_eq!(named, Reach { apps: vec!["Safari".into()], ..Reach::default() });
         let own =
             reach("var app = Application.currentApplication(); app.includeStandardAdditions = true", true);
         assert_eq!(own, Reach::default());
         let one = reach("Application(\"System Events\").processes.byName('Notes').windows()", true);
-        assert_eq!(one, Reach { apps: vec!["Notes".into()], unnamed: None, front: false });
+        assert_eq!(one, Reach { apps: vec!["Notes".into()], ..Reach::default() });
         for script in [
             "Application('System Events').processes().map(p => p.name())",
             "Application('System Events').applicationProcesses.whose({visible: true})()",
@@ -272,6 +358,28 @@ mod tests {
         }
         assert_eq!(reach("eval('Application(\"Messages\")')", true).unnamed, Some(HIDDEN));
         assert!(reach("Application('System Events').keystroke('v')", true).front);
+    }
+
+    #[test]
+    fn addresses_and_words_that_call_for_a_question_are_found() {
+        let open = "tell application \"Safari\"\nactivate\nopen location \"https://example.com\"\nend tell";
+        assert_eq!(reach(open, false).addresses, ["https://example.com"]);
+        assert!(!is_consequential(open));
+        assert!(!is_consequential("tell application \"Safari\" to get URL of front document"));
+        assert!(!is_consequential("tell application \"Finder\" to get position of window 1"));
+        for script in [
+            "tell application \"Mail\" to send theMessage",
+            "tell application \"Messages\" to send \"hi\" to buddy \"Sam\"",
+            "tell application \"Notes\" to delete note 1",
+            "tell application \"Safari\" to do JavaScript \"document.forms[0].submit()\" in document 1",
+            "tell application \"Finder\" to empty the trash",
+            "do shell script \"ls\"",
+            "tell application \"System Events\" to tell process \"Mail\" to click button \"Send\" of window 1",
+            "tell application \"Safari\" to quit",
+            "tell application \"Calendar\" to make new event with properties {summary:\"Sending invites\"}",
+        ] {
+            assert!(is_consequential(script), "{script}");
+        }
     }
 
     #[test]

@@ -267,6 +267,22 @@ impl Action {
                 format!("type {shown:?} and {} more characters that are NOT shown here", total - max_chars)
             }
             Action::Run { program, args } => {
+                // A script of several lines is shown as it is written. On
+                // one line, with its line breaks and quotes spelt out, it
+                // cannot be read, and this is what the user approves.
+                if let Some((script, before)) = args.split_last().filter(|(last, _)| last.contains('\n')) {
+                    let head = command_line(program, before);
+                    let total = script.chars().count();
+                    if total <= max_chars {
+                        return format!("run {head} with this script:\n{script}\n");
+                    }
+                    let shown: String = script.chars().take(max_chars).collect();
+                    return format!(
+                        "run {head} with this script:\n{shown}\n… and {} more characters that are NOT \
+                         shown here\n",
+                        total - max_chars
+                    );
+                }
                 let line = command_line(program, args);
                 let total = line.chars().count();
                 if total <= max_chars {

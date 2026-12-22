@@ -274,6 +274,13 @@ impl Lists {
         }
     }
 
+    /// Whether the user's own list has this app for everything. The setting
+    /// for apps on no list does not count: this is about what the user
+    /// named.
+    pub fn listed_for_everything(&self, app: &str, id: &str) -> bool {
+        self.apps.standing(app, id) == apps::Standing::Allowed(Right::Full)
+    }
+
     /// Records the user's answer about a site, for the rest of the task.
     pub fn answered_site(&mut self, site: &str, yes: bool) {
         let list = if yes { &mut self.sites_yes } else { &mut self.sites_no };

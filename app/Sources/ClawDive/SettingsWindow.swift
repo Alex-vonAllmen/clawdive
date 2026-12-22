@@ -805,7 +805,9 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Run AppleScript").font(.headline)
                         Text("The direct way to ask an app for something or have it do something. You are asked "
-                            + "about every script, and macOS asks once per app whether ClawDive may control it.")
+                            + "about a script unless it stays within apps you listed for everything and does "
+                            + "nothing that sends, deletes or pays. macOS asks once per app whether ClawDive "
+                            + "may control it.")
                     }
                 }
             }
