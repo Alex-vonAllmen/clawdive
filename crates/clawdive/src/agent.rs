@@ -219,6 +219,11 @@ pub struct Agent<'a> {
     /// Whether the user has been told that the desktop cannot say which
     /// app an action goes to.
     told_no_apps: bool,
+    /// The agent has opened a browser tab or window of its own in this task.
+    own_tab: bool,
+    /// The model has been told once not to load a page into a tab the user
+    /// had open. A second try goes through: the task may be about that tab.
+    told_tab: bool,
     /// A model on this machine that reads what is about to be sent to a
     /// model elsewhere. `None` without `[models.guard]`.
     check: Option<PrivacyCheck<'a>>,
@@ -563,6 +568,8 @@ impl<'a> Agent<'a> {
             assigned: Vec::new(),
             filled: Vec::new(),
             told_no_apps: false,
+            own_tab: false,
+            told_tab: false,
             check,
             asked_meanwhile: false,
             checker,
@@ -1550,6 +1557,44 @@ impl<'a> Agent<'a> {
         }
     }
 
+    /// Why typed text is held back because it would load an address into a
+    /// browser tab the user had open, in words for the model. `None` if it
+    /// may go ahead.
+    ///
+    /// The model is told to open a tab of its own for a page the task
+    /// needs. On the first run on a real Mac it did not: it typed an
+    /// address into the tab in front, and the page the user had there was
+    /// gone. So the first such try in a task is held back and the rule said
+    /// again. A second try goes through, since the task may be to change
+    /// that very tab. A tab that shows no page, as a new window does, has
+    /// nothing to lose. Only an address is caught; words typed into the
+    /// address bar, which search, are not.
+    fn tab_objection(&mut self, action: &Action) -> Option<String> {
+        let Action::Type { text } = action else { return None };
+        if self.own_tab || self.told_tab {
+            return None;
+        }
+        let (app, id) = self.front_app()?;
+        if !(is_browser(&app) || is_browser(&id)) {
+            return None;
+        }
+        let wanted = sites::typed_place(text, true)?;
+        let shown = self.desktop.page_address().and_then(|address| sites::place(&address))?;
+        // A page the user's lists keep the agent off is one it is told to
+        // leave, and typing another address is a way to.
+        if matches!(self.lists.site(&shown), Ruling::Refuse(_)) {
+            return None;
+        }
+        self.told_tab = true;
+        Some(format!(
+            "Not typed: this would load {} into the tab in front, which shows a page of {} that the user \
+             had open, and that page would be gone. Press cmd+t for a tab of your own, then type the \
+             address there. If the task is to change this very tab, send the action again.",
+            wanted.site(),
+            shown.site()
+        ))
+    }
+
     /// Why an action must not run because it would reach into an app the
     /// user keeps private, in words for the model. `None` if it may.
     ///
@@ -2466,7 +2511,20 @@ impl<'a> Agent<'a> {
                                 Ok(output) => {
                                     // What the command printed is about to
                                     // leave the Mac. Secrets in it stay.
-                                    let cleaned = redactor.redact(&output.for_model());
+                                    // Links on a public page that was
+                                    // fetched are kept whole: see there.
+                                    let fetched = matches!(
+                                        approved.action(),
+                                        Action::Run { program, .. } if program == "fetch"
+                                    ) && runner
+                                        .tools()
+                                        .iter()
+                                        .any(|tool| tool.name == "fetch" && tool.builtin.is_some());
+                                    let cleaned = if fetched {
+                                        redactor.redact_keeping_links(&output.for_model())
+                                    } else {
+                                        redactor.redact(&output.for_model())
+                                    };
                                     if let Some(kept) = cleaned.summary() {
                                         self.ui.report(&Report::Info(format!(
                                             "kept on this Mac, blanked in what the model sees: {kept}"
@@ -3092,6 +3150,16 @@ impl<'a> Agent<'a> {
                             break;
                         }
 
+                        // A page is not loaded into a tab the user had
+                        // open, the first time it is tried.
+                        if let Some(objection) = self.tab_objection(&step.action) {
+                            self.ui.report(&Report::Result { ok: false, text: "a tab you had open".into() });
+                            self.trace(&format!("{number}\tthe user's tab: {}", step.action.describe()));
+                            results.push(ActionResult::failed(objection));
+                            stopped = Some("an earlier action in this call failed");
+                            break;
+                        }
+
                         // The user's lists of apps and sites. What they
                         // keep the agent out of is refused here, and the
                         // user is not asked; what they do not cover goes to
@@ -3276,6 +3344,17 @@ impl<'a> Agent<'a> {
                                     ) {
                                         last_pointer =
                                             agent_pointer.map(|p| (i64::from(p.x), i64::from(p.y)));
+                                    }
+                                    // A new tab or window is the
+                                    // agent's own to load pages into.
+                                    if let Action::Key { keys } = approved.action() {
+                                        let plain = keys.to_lowercase().replace(' ', "");
+                                        if matches!(
+                                            plain.as_str(),
+                                            "cmd+t" | "cmd+n" | "cmd+shift+n" | "shift+cmd+n"
+                                        ) {
+                                            self.own_tab = true;
+                                        }
                                     }
                                     has_acted = true;
                                     acted = true;

@@ -4564,3 +4564,57 @@ fn a_pointer_elsewhere_is_not_sent_what_a_local_screen_model_keeps_on_the_mac() 
         ui.reports
     );
 }
+
+#[test]
+fn a_page_is_not_loaded_into_a_tab_the_user_had_open_the_first_time_it_is_tried() {
+    let safari = |page: Option<&str>| {
+        let mut desktop = MockDesktop::new();
+        desktop.windows = Some(vec![app_window("Safari", 0, 0, 1512, 982)]);
+        desktop.page = page.map(str::to_string);
+        desktop
+    };
+    let load = || call(json!({"action": "type", "text": "https://www.ft.com/content/abc\n"}));
+    let typed = |desktop: &MockDesktop| {
+        desktop.performed().iter().filter(|action| matches!(action, Action::Type { .. })).count()
+    };
+
+    // The tab in front shows a page of the user's: held back, with the way
+    // to do it. In a tab of the agent's own it goes through.
+    let model = ScriptedModel::new(vec![
+        load(),
+        call(
+            json!({"actions": [{"action": "key", "keys": "cmd+t"}, {"action": "type", "text": "https://www.ft.com/content/abc\n"}]}),
+        ),
+        done(),
+    ]);
+    let mut desktop = safari(Some("https://console.example.com/project"));
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    let said = result_text(&model, 1);
+    assert!(
+        said.contains("Not typed") && said.contains("console.example.com") && said.contains("cmd+t"),
+        "{said}"
+    );
+    assert_eq!(typed(&desktop), 1);
+
+    // Sent again without a tab of its own, it goes through: the task may
+    // be about that tab.
+    let model = ScriptedModel::new(vec![load(), load(), done()]);
+    let mut desktop = safari(Some("https://console.example.com/project"));
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(typed(&desktop), 1);
+
+    // A tab that shows no page has nothing to lose, and text that is not
+    // an address is not held back.
+    let model = ScriptedModel::new(vec![load(), done()]);
+    let mut desktop = safari(None);
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(typed(&desktop), 1);
+    let model = ScriptedModel::new(vec![call(json!({"action": "type", "text": "hello there"})), done()]);
+    let mut desktop = safari(Some("https://console.example.com/project"));
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(typed(&desktop), 1);
+}

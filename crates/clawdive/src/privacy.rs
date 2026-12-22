@@ -206,6 +206,46 @@ impl Redactor {
         })
     }
 
+    /// Like [`Redactor::redact`], for a public web page that was fetched:
+    /// web addresses in it are kept whole.
+    ///
+    /// A link on a public page is there to be followed, and many carry a
+    /// long token in the address: a share link, a link that opens an
+    /// article for free. Blanked, the link still looks like one and leads
+    /// to the wrong place. The page was fetched without any sign-in, so
+    /// its links are no secret of the user's. Everything in the page that
+    /// is not part of an address is blanked as usual.
+    pub fn redact_keeping_links(&self, text: &str) -> Redacted {
+        static LINK: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'`\)\]]+"#).expect("a valid pattern"));
+        // Each address is taken out for the blanking and put back after.
+        // The stand-ins are in a range no text uses and no rule matches.
+        // A password the agent filled in is blanked wherever it stands,
+        // an address included, before anything is set aside.
+        let mut text = text.to_string();
+        let mut filled = 0;
+        for password in &self.filled {
+            let hits = text.matches(password.as_str()).count();
+            if hits > 0 {
+                text = text.replace(password.as_str(), &format!("[withheld: {FILLED_LABEL}]"));
+                filled += hits;
+            }
+        }
+        let mut links: Vec<String> = Vec::new();
+        let without = LINK.replace_all(&text, |found: &Captures<'_>| {
+            links.push(found[0].to_string());
+            format!("\u{e000}{}\u{e001}", links.len() - 1)
+        });
+        let mut cleaned = self.redact(&without);
+        for (index, link) in links.iter().enumerate() {
+            cleaned.text = cleaned.text.replace(&format!("\u{e000}{index}\u{e001}"), link);
+        }
+        if filled > 0 {
+            *cleaned.found.entry(FILLED_LABEL.to_string()).or_default() += filled;
+        }
+        cleaned
+    }
+
     /// Returns `text` with what looks like a secret replaced by a note.
     pub fn redact(&self, text: &str) -> Redacted {
         let mut found: BTreeMap<String, usize> = BTreeMap::new();
@@ -397,6 +437,27 @@ mod tests {
         let cleaned = redactor().redact(&text);
         assert_eq!(cleaned.summary().as_deref(), Some("2 × GitHub token, 1 password or secret"));
         assert_eq!(redactor().redact("nothing here").summary(), None);
+    }
+
+    #[test]
+    fn links_in_a_fetched_page_are_kept_whole_and_the_rest_is_blanked() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let free = format!("https://www.ft.com/content/ae669e4b?accessToken={token}&sharetype=gift");
+        let page =
+            format!("Free to read: {free}\nA key someone pasted: {token}\n(see https://example.com/a.)");
+        // As command output, the link loses what makes it work.
+        assert!(!redactor().redact(&page).text.contains(&free));
+        let kept = redactor().redact_keeping_links(&page);
+        assert!(kept.text.contains(&free), "{}", kept.text);
+        assert!(kept.text.contains("https://example.com/a.)"), "{}", kept.text);
+        // The same token outside an address is blanked all the same.
+        assert_eq!(kept.text.matches(&token).count(), 1, "{}", kept.text);
+        assert_eq!(kept.found.values().sum::<usize>(), 1);
+        // A password the agent filled in is never passed on, link or not.
+        let mut filled = redactor();
+        filled.also_blank(&crate::credentials::Secret::new("Tr0ub4dor&3xyz"));
+        let shown = filled.redact_keeping_links("https://example.com/?p=Tr0ub4dor&3xyz");
+        assert!(!shown.text.contains("Tr0ub4dor&3xyz"), "{}", shown.text);
 
         let own =
             PrivacyConfig { patterns: vec![r"CH\d{2}(?: ?\d{4}){4} ?\d".into()], ..PrivacyConfig::default() };
