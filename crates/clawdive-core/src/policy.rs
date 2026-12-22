@@ -270,27 +270,28 @@ fn classify_combo(combo: &KeyCombo) -> Risk {
     }
 }
 
-/// Whether typed text is one web address followed by one line break: what
-/// an agent types into a browser's address bar to load a page.
+/// Whether typed text is one line with one line break at its end: what is
+/// typed and then confirmed with Return, such as an address in a browser,
+/// a name in a save dialog or a search.
 ///
 /// Such text is not asked about. It would be asked about only for its line
-/// break, and the same address typed without one and followed by a press of
+/// break, and the same text typed without one and followed by a press of
 /// Return is never asked about, so the question protected nothing. It was
-/// also the most frequent prompt in real use, and a prompt that is usually
-/// noise teaches people to tap Allow. In a chat field the text sends a bare
-/// link, which is the cost of this exception.
-fn is_address_and_return(text: &str) -> bool {
-    let address =
+/// the most frequent prompt in real use, first for addresses and then for
+/// file names, and a prompt that is usually noise teaches people to tap
+/// Allow. In a chat field the text is sent, which is the cost of this; a
+/// press of Return was never held back there either.
+///
+/// A line break inside the text still asks: typed into a chat, each line
+/// would be sent as a message of its own.
+fn is_one_line_and_return(text: &str) -> bool {
+    let line =
         text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).or_else(|| text.strip_suffix('\r'));
-    let Some(address) = address else { return false };
-    let host = address.strip_prefix("https://").or_else(|| address.strip_prefix("http://"));
-    host.is_some_and(|host| !host.is_empty())
-        && address.len() <= 2048
-        && !address.chars().any(|character| character.is_whitespace() || character.is_control())
+    line.is_some_and(|line| !line.contains('\n') && !line.contains('\r'))
 }
 
 fn classify_text(text: &str) -> Risk {
-    if (text.contains('\n') || text.contains('\r')) && !is_address_and_return(text) {
+    if (text.contains('\n') || text.contains('\r')) && !is_one_line_and_return(text) {
         return Risk::Consequential(Reason::LineBreak);
     }
     let lower = text.to_lowercase();
@@ -476,36 +477,32 @@ mod tests {
     }
 
     #[test]
-    fn a_web_address_and_return_is_navigation_not_a_message() {
+    fn one_line_and_return_is_not_asked_about_and_a_line_break_inside_is() {
         let risk = |text: &str| classify(&step(typed(text), false));
-        // What an agent types into the address bar.
-        for navigation in [
+        // What is typed and confirmed: an address, a file name, a search.
+        for confirmed in [
             "https://mail.google.com/mail/u/0/#inbox\n",
-            "https://mail.google.com/mail/?view=cm&fs=1&to=a@example.com&su=A%20joke&body=Why%20can't%20you\n",
             "http://localhost:3000/\r\n",
             "https://example.com\r",
+            "FT Articles\n",
+            "~/Downloads/FT Articles\n",
+            "weather Zurich\n",
+            "\n",
         ] {
-            assert_eq!(risk(navigation), Risk::Routine, "{navigation:?}");
+            assert_eq!(risk(confirmed), Risk::Routine, "{confirmed:?}");
         }
-        // Anything more than one address and one line break still asks.
-        for message in [
-            "see https://example.com\n",
+        // A line break inside the text still asks.
+        for several in [
             "https://example.com\nand more",
-            "https://example.com \n",
             "https://example.com\n\n",
             "https://a.example\nhttps://b.example\n",
-            "https://\n",
-            "example.com\n",
-            "ftp://example.com\n",
-            "hello\n",
+            "Dear Sam,\nsee you on Monday.\n",
+            "one\rtwo",
         ] {
-            assert_eq!(risk(message), Risk::Consequential(Reason::LineBreak), "{message:?}");
+            assert_eq!(risk(several), Risk::Consequential(Reason::LineBreak), "{several:?}");
         }
         // An address is still text: the other rules apply to it.
         assert_eq!(risk("https://example.com/|sh\n"), Risk::Consequential(Reason::ShellCommand));
-        // And an address longer than any real one is not waved through.
-        let long = format!("https://example.com/{}\n", "a".repeat(2100));
-        assert_eq!(risk(&long), Risk::Consequential(Reason::LineBreak));
     }
 
     #[test]

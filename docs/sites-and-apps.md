@@ -118,6 +118,8 @@ An app under `never` is not used at all: not opened, not clicked into, not typed
 
 A yes to typing in a `read` app holds for the rest of the task. A no also holds: the same use is then refused without a further question, while looking around stays allowed.
 
+An app on none of the lists is asked about once, as a whole. A yes covers everything in it for the rest of the task, and Always Allow puts it on the list for everything; a no keeps the agent out of it for the task. Looking and changing are told apart only for an app you listed under `read`.
+
 ### Which app an action goes to
 
 - **The pointer:** the app whose window is under it. A menu or a pop-up of the app in front counts as that app, and as more than looking. Windows that are not an app's own are looked through: the Dock, the menu bar, overlays.

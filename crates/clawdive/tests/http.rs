@@ -909,7 +909,7 @@ fn engine_asks_the_host_which_page_is_in_front_and_names_site_and_app_in_the_pro
     );
     assert_eq!(confirms[0]["reason"], "your list of apps does not cover this use of the app");
     assert_eq!(confirms[0]["site"], "shop.example");
-    assert_eq!(confirms[0]["app"], json!({"name": "Safari", "right": "read", "bundle": "com.apple.Safari"}));
+    assert_eq!(confirms[0]["app"], json!({"name": "Safari", "right": "full", "bundle": "com.apple.Safari"}));
     assert!(!host.of_type("page").is_empty());
     assert_eq!(host.of_type("perform").len(), 1);
 
@@ -994,7 +994,7 @@ fn engine_reads_bundle_identifiers_from_the_host_and_asks_which_app_a_name_stand
     assert_eq!(confirms.len(), 1);
     assert_eq!(confirms[0]["action"], "open app \"Mail\", which is not on your list of apps");
     // No identifier is known for Mail here, so the prompt carries none.
-    assert_eq!(confirms[0]["app"], json!({"name": "Mail", "right": "read"}));
+    assert_eq!(confirms[0]["app"], json!({"name": "Mail", "right": "full"}));
     let asked: Vec<&str> = host.of_type("app").iter().map(|m| m["name"].as_str().unwrap()).collect();
     assert!(asked.contains(&"Messages") && asked.contains(&"Mail"), "{asked:?}");
     let requests: Vec<Seen> = seen.try_iter().collect();

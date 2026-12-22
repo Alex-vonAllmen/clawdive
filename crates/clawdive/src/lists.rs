@@ -239,6 +239,12 @@ impl Lists {
             apps::Standing::Allowed(right) => Some(right),
             apps::Standing::Unlisted => None,
         };
+        // An app on no list is asked about once, as a whole: a yes covers
+        // everything in it for the rest of the task, and a no keeps the
+        // agent out of it. Looking and changing are told apart only for an
+        // app the user listed for looking. Asked about apart, opening an
+        // app and then typing in it were two questions about one app.
+        let needs = if listed.is_none() { Right::Full } else { needs };
         // A no to looking covers changing too; a yes to changing covers looking.
         if said(&self.apps_no, &|declined| needs.covers(declined)) {
             return Ruling::Refuse(format!(
@@ -446,24 +452,28 @@ mod tests {
             OffApp { name: "Bear".into(), id: String::new(), needs: Right::Full, listed: Some(Right::Read) };
         assert_eq!(lists.app("Bear", "", Right::Full), Ruling::Ask(beyond.clone()));
         assert!(matches!(lists.app("Messages", "", Right::Read), Ruling::Refuse(_)));
-        let unlisted = OffApp { name: "Notes".into(), id: String::new(), needs: Right::Read, listed: None };
+        // An app on no list is asked about as a whole, whatever the action
+        // needs: one yes covers looking and changing for the task.
+        let unlisted = OffApp { name: "Notes".into(), id: String::new(), needs: Right::Full, listed: None };
         assert_eq!(lists.app("Notes", "", Right::Read), Ruling::Ask(unlisted.clone()));
-
-        // A yes to looking is not a yes to changing; a yes to changing covers both.
         lists.answered_app(&unlisted, true);
         assert_eq!(lists.app("Notes", "", Right::Read), Ruling::Free);
-        assert!(matches!(lists.app("Notes", "", Right::Full), Ruling::Ask(_)));
+        assert_eq!(lists.app("Notes", "", Right::Full), Ruling::Free);
+        // And one no keeps the agent out of it.
+        let declined = OffApp { name: "Mail".into(), id: String::new(), needs: Right::Full, listed: None };
+        assert_eq!(lists.app("Mail", "", Right::Read), Ruling::Ask(declined.clone()));
+        lists.answered_app(&declined, false);
+        assert!(matches!(lists.app("Mail", "", Right::Read), Ruling::Refuse(_)));
+        assert!(matches!(lists.app("Mail", "", Right::Full), Ruling::Refuse(_)));
+
+        // An app listed for looking is still asked about for more, and the
+        // answer is about that: a yes covers it, a no leaves looking free.
         lists.answered_app(&beyond, true);
         assert_eq!(lists.app("Bear", "", Right::Full), Ruling::Free);
-        // A no to changing leaves looking as it was; a no to looking ends both.
-        let typing = OffApp { name: "Mail".into(), id: String::new(), needs: Right::Full, listed: None };
-        lists.answered_app(&typing, false);
-        assert!(matches!(lists.app("Mail", "", Right::Full), Ruling::Refuse(_)));
-        assert!(matches!(lists.app("Mail", "", Right::Read), Ruling::Ask(_)));
-        let looking = OffApp { name: "Photos".into(), id: String::new(), needs: Right::Read, listed: None };
-        lists.answered_app(&looking, false);
-        assert!(matches!(lists.app("Photos", "", Right::Read), Ruling::Refuse(_)));
-        assert!(matches!(lists.app("Photos", "", Right::Full), Ruling::Refuse(_)));
+        let mut other = self::lists(|config| config.apps.read = vec!["Bear".into()]);
+        other.answered_app(&beyond, false);
+        assert!(matches!(other.app("Bear", "", Right::Full), Ruling::Refuse(_)));
+        assert_eq!(other.app("Bear", "", Right::Read), Ruling::Free);
     }
 
     #[test]
