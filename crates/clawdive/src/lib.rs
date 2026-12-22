@@ -43,6 +43,7 @@ pub mod lists;
 pub mod llm;
 pub mod mcp;
 pub mod outline;
+pub mod pointer;
 pub mod privacy;
 pub mod privacycheck;
 pub mod prompt;

@@ -4471,3 +4471,96 @@ fn commands_and_both_checks_are_in_the_record_by_what_they_found() {
         assert!(record::check(folder.path(), None).unwrap().intact());
     }
 }
+
+/// The middle of the mock's screen, as an action reports it.
+fn clicked_at(desktop: &MockDesktop) -> Vec<(i64, i64)> {
+    desktop
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            clawdive::desktop::mock::Event::Perform { points, .. } => points.first(),
+            _ => None,
+        })
+        .map(|point| (i64::from(point.x), i64::from(point.y)))
+        .collect()
+}
+
+#[test]
+fn a_second_model_finds_what_the_screen_model_names() {
+    // The pointer answers on a grid from 0 to 1000; the screen model works
+    // in pixels of the screenshot.
+    let mut config = config();
+    let mut pointer_config = Preset::Anthropic.model_config();
+    pointer_config.coordinates = clawdive::config::Coordinates::Normalized1000;
+    config.models.pointer = Some(pointer_config);
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "target": "the blue Send button at the bottom right"})),
+        // Not found: nothing is clicked, and the model is told.
+        call(json!({"action": "click", "target": "the Archive button"})),
+        // A position of its own is used as it is, and nobody is asked.
+        call(json!({"action": "click", "x": 100, "y": 100, "target": "the Archive button"})),
+        done(),
+    ]);
+    let pointer = ScriptedModel::new(vec![says("{\"x\": 500, \"y\": 250}"), says("{\"found\": false}")]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    let outcome = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default())
+        .with_pointer(&pointer)
+        .run("send it");
+    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+
+    // Half way across and a quarter down the 1512 by 982 screen.
+    let clicks = clicked_at(&desktop);
+    assert_eq!(clicks.len(), 2, "{clicks:?}");
+    assert!((clicks[0].0 - 756).abs() <= 2 && (clicks[0].1 - 245).abs() <= 2, "{clicks:?}");
+    assert!(
+        result_text(&model, 2).contains("did not find \"the Archive button\""),
+        "{}",
+        result_text(&model, 2)
+    );
+
+    // The pointer was asked twice, and given the screenshot and the
+    // description: not the task, and not the conversation.
+    let asked = pointer.requests.borrow();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].len(), 1);
+    match &asked[0][0] {
+        Turn::User(parts) => {
+            assert!(
+                matches!(&parts[0], Part::Text(text) if text == "Point at: the blue Send button at the bottom right")
+            );
+            assert!(matches!(&parts[1], Part::Image(_)));
+        }
+        other => panic!("expected a user turn, got {other:?}"),
+    }
+    // The screen model was told that it may name things.
+    assert!(model.systems.borrow()[0].contains("you do not have to work out x and y"));
+}
+
+#[test]
+fn a_pointer_elsewhere_is_not_sent_what_a_local_screen_model_keeps_on_the_mac() {
+    let mut config = config();
+    config.model.base_url = "http://localhost:11434/v1".into();
+    config.models.pointer = Some(Preset::Anthropic.model_config());
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "target": "the Send button"})),
+        call(json!({"action": "click", "x": 100, "y": 100})),
+        done(),
+    ]);
+    let pointer = ScriptedModel::new(vec![says("{\"x\": 500, \"y\": 250}")]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default())
+        .with_pointer(&pointer)
+        .run("send it");
+    // Nothing went to the pointer, the screen model was not told it could
+    // name things, and a click without a position is an invalid action.
+    assert!(pointer.requests.borrow().is_empty());
+    assert!(!model.systems.borrow()[0].contains("you do not have to work out x and y"));
+    assert_eq!(clicked_at(&desktop).len(), 1);
+    assert!(
+        ui.reports.iter().any(|report| matches!(report, Report::Info(text) if text.contains("is not on this Mac and the screen model is"))),
+        "{:?}",
+        ui.reports
+    );
+}

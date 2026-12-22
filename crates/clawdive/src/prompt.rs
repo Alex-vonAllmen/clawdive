@@ -37,6 +37,28 @@ pub fn tool_spec() -> ToolSpec {
     }
 }
 
+/// What the screen model is told where a second model finds positions.
+pub const POINTING: &str = "Positions: you do not have to work out x and y. For click, move and scroll you \
+may give \"target\" in their place: a short description of the one thing you mean, as it appears on the \
+screen, such as \"the blue Send button at the bottom right of the message window\" or \"the link 'Pricing' \
+in the top bar\". A second model finds it on the screenshot you were sent. Say what it is, what it is \
+labelled and where it is, so that it cannot be taken for something else on the screen. For drag, give \
+\"target\" and \"to_target\". If you give x and y, they are used as they are. If the thing is not found, \
+you are told, and can describe it another way or give x and y.";
+
+/// The tool for the screen where a second model finds positions: like
+/// [`tool_spec`], with a description of the target in place of x and y.
+pub fn pointing_tool_spec() -> ToolSpec {
+    let mut spec = tool_spec();
+    if let Some(properties) = spec.parameters.pointer_mut("/properties/actions/items/properties") {
+        properties["target"] = json!({"type": "string", "description": "click, move, scroll, drag: in place \
+            of x and y, a short description of the one thing meant, as it appears on the screen."});
+        properties["to_target"] = json!({"type": "string", "description": "drag: in place of to_x and to_y, \
+            a short description of where the drag ends."});
+    }
+    spec
+}
+
 /// The JSON Schema of one action.
 fn action_schema() -> serde_json::Value {
     json!({

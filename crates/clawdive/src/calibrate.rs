@@ -38,6 +38,17 @@ const TARGETS: [(&str, [f64; 4]); 4] = [
     ("the Sign in button", [1072.0, 392.0, 1160.0, 422.0]),
 ];
 
+/// Something on the picture: what to call it, and where it is as left,
+/// top, right and bottom in pixels.
+pub type Target = (&'static str, [f64; 4]);
+
+/// The picture and what is on it, for trying a model at pointing: the
+/// picture as PNG, its size, and each thing with where it is as left, top,
+/// right and bottom in pixels.
+pub fn picture() -> (&'static [u8], clawdive_core::geometry::Size, &'static [Target]) {
+    (SCREEN, clawdive_core::geometry::Size { w: WIDTH as u32, h: HEIGHT as u32 }, &TARGETS)
+}
+
 /// How a model did in one coordinate system.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Score {

@@ -595,6 +595,11 @@ pub struct ModelsConfig {
     /// the evidence shows it. Without this section the model that did the
     /// work is asked, in a call of its own with no memory of the work.
     pub checker: Option<ModelConfig>,
+    /// The pointer: says where on a screenshot the thing is that the
+    /// screen model names. With it, the screen model need not be good at
+    /// positions. It is sent the screenshot the screen model was sent and
+    /// a short description. `coordinates` is the system it answers in.
+    pub pointer: Option<ModelConfig>,
 }
 
 /// What turns a dictated task into text.
@@ -1135,6 +1140,17 @@ impl Config {
                 );
             }
         }
+        if let Some(pointer) = &self.models.pointer {
+            if pointer.base_url.trim().is_empty() || pointer.model.trim().is_empty() {
+                bail!("[models.pointer] needs base_url and model, like [model]");
+            }
+            if !(pointer.base_url.starts_with("http://") || pointer.base_url.starts_with("https://")) {
+                bail!(
+                    "models.pointer.base_url must start with http:// or https:// (got {:?})",
+                    pointer.base_url
+                );
+            }
+        }
         let guard = &self.privacy.guard;
         if guard.also.len() > 20 {
             bail!("privacy.guard.also takes at most 20 entries");
@@ -1505,6 +1521,20 @@ applescript = true
 # base_url = "https://api.anthropic.com"
 # model = "claude-haiku-5-5"
 # api_key_env = "ANTHROPIC_API_KEY"
+
+# A model that finds positions. With it, the model above says what it wants
+# to click, "the Send button", and this one says where that is on the same
+# screenshot. That lets the model above be one that reasons well and aims
+# badly, and costs one short call per thing clicked. `coordinates` is the
+# system this model answers in. It is sent the screenshot the model above
+# was sent, so one elsewhere is not used while the model above runs on
+# this Mac.
+#
+# [models.pointer]
+# provider = "openai"
+# base_url = "http://localhost:11434/v1"
+# model = "a-model-made-for-pointing"
+# coordinates = "normalized_1000"
 
 # What a command-line tool prints goes to the model. Before it does, ClawDive
 # blanks what looks like a secret: keys and tokens, private keys, passwords

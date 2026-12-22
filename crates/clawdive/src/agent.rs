@@ -228,6 +228,12 @@ pub struct Agent<'a> {
     /// The model that checks a task the agent calls done, where the user
     /// named one. `None` has the stage's own model asked.
     checker: Option<Reader<'a>>,
+    /// The model that finds positions for what the screen model names, if
+    /// one is set.
+    pointer: Option<Reader<'a>>,
+    /// The screenshot the screen model was sent last, kept for the pointer
+    /// while there is one.
+    shown: Option<crate::llm::Image>,
     /// What the check of the finished task found. `None` if there was no
     /// check. Filled in by [`Agent::run`].
     pub completion: Option<Completion>,
@@ -520,6 +526,12 @@ impl<'a> Agent<'a> {
             };
             PrivacyCheck::new(model, &config.privacy.guard)
         });
+        let pointer = config.models.pointer.as_ref().map(|pointer| match crate::llm::build(pointer) {
+            Ok(model) => Reader::Own(model),
+            Err(error) => {
+                Reader::Missing(format!("the model that finds positions is not available: {error:#}"))
+            }
+        });
         let checker = config.models.checker.as_ref().map(|checker| match crate::llm::build(checker) {
             Ok(model) => Reader::Own(model),
             Err(error) => Reader::Missing(format!("the checker's model is not available: {error:#}")),
@@ -554,6 +566,8 @@ impl<'a> Agent<'a> {
             check,
             asked_meanwhile: false,
             checker,
+            pointer,
+            shown: None,
             completion: None,
             told_no_record: false,
         }
@@ -668,6 +682,90 @@ impl<'a> Agent<'a> {
             "ms": self.timings.total.as_millis() as u64,
         });
         self.ui.record.finish(kind, body);
+    }
+
+    /// Has `model` find the positions of what the screen model names, in
+    /// place of the pointer the configuration names.
+    pub fn with_pointer(mut self, model: &'a dyn Model) -> Agent<'a> {
+        self.pointer = Some(Reader::Lent(model));
+        self
+    }
+
+    /// Whether the screen model may name what it acts on and have the
+    /// pointer find it. Not where that would send off this machine a
+    /// screenshot that the screen model keeps on it.
+    fn points_by_name(&self) -> bool {
+        let Some(pointer) = &self.config.models.pointer else { return self.pointer.is_some() };
+        self.pointer.is_some()
+            && (self.leaves_the_mac(false) || crate::llm::http::on_this_machine(&pointer.base_url))
+    }
+
+    /// Turns what the screen model named into positions: an action with
+    /// `"target": "the Send button"` and no position gets the one the
+    /// pointer finds on the screenshot the screen model was sent. The
+    /// error is for the screen model.
+    ///
+    /// A position the screen model gave itself is left alone. What the
+    /// pointer answers is a position like any other: the action still
+    /// passes the gate and every check that goes by where it lands.
+    fn place_targets(&mut self, arguments: &mut Value, frame: &Frame) -> std::result::Result<(), String> {
+        let actions: Vec<&mut Value> = match arguments.get_mut("actions") {
+            Some(Value::Array(actions)) => actions.iter_mut().collect(),
+            Some(_) => return Ok(()),
+            None => vec![arguments],
+        };
+        let space =
+            self.config.models.pointer.as_ref().map_or(frame.space, |pointer| pointer.coordinates.into());
+        for action in actions {
+            let Some(object) = action.as_object_mut() else { continue };
+            for (named, x, y) in [("target", "x", "y"), ("to_target", "to_x", "to_y")] {
+                let Some(target) = object.get(named).and_then(Value::as_str).map(str::to_string) else {
+                    continue;
+                };
+                object.remove(named);
+                if target.trim().is_empty() || object.contains_key(x) || object.contains_key(y) {
+                    continue;
+                }
+                let (Some(reader), Some(image)) = (&self.pointer, &self.shown) else {
+                    return Err(format!("There is nothing to find {target:?} with. Give x and y yourself."));
+                };
+                let located = match reader.model() {
+                    Ok(model) => crate::pointer::locate(model, image, &target, space),
+                    Err(why) => return Err(format!("{why}. Give x and y yourself.")),
+                };
+                self.timings.model += located.took;
+                self.timings.slowest_call = self.timings.slowest_call.max(located.took);
+                self.totals.record(located.usage.as_ref());
+                let found = located
+                    .point
+                    .as_ref()
+                    .ok()
+                    .map(|point| crate::pointer::convert(*point, space, frame.space, frame.image));
+                self.trace(&format!("pointer\t{target}\t{found:?}\t{}", seconds(located.took)));
+                self.ui.record.note(
+                    Surface::Cognitive,
+                    "pointer",
+                    if found.is_some() { "info" } else { "warn" },
+                    serde_json::json!({
+                        "target": target,
+                        "found": found.map(|at| serde_json::json!({"x": at.x, "y": at.y})),
+                        "ms": located.took.as_millis() as u64,
+                    }),
+                );
+                let at = match (located.point, found) {
+                    (Ok(_), Some(at)) => at,
+                    (Err(why), _) => return Err(why),
+                    (Ok(_), None) => return Err("No position was found.".to_string()),
+                };
+                object.insert(x.into(), Value::from(at.x));
+                object.insert(y.into(), Value::from(at.y));
+                // The description is the model's word for what it clicks.
+                if named == "target" && object.get("note").and_then(Value::as_str).is_none_or(str::is_empty) {
+                    object.insert("note".into(), Value::from(target));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Has `model` check a task the agent calls done, in place of the
@@ -2514,9 +2612,23 @@ impl<'a> Agent<'a> {
             system.push_str("\n\n");
             system.push_str(&told);
         }
+        // With a model that finds positions, the screen model may name
+        // what it acts on in place of saying where it is.
+        let pointing = !outlined && self.points_by_name();
+        if pointing {
+            system.push_str("\n\n");
+            system.push_str(prompt::POINTING);
+        } else if !outlined && self.pointer.is_some() {
+            self.ui.report(&Report::Info(
+                "the model that finds positions is not on this Mac and the screen model is, so it is not \
+                 used: it would be sent the screenshots"
+                    .into(),
+            ));
+        }
         let tools = match (native, outlined) {
             (false, _) => Vec::new(),
             (true, true) => vec![prompt::outline_tool_spec()],
+            (true, false) if pointing => vec![prompt::pointing_tool_spec()],
             (true, false) => vec![prompt::tool_spec()],
         };
         let seen = match &self.outline {
@@ -2527,6 +2639,9 @@ impl<'a> Agent<'a> {
             Some(tried) => format!("Task: {task}\n\n{tried}\n\n{seen}"),
             None => format!("Task: {task}\n\n{seen}"),
         };
+        if !outlined && self.pointer.is_some() {
+            self.shown = Some(first.image.clone());
+        }
         let mut turns = if outlined {
             vec![Turn::User(vec![Part::Text(opening)])]
         } else {
@@ -2608,6 +2723,33 @@ impl<'a> Agent<'a> {
                     }
                 },
                 (arguments, _) => arguments,
+            };
+            // On the screen, with a model that finds positions, what the
+            // model named is looked for on the screenshot it was sent.
+            let arguments = match arguments {
+                Some(mut arguments) if pointing => match self.place_targets(&mut arguments, &frame) {
+                    Ok(()) => Some(arguments),
+                    Err(error) => {
+                        self.report_call(number, &call);
+                        strikes += 1;
+                        self.ui.report(&Report::Result { ok: false, text: "not found on the screen".into() });
+                        if strikes >= MAX_STRIKES {
+                            return Outcome::Failed {
+                                error: format!(
+                                    "what the model wanted to click was not found {MAX_STRIKES} times in a \
+                                     row; last: {error}"
+                                ),
+                                steps: number,
+                            };
+                        }
+                        turns.push(feedback_turn(
+                            &reply,
+                            Feedback { text: error, is_error: true, follow_up: Vec::new() },
+                        ));
+                        continue;
+                    }
+                },
+                arguments => arguments,
             };
             let Some(arguments) = arguments else {
                 self.report_call(number, &call);
@@ -3255,6 +3397,9 @@ impl<'a> Agent<'a> {
             let follow_up = vec![Part::Text(now.text.clone())];
             self.outline = Some(now);
             return Ok(Feedback { text, is_error, follow_up });
+        }
+        if self.pointer.is_some() {
+            self.shown = Some(shot.image.clone());
         }
         Ok(Feedback {
             text,

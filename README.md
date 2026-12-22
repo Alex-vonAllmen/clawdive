@@ -105,6 +105,7 @@ The jobs are separate, and each has its own setting:
 | The screen | `[model]` | Screenshots | See pictures and name positions in them |
 | Your voice | `[voice]` and `[models.voice]` | A recording | Transcribe |
 | Guarding what the others are sent | `[models.guard]` | Text only, and always on this Mac | Tell a private text from an ordinary one. A small model does |
+| Finding positions on the screenshot | `[models.pointer]` | The screenshot the screen model got, and a few words | Say where a described thing is. Optional; see [docs/pointer.md](docs/pointer.md) |
 
 Each takes any OpenAI-compatible server or the Anthropic API. A server on the Mac counts: Ollama, LM Studio, llama.cpp. Without `[models.commander]` the main model does the first job as well, and without `[models.guard]` nobody does the last. Three setups, from the strictest:
 
