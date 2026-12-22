@@ -218,6 +218,32 @@ fn place_of(frame: &Frame) -> Option<String> {
     }
 }
 
+/// The apps and sites the person worked in, going by the pictures shown:
+/// those of a picture that something they did led to, or that they clicked
+/// on. A page that was merely in front when the recording began, and that
+/// they left without touching it, is not one the task uses: a saved task
+/// would otherwise be let into a site it has no business with.
+///
+/// A recording without a list of what was done has only its pictures to
+/// go by, and the places of all of them count.
+pub fn places_used(recording: &Recording, shown: &[Shown]) -> (Vec<String>, Vec<String>) {
+    let (mut apps, mut sites) = (Vec::new(), Vec::new());
+    for picture in shown {
+        let worked_in = !recording.has_events || !picture.did.is_empty() || picture.click.is_some();
+        let Some(frame) = recording.frames.get(picture.frame).filter(|_| worked_in) else { continue };
+        if let Some(app) = &frame.app {
+            if !apps.contains(app) {
+                apps.push(app.clone());
+            }
+        }
+        let site = frame.page.as_deref().and_then(clawdive_core::sites::place).map(|place| place.site());
+        if let Some(site) = site.filter(|site| !sites.contains(site)) {
+            sites.push(site);
+        }
+    }
+    (apps, sites)
+}
+
 /// Chooses the pictures to show a model: the moments of the recording at
 /// which the person did something, with what they did.
 ///
@@ -581,6 +607,11 @@ pub fn derive(dir: &Path, config: &Config, model: &dyn Model) -> Result<Derived>
         );
         if let Some(place) = place_of(frame) {
             caption.push_str(&format!(". In front: {place}"));
+            // So that the model does not list a place as used that was
+            // only there.
+            if recording.has_events && picture.did.is_empty() && picture.click.is_none() {
+                caption.push_str(", where they did nothing");
+            }
         }
         caption.push(':');
         parts.push(Part::Text(caption));
@@ -602,20 +633,16 @@ pub fn derive(dir: &Path, config: &Config, model: &dyn Model) -> Result<Derived>
     let mut task = task_from(&reply.text)?;
     task.made = crate::approval::now_rfc3339();
     // What the recorder noted is fact; what the model named is a reading.
-    // The apps and sites of the pictures shown are added to the model's.
-    for picture in &shown {
-        let frame = &recording.frames[picture.frame];
-        if let Some(app) = &frame.app {
-            if !task.apps.iter().any(|known| known.eq_ignore_ascii_case(app)) {
-                task.apps.push(app.clone());
-            }
+    // The apps and sites the person worked in are added to the model's.
+    let (apps, sites) = places_used(&recording, &shown);
+    for app in apps {
+        if !task.apps.iter().any(|known| known.eq_ignore_ascii_case(&app)) {
+            task.apps.push(app);
         }
-        if let Some(site) =
-            frame.page.as_deref().and_then(clawdive_core::sites::place).map(|place| place.site())
-        {
-            if !task.sites.iter().any(|known| known.eq_ignore_ascii_case(&site)) {
-                task.sites.push(site);
-            }
+    }
+    for site in sites {
+        if !task.sites.iter().any(|known| known.eq_ignore_ascii_case(&site)) {
+            task.sites.push(site);
         }
     }
     task.validate().context("what the model wrote is not a usable task")?;
@@ -656,6 +683,11 @@ mod tests {
             }
         }
         (Recording { frames, events, has_events: true }, prints)
+    }
+
+    /// The same, under a name that does not hide behind a variable.
+    fn recording_of(apps: &[&str], events: Vec<Event>) -> (Recording, Vec<Print>) {
+        recording(apps, events)
     }
 
     fn click(t: f64) -> Event {
@@ -715,6 +747,36 @@ mod tests {
         assert_eq!(shown[4].did, vec![What::Click { x: 0.5, y: 0.5 }]);
         // The first thing done after the start was on another screen.
         assert_eq!(shown[0].click, None);
+    }
+
+    #[test]
+    fn a_page_that_was_only_in_front_is_not_one_the_task_uses() {
+        // The recording begins with a news page in front. The person types
+        // an address and works on the page that comes up.
+        let (mut recording, prints) = recording(&["Safari", "Safari"], vec![typed(1.5, 12), click(3.2)]);
+        for frame in &mut recording.frames[..2] {
+            frame.page = Some("https://www.ft.com/markets".into());
+        }
+        for frame in &mut recording.frames[2..] {
+            frame.page = Some("https://console.example.com/alerts".into());
+        }
+        let shown = select(&recording, &prints, 8);
+        assert_eq!(shown[0].frame, 0, "the first picture is shown to the model all the same");
+        let (apps, sites) = places_used(&recording, &shown);
+        assert_eq!(apps, ["Safari"]);
+        assert_eq!(sites, ["console.example.com"]);
+
+        // Clicked on, it is one.
+        let (mut recording, prints) = recording_of(&["Safari", "Safari"], vec![click(0.2), typed(1.5, 12)]);
+        recording.frames[0].page = Some("https://www.ft.com/markets".into());
+        recording.frames[1].page = Some("https://www.ft.com/markets".into());
+        let shown = select(&recording, &prints, 8);
+        assert!(places_used(&recording, &shown).1.contains(&"ft.com".to_string()), "{shown:?}");
+
+        // Without a list of what was done, every picture's place counts.
+        recording.has_events = false;
+        let shown = select(&recording, &prints, 8);
+        assert!(places_used(&recording, &shown).1.contains(&"ft.com".to_string()));
     }
 
     #[test]
