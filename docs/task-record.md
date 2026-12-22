@@ -124,7 +124,7 @@ An agent that starts a task through MCP gets the task's id back as `record`, and
 - **Export to OpenTelemetry.** The ids fit. Sending spans to a collector means sending what tasks did to another program, which should be a decision of yours and to a collector of yours; nothing does it today.
 - **Removing old records** by age, with an entry in the index that says so.
 - **An anchor outside the Mac**, as the approval log has in phone notifications.
-- **The record in the Mac app.** The app shows its own plain record of the last task (Show Last Task); the structured one is read with `clawdive record`.
+- **The record in the Mac app, beyond a first window.** The menu's Audit Trail… lists the recorded tasks, shows one task's events and runs both checks, with what `clawdive record` and `clawdive approval verify` print. It has no search, no filter by day or app, and no export.
 - **Pictures in the record.** Use `--trace-dir` for a run you want the screenshots of.
 
 None of this has run on a real Mac yet: the Keychain anchor in particular is tested with a stand-in.

@@ -4331,11 +4331,12 @@ fn a_task_leaves_a_record_of_every_call_action_and_result() {
         (Some("press cmd+return"), Some(false))
     );
     assert_eq!(events[9]["body"]["ok"], false);
-    // The end, with the summary and the count of calls.
+    // The end, with the summary and the count of calls. The send was
+    // declined and nothing followed, so the task is not listed as done.
     let end = &events[12]["body"];
     assert_eq!(
         (end["outcome"].as_str(), end["steps"].as_u64(), end["model_calls"].as_u64()),
-        (Some("done"), Some(3), Some(3))
+        (Some("not_achieved"), Some(3), Some(3))
     );
     assert_eq!(end["text"], "Not achieved: Wrote the mail; sending was declined.");
     // A step's events share a span, and the next step has another.

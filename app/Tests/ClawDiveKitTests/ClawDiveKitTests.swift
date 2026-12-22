@@ -1334,6 +1334,30 @@ final class InstalledAppsTests: XCTestCase {
     }
 }
 
+final class AuditTextTests: XCTestCase {
+    func testWhatTheChecksComeToIsSaidInASentence() {
+        let fine = EngineCLI.Output(status: 0, stdout: "20 tasks, 525 events\nthe record is as it was written\n", stderr: "/tmp/record\n")
+        let broken = EngineCLI.Output(status: 1, stdout: "CHANGED: entry 3\n", stderr: "error: the log was changed\n")
+        XCTAssertTrue(AuditText.verdict(record: fine, approvals: fine).intact)
+        XCTAssertFalse(AuditText.verdict(record: broken, approvals: fine).intact)
+        XCTAssertFalse(AuditText.verdict(record: fine, approvals: broken).intact)
+        XCTAssertTrue(AuditText.verdict(record: fine, approvals: broken).text.contains("approval log"))
+        XCTAssertTrue(AuditText.verdict(record: broken, approvals: broken).text.hasPrefix("Neither"))
+        // The file the engine names comes first, then what it printed.
+        XCTAssertEqual(AuditText.printed(fine), "/tmp/record\n\n20 tasks, 525 events\nthe record is as it was written")
+        XCTAssertEqual(AuditText.printed(EngineCLI.Output(status: 0, stdout: "", stderr: "")), "")
+    }
+
+    func testOnlyATasksIdIsPassedToTheEngine() {
+        for id in ["", "f8ab4ecb", "20261222T213624Z"] {
+            XCTAssertTrue(AuditText.isTaskID(id), id)
+        }
+        for other in ["--json", "a b", "../x", "f8ab;rm", String(repeating: "a", count: 65)] {
+            XCTAssertFalse(AuditText.isTaskID(other), other)
+        }
+    }
+}
+
 final class WindowOutlineTests: XCTestCase {
     func testAnElementIsWrittenForTheEngineAndAHiddenFieldsValueNeverIs() {
         let field = OutlineElement(

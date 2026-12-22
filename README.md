@@ -355,6 +355,7 @@ The log and the task records are readable by your account only. Screenshots are 
 - **`--trace-dir DIR` keeps each screenshot as it was prepared for the model**, black rectangles included, with a line per action. That is the way to look at exactly what a model was shown.
 - **`clawdive doctor` says which protections apply** on this Mac: whether the windows of private apps can be found, and whether text on the screen is read.
 - **Show Last Task** in the app's menu opens the record of the most recent task, step by step.
+- **Audit Trail…** in the app's menu lists the recorded tasks, shows everything one of them did, and checks that the record and the approval log are as they were written. No terminal is needed.
 
 ### Every privacy setting in one place
 

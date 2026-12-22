@@ -117,6 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onCheckForUpdates = { [weak self] in self?.checkForUpdates(byUser: true) }
         return model
     }()
+    private lazy var auditWindow = AuditWindowController(cli: { [weak self] in self?.engineCLI() })
     private var envFileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/clawdive/env")
     }
@@ -532,6 +533,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine?.terminate()
     }
 
+    /// Opens the window on the chained record of every task, with the
+    /// check that it and the approval log are as they were written.
+    @objc private func showAudit() {
+        auditWindow.show()
+    }
+
     /// Opens the record of the most recent task: its steps, what came of
     /// each, and how it ended.
     @objc private func showLastTask() {
@@ -719,6 +726,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let lastTask = NSMenuItem(title: "Show Last Task", action: #selector(showLastTask), keyEquivalent: "")
         lastTask.target = self
         menu.addItem(lastTask)
+        let audit = NSMenuItem(title: "Audit Trail…", action: #selector(showAudit), keyEquivalent: "")
+        audit.target = self
+        menu.addItem(audit)
         menu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self

@@ -30,6 +30,10 @@
 
 **Scripts go by your lists.** An AppleScript is held to the lists of apps and sites as an action by hand is. Within apps you listed for everything, with nothing that sends, deletes, pays or runs something else, it runs without a question; before, every script asked, even one that opened a page in a browser you had allowed for everything. For an app listed for looking only, or on no list, the question says so, and a blocked site in a script is refused. A script of several lines is shown in the prompt as it is written, not on one line with its line breaks spelt out. And a task that was refused by your lists is no longer sent back twice to try another way.
 
+**The audit trail in the app.** The menu has Audit Trail…: a window that lists the recorded tasks, shows everything one task did, and checks that the record of tasks and the approval log are as they were written. Until now that took a terminal.
+
+**A task that was not achieved is listed that way.** `clawdive record list`, and the list in the audit window, said "done" for a task that ended with "Not achieved". They say `not_achieved`.
+
 **A script that sends says so.** A prompt for a script that holds a word such as send, delete, pay, quit or submit ends with a line that names the word. In a test, a script that wrote and sent a mail was put to the user like any other script, and approved.
 
 **A browser listed for everything is used for everything.** In a browser you put on your list of apps for everything, a site that is on neither list of sites is no longer asked about: going to pages is what a browser is for. A site under "Never used" is refused there as anywhere, and the fetch and download tools ask about a new site as before. A browser that is used unasked only because apps on no list are does not count.

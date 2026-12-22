@@ -705,6 +705,11 @@ impl<'a> Agent<'a> {
     /// Ends the task's record with how the task ended.
     fn close_record(&mut self, outcome: &Outcome) {
         let (kind, steps, text) = match outcome {
+            // A task that ended by saying it did not do what was asked is
+            // not listed as done.
+            Outcome::Done { summary, steps } if summary.starts_with("Not achieved:") => {
+                ("not_achieved", *steps, summary.clone())
+            }
             Outcome::Done { summary, steps } => ("done", *steps, summary.clone()),
             Outcome::StepLimit { steps } => ("step_limit", *steps, String::new()),
             Outcome::Stopped { reason, steps } => ("stopped", *steps, reason.clone()),
