@@ -756,8 +756,17 @@ fn wire_keys(keys: &str) -> Result<Value> {
 }
 
 /// Serves a host until it closes its end. `input` is read on its own thread.
+///
+/// `reload` reads the configuration afresh, and is asked before every
+/// task: the lists of sites and apps, the private apps and the rest of
+/// what a task goes by are then the ones in the file now, not the ones
+/// from when the engine was started. A site blocked from a terminal while
+/// the app was running was otherwise not blocked until the app restarted.
+/// The model stays the one the engine was started with. `None` from
+/// `reload`, for a file that cannot be used, keeps the last good one.
 pub fn serve(
     config: &Config,
+    reload: &dyn Fn() -> Option<Config>,
     model: &dyn Model,
     options: RunOptions,
     lock: Option<std::path::PathBuf>,
@@ -765,6 +774,8 @@ pub fn serve(
     output: Box<dyn Write>,
 ) -> Result<()> {
     let host = Rc::new(RefCell::new(Host::new(input, output)));
+    // The settings read again for the latest task, once there are any.
+    let mut fresh: Option<Config> = None;
     host.borrow_mut().send(json!({
         "type": "ready",
         "protocol": PROTOCOL_VERSION,
@@ -811,6 +822,11 @@ pub fn serve(
                     continue;
                 }
                 host.borrow_mut().stop_requested = false;
+                // The settings as they are in the file now.
+                if let Some(now) = reload() {
+                    fresh = Some(now);
+                }
+                let config = fresh.as_ref().unwrap_or(config);
                 let mut desktop =
                     RemoteDesktop { host: host.clone(), typing: config.agent.typing, keep_out: Vec::new() };
                 let mut screen = RemoteUi { host: host.clone() };

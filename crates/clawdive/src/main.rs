@@ -971,7 +971,10 @@ fn command_engine(settings: &Settings, dry_run: bool, trace_dir: Option<PathBuf>
     let output = Box::new(std::io::stdout());
     // The host's screen is the user's, shared with tasks started elsewhere.
     let lock = if use_mock_desktop() { None } else { clawdive::desktop::lock::default_path() };
-    clawdive::engine::serve(&config, model.as_ref(), options, lock, input, output)?;
+    // Before each task the file is read again, so that a change to the
+    // lists made elsewhere holds from the next task on.
+    let reload = || settings.resolve().ok().filter(|config| config.validate().is_ok());
+    clawdive::engine::serve(&config, &reload, model.as_ref(), options, lock, input, output)?;
     Ok(ExitCode::SUCCESS)
 }
 

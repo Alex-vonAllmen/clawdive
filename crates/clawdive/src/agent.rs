@@ -409,8 +409,9 @@ struct ScriptPass {
     app: Option<OffApp>,
     /// A site it loads that is on neither of the user's lists.
     site: Option<String>,
-    /// Nothing is left to ask: it stays within apps the user listed for
-    /// everything and does nothing that is asked about there by hand.
+    /// Apart from `app` and `site`, nothing is left to ask: it names its
+    /// apps, each is on the user's list or asked about here, and it does
+    /// nothing that is asked about there by hand.
     free: bool,
 }
 
@@ -1531,13 +1532,19 @@ impl<'a> Agent<'a> {
                 Some(window) => is_browser(&window.app) || is_browser(&window.id),
                 None => self.desktop.frontmost().as_deref().is_some_and(is_browser),
             };
+            // A browser the user listed for everything is used for
+            // everything: a site on no list is not asked about in it.
+            let own_browser = in_browser
+                && front
+                    .as_ref()
+                    .is_some_and(|window| self.lists.listed_for_everything(&window.app, &window.id));
             // What takes the browser somewhere else is not an action on
             // the page it shows now.
             let mut leaving = matches!(action, Action::OpenApp { .. }) || leaves_the_page(action);
             if let Action::Type { text } = action {
                 if let Some(place) = sites::typed_place(text, in_browser) {
                     leaving = true;
-                    match self.lists.site(&place) {
+                    match self.site_in(&place, own_browser) {
                         Ruling::Free => {}
                         Ruling::Refuse(why) => return Err(why),
                         Ruling::Ask(site) => beyond.site = Some(site),
@@ -1553,7 +1560,7 @@ impl<'a> Agent<'a> {
             if !leaving && on_page {
                 let place = self.desktop.page_address().and_then(|address| sites::place(&address));
                 if let Some(place) = place {
-                    match self.lists.site(&place) {
+                    match self.site_in(&place, own_browser) {
                         Ruling::Free => {}
                         Ruling::Refuse(why) => {
                             return Err(format!(
@@ -1588,6 +1595,19 @@ impl<'a> Agent<'a> {
             if yes || reason == Reason::Site {
                 self.lists.answered_site(site, yes);
             }
+        }
+    }
+
+    /// What the lists say about a site that is used in a browser. In a
+    /// browser the user listed for everything, a site on neither list is
+    /// used without a question: "everything" in a browser includes going
+    /// to pages. A site on the list of those never used is refused there
+    /// like anywhere else, and so is any site when only listed ones may
+    /// be used.
+    fn site_in(&self, place: &sites::Place, own_browser: bool) -> Ruling<String> {
+        match self.lists.site(place) {
+            Ruling::Ask(_) if own_browser => Ruling::Free,
+            ruling => ruling,
         }
     }
 
@@ -1644,13 +1664,22 @@ impl<'a> Agent<'a> {
                     return Err(format!("Not run. {why}"));
                 }
                 Ruling::Ask(asked) => pass.app = pass.app.or(Some(asked)),
-                Ruling::Free => {}
+                // Used unasked only because apps on no list are: that
+                // is not the user's word about this app.
+                Ruling::Free => pass.free &= self.lists.listed_for_everything(app, &id),
             }
-            pass.free &= self.lists.listed_for_everything(app, &id);
+        }
+        // A script that works with nothing but browsers the user listed
+        // for everything loads its pages there.
+        let mut in_own_browsers = !reach.apps.is_empty();
+        for app in &reach.apps {
+            let id = self.desktop.app_id(app).unwrap_or_default();
+            in_own_browsers &=
+                (is_browser(app) || is_browser(&id)) && self.lists.listed_for_everything(app, &id);
         }
         for address in &reach.addresses {
             let Some(place) = sites::place(address) else { continue };
-            match self.lists.site(&place) {
+            match self.site_in(&place, in_own_browsers) {
                 Ruling::Refuse(why) => {
                     self.barred = true;
                     self.setback = true;
@@ -1682,12 +1711,10 @@ impl<'a> Agent<'a> {
                 }
             }
         }
-        pass.free = pass.free
-            && pass.app.is_none()
-            && pass.site.is_none()
-            && reach.unnamed.is_none()
-            && !reach.front
-            && !crate::scripts::is_consequential(script);
+        // What is left to ask about an app or a site is asked under that
+        // name, by the gate. `free` says that nothing else is.
+        pass.free =
+            pass.free && reach.unnamed.is_none() && !reach.front && !crate::scripts::is_consequential(script);
         Ok(pass)
     }
 

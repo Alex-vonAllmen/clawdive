@@ -1003,6 +1003,34 @@ fn engine_reads_bundle_identifiers_from_the_host_and_asks_which_app_a_name_stand
 }
 
 #[test]
+fn engine_goes_by_the_lists_as_they_are_when_a_task_starts() {
+    // The engine keeps running while the user changes a list from a
+    // terminal. The next task goes by the changed list.
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    let lists = |never: &str| {
+        format!("[sites]\nunlisted = \"allow\"\n\n[apps]\nunlisted = \"allow\"\nnever = [{never}]\n")
+    };
+    std::fs::write(&config, lists("")).unwrap();
+    let (address, _seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "open_app", "app": "Messages"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Opened."}]))),
+        (200, openai_batch(json!([{"action": "open_app", "app": "Messages"}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Could not."}]))),
+    ]);
+    let mut host =
+        EngineHost::start(&["--base-url", &address, "--model", "fake", "--config", config.to_str().unwrap()]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.run("open it", cooperative(true));
+    assert_eq!(host.of_type("perform").len(), 1);
+
+    std::fs::write(&config, lists("\"Messages\"")).unwrap();
+    let finished = host.run("open it", cooperative(true));
+    assert_eq!(host.of_type("perform").len(), 1, "the app on the list of those never used was opened");
+    assert!(finished["text"].as_str().unwrap().starts_with("Not achieved:"), "{finished}");
+}
+
+#[test]
 fn engine_asks_the_host_what_a_click_lands_on_if_the_host_can_say() {
     let script = || {
         serve(vec![

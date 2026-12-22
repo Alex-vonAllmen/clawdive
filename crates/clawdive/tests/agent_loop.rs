@@ -4694,7 +4694,9 @@ fn a_script_is_held_to_the_lists_of_apps_and_sites() {
     run_commands(&config, &commander, &mut ui, &mut tools);
 
     let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
-    assert_eq!(reasons.len(), 2, "{:?}", ui.prompts);
+    // The first is asked about as a command, for what it does. The second
+    // is asked about for the app, and the question gives that as its reason.
+    assert_eq!(reasons, vec![Reason::Command, Reason::App], "{:?}", ui.prompts);
     assert!(ui.prompts[0].contains("do JavaScript"), "{:?}", ui.prompts);
     // Shown as written, with its line breaks, and with what the list says.
     assert!(
@@ -4777,4 +4779,85 @@ fn a_task_that_ends_after_a_no_was_not_achieved() {
         Outcome::Done { summary, .. } => assert_eq!(summary, "Left as a draft."),
         other => panic!("expected an end, got {other:?}"),
     }
+}
+
+#[test]
+fn a_browser_listed_for_everything_is_used_for_everything() {
+    // Safari is on the list for everything, and the site is on no list.
+    let mut config = asking();
+    config.apps.full = vec!["Safari".into()];
+    config.sites.block = vec!["blocked.example".into()];
+    let open = |site: &str| {
+        format!("tell application \"Safari\" to activate\ntell application \"Safari\" to open location \"https://{site}\"")
+    };
+    let mut tools = ToolBox::default()
+        .with_builtins(&BuiltinsConfig { applescript_anywhere: true, ..BuiltinsConfig::default() });
+
+    // By script: nothing is asked, and a blocked site is still refused.
+    let commander = ScriptedModel::new(vec![
+        call(run_command(&["applescript", &open("example.com")])),
+        call(run_command(&["applescript", &open("blocked.example")])),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut ui = ScriptedUi::default();
+    run_commands(&config, &commander, &mut ui, &mut tools);
+    assert!(ui.confirmations.is_empty(), "{:?}", ui.prompts);
+    assert!(result_text(&commander, 2).contains("blocked.example is on the user's list of blocked sites"));
+
+    // By hand, in Safari's window: the same.
+    let safari = || {
+        let mut desktop = MockDesktop::new();
+        desktop.windows = Some(vec![app_window("Safari", 0, 0, 1512, 982)]);
+        desktop
+    };
+    let model = ScriptedModel::new(vec![
+        call(
+            json!({"actions": [{"action": "key", "keys": "cmd+t"}, {"action": "type", "text": "example.com\n"}]}),
+        ),
+        call(json!({"action": "type", "text": "https://blocked.example/\n"})),
+        done(),
+    ]);
+    let mut desktop = safari();
+    let mut ui = ScriptedUi::default();
+    run(&config, &model, &mut desktop, &mut ui, RunOptions::default());
+    assert!(ui.confirmations.is_empty(), "{:?}", ui.prompts);
+    assert_eq!(desktop.performed().len(), 2);
+    assert!(told(&model, 2).contains("blocked.example is on the user's list of blocked sites"));
+
+    // A browser that is merely not asked about is not one the user listed:
+    // there the site is asked about as before.
+    let mut loose = asking();
+    loose.apps.unlisted = Unlisted::Allow;
+    let model = ScriptedModel::new(vec![
+        call(
+            json!({"actions": [{"action": "key", "keys": "cmd+t"}, {"action": "type", "text": "example.com\n"}]}),
+        ),
+        done(),
+    ]);
+    let mut desktop = safari();
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&loose, &model, &mut desktop, &mut ui, RunOptions::default());
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::Site], "{:?}", ui.prompts);
+
+    // In an app that is no browser, a script's site is asked about, and
+    // the question gives the site as its reason.
+    let mut config = asking();
+    config.apps.full = vec!["Finder".into()];
+    let commander = ScriptedModel::new(vec![
+        call(run_command(&[
+            "applescript",
+            "tell application \"Finder\" to open location \"https://example.com\"",
+        ])),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    run_commands(&config, &commander, &mut ui, &mut tools);
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::Site], "{:?}", ui.prompts);
+    assert!(
+        ui.prompts[0].ends_with("at example.com, which is not on your list of sites"),
+        "{:?}",
+        ui.prompts
+    );
 }
