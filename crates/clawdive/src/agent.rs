@@ -227,6 +227,10 @@ pub struct Agent<'a> {
     /// has been done since. A task that ends in that state was not
     /// achieved, whatever its model calls it.
     setback: bool,
+    /// The user was asked a question in this task and answered or passed.
+    /// A task that then says it could not be done is not sent back: the
+    /// user has had their say.
+    consulted: bool,
     /// The agent has opened a browser tab or window of its own in this task.
     own_tab: bool,
     /// The model has been told once not to load a page into a tab the user
@@ -389,6 +393,13 @@ struct Beyond {
     site: Option<String>,
     /// An app, and a use of it that its place on the list does not cover.
     app: Option<OffApp>,
+}
+
+/// A summary marked as that of a task that was not achieved, once.
+fn not_achieved(summary: &str) -> String {
+    let summary = summary.trim();
+    let rest = summary.strip_prefix("Not achieved").map(|rest| rest.trim_start_matches([':', '.', ' ']));
+    format!("Not achieved: {}", rest.unwrap_or(summary))
 }
 
 /// What a script, read before it runs, leaves to ask the user about.
@@ -590,6 +601,7 @@ impl<'a> Agent<'a> {
             told_no_apps: false,
             barred: false,
             setback: false,
+            consulted: false,
             own_tab: false,
             told_tab: false,
             check,
@@ -2468,7 +2480,7 @@ impl<'a> Agent<'a> {
                     // be trying the same another way.
                     Action::Done { summary, .. } if self.setback => {
                         return Stage::Finished(Outcome::Done {
-                            summary: format!("Not achieved: {}", summary.trim()),
+                            summary: not_achieved(summary),
                             steps: number,
                         });
                     }
@@ -2528,6 +2540,7 @@ impl<'a> Agent<'a> {
                     Action::Ask { question } => {
                         let asked = Instant::now();
                         let answer = self.ui.ask(question).filter(|answer| !answer.trim().is_empty());
+                        self.consulted = true;
                         self.timings.user += asked.elapsed();
                         results.push(ActionResult::ok(match answer {
                             Some(answer) => format!("The user answered: {answer}"),
@@ -2593,6 +2606,8 @@ impl<'a> Agent<'a> {
                             None | Some(Ruling::Free) => {}
                             Some(Ruling::Ask(site)) => beyond.site = Some(site),
                             Some(Ruling::Refuse(why)) => {
+                                self.barred = true;
+                                self.setback = true;
                                 self.ui.report(&Report::Result {
                                     ok: false,
                                     text: "not done: your list of sites does not allow it".into(),
@@ -3105,11 +3120,13 @@ impl<'a> Agent<'a> {
                                 }
                             }
                         }
-                        if early_ends >= MAX_EARLY_ENDS || left < 3 || self.barred || self.setback {
-                            return Outcome::Done {
-                                summary: format!("Not achieved: {}", summary.trim()),
-                                steps: number,
-                            };
+                        if early_ends >= MAX_EARLY_ENDS
+                            || left < 3
+                            || self.barred
+                            || self.setback
+                            || self.consulted
+                        {
+                            return Outcome::Done { summary: not_achieved(summary), steps: number };
                         }
                         early_ends += 1;
                         self.trace(&format!("{number}\tnot achieved, sent back: {}", summary.trim()));
@@ -3127,6 +3144,7 @@ impl<'a> Agent<'a> {
                         let front = self.desktop.frontmost();
                         let asked = Instant::now();
                         let answer = self.ui.ask(question).filter(|answer| !answer.trim().is_empty());
+                        self.consulted = true;
                         self.timings.user += asked.elapsed();
                         if let Some(id) = front {
                             self.desktop.activate(&id);

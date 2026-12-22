@@ -259,12 +259,27 @@ impl Action {
     pub fn describe_for_approval(&self, max_chars: usize) -> String {
         match self {
             Action::Type { text } => {
-                let total = text.chars().count();
+                // One line break at the end is the Return key. It is said
+                // in words: spelt out as two characters after the text, it
+                // is not read as "and then it is submitted".
+                let line = text
+                    .strip_suffix("\r\n")
+                    .or_else(|| text.strip_suffix('\n'))
+                    .or_else(|| text.strip_suffix('\r'))
+                    .filter(|line| !line.contains(['\n', '\r']));
+                let (body, then) = match line {
+                    Some(line) => (line, ", then press Return"),
+                    None => (text.as_str(), ""),
+                };
+                let total = body.chars().count();
                 if total <= max_chars {
-                    return format!("type {text:?}");
+                    return format!("type {body:?}{then}");
                 }
-                let shown: String = text.chars().take(max_chars).collect();
-                format!("type {shown:?} and {} more characters that are NOT shown here", total - max_chars)
+                let shown: String = body.chars().take(max_chars).collect();
+                format!(
+                    "type {shown:?} and {} more characters that are NOT shown here{then}",
+                    total - max_chars
+                )
             }
             Action::Run { program, args } => {
                 // A script of several lines is shown as it is written. On
@@ -918,19 +933,21 @@ mod tests {
         let action = Action::Type { text: url.clone() };
         // A progress line is cut short.
         assert!(action.describe().chars().count() < 140);
-        // A prompt is not, and the line break at the end stays visible.
+        // A prompt is not, and the line break at the end is said in words.
+        let body = url.trim_end_matches('\n');
         let shown = action.describe_for_approval(2000);
-        assert_eq!(shown, format!("type {url:?}"));
-        assert!(shown.ends_with("\\n\""));
+        assert_eq!(shown, format!("type {body:?}, then press Return"));
         // Beyond the limit it says how much is missing, rather than trailing off.
         let cut = action.describe_for_approval(100);
         assert!(cut.ends_with(&format!(
-            "and {} more characters that are NOT shown here",
-            url.chars().count() - 100
+            "and {} more characters that are NOT shown here, then press Return",
+            body.chars().count() - 100
         )));
-        // Other actions read as they always do.
-        let key = Action::Key { keys: "cmd+return".into() };
-        assert_eq!(key.describe_for_approval(2000), key.describe());
+        // Text of several lines is shown as it is: no one key ends it.
+        let lines = Action::Type { text: "one\ntwo\n".into() };
+        assert_eq!(lines.describe_for_approval(2000), "type \"one\\ntwo\\n\"");
+        let plain = Action::Type { text: "hello".into() };
+        assert_eq!(plain.describe_for_approval(2000), "type \"hello\"");
     }
 
     #[test]
