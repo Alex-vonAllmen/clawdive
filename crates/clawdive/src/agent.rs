@@ -1557,6 +1557,67 @@ impl<'a> Agent<'a> {
         }
     }
 
+    /// The names of the apps the user keeps private: the entries that are
+    /// names, and the names of private apps that have a window on the
+    /// screen now, which covers those listed by identifier.
+    fn private_names(&mut self) -> Vec<String> {
+        let mut names: Vec<String> = self.guard.private_apps().to_vec();
+        for window in self.desktop.windows().unwrap_or_default() {
+            if self.guard.is_private(&window.app, &window.id) && !names.contains(&window.app) {
+                names.push(window.app);
+            }
+        }
+        names
+    }
+
+    /// Why a script is not run, in words for the model: it names an app
+    /// the user keeps private or never has used, or, while any app is
+    /// private, it looks at apps it does not name. `None` if it may be
+    /// put to the gate. See [`crate::scripts`].
+    fn script_objection(&mut self, args: &[String]) -> Option<String> {
+        let (jxa, script) = match args {
+            [script] => (false, script),
+            [flag, script] if flag == "--jxa" => (true, script),
+            _ => return None,
+        };
+        let private = self.guard.wants_windows();
+        let reach = crate::scripts::reach(script, jxa);
+        for app in &reach.apps {
+            let id = self.desktop.app_id(app).unwrap_or_default();
+            if self.guard.is_private(app, &id) {
+                return Some(format!(
+                    "Not run: {app} is one of the apps the user keeps private. ClawDive does not script it \
+                     or read anything from it. Finish what can be done without it, or tell the user."
+                ));
+            }
+            if let Ruling::Refuse(why) = self.lists.app(app, &id, Right::Full) {
+                return Some(format!("Not run. {why}"));
+            }
+        }
+        if !private {
+            return None;
+        }
+        if let Some(why) = reach.unnamed {
+            return Some(format!(
+                "Not run: {why}, so it could read from an app the user keeps private. To see what is on \
+                 the screen, send \"use_screen\": the screen is then shown to you with those apps left out. \
+                 To work with one app, name it in the script, as in tell application \"Safari\" or tell \
+                 process \"Safari\"."
+            ));
+        }
+        if reach.front {
+            if let Some((app, id)) = self.front_app() {
+                if self.guard.is_private(&app, &id) {
+                    return Some(format!(
+                        "Not run: the script sends keys to the app in front, which is {app}, an app the \
+                         user keeps private."
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     /// Why typed text is held back because it would load an address into a
     /// browser tab the user had open, in words for the model. `None` if it
     /// may go ahead.
@@ -2427,6 +2488,26 @@ impl<'a> Agent<'a> {
                             stopped = Some("an earlier action in this call failed");
                             break;
                         }
+                        // A script is read before it is put to anyone:
+                        // one that reaches into an app the user keeps
+                        // private or never has used, or that looks at apps
+                        // it does not name, is not run.
+                        let scripted = program == "applescript"
+                            && runner.tools().iter().any(|tool| {
+                                tool.name == "applescript"
+                                    && matches!(tool.builtin, Some(crate::commands::Builtin::AppleScript))
+                            });
+                        if let Some(objection) = scripted.then(|| self.script_objection(args)).flatten() {
+                            self.ui.report(&Report::Result {
+                                ok: false,
+                                text: "not run: the script reaches where it may not".into(),
+                            });
+                            self.trace(&format!("{number}\tscript refused: {objection}"));
+                            tried.push(format!("{}: refused before it ran", step.action.describe()));
+                            results.push(ActionResult::failed(objection));
+                            stopped = Some("an earlier action in this call failed");
+                            break;
+                        }
                         // A tool that loads a web address is held to the
                         // user's list of sites: a blocked site is refused
                         // unasked, one on neither list is put to the user.
@@ -2531,6 +2612,20 @@ impl<'a> Agent<'a> {
                                         )));
                                     }
                                     let mut text = cleaned.text;
+                                    // What a script printed about an app
+                                    // the user keeps private stays too.
+                                    if program == "applescript" && self.guard.wants_windows() {
+                                        let names = self.private_names();
+                                        let (rest, lines) =
+                                            crate::scripts::without_lines_about(&text, &names);
+                                        if lines > 0 {
+                                            self.ui.report(&Report::Info(format!(
+                                                "kept on this Mac: {lines} line(s) the script printed about \
+                                                 apps you keep private"
+                                            )));
+                                            text = rest;
+                                        }
+                                    }
                                     // And a model on this machine reads
                                     // it, where the user has one for
                                     // that. A public web page is not

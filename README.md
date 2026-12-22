@@ -184,6 +184,7 @@ private_apps = ["1Password", "Passwords", "Signal", "com.apple.MobileSMS"]
 - **Their windows are not in the screenshot.** The Mac app leaves them out of the capture itself, so their pixels never exist in the image. From the terminal they are blacked out before the picture is sent.
 - **They are not in the outline**, and not in the pictures of a recording.
 - **ClawDive does nothing in such an app.** It does not click into its windows, does not type while it is in front, and does not open it.
+- **A script does not get around this.** An AppleScript is read before it runs. One that names a private app is not run. Neither is one that looks at apps it does not name, such as every process, every window or whichever app is in front: through System Events such a script reads the window titles of all apps. This reads the script's text, so it catches the direct ways and not every way; the script is still shown to you in full and always asked about.
 - **You are told.** The model learns that the black rectangle is an app you keep private, and you see a line saying what was kept back.
 - **No list of windows, no screenshot.** If ClawDive cannot find out where the windows are, it sends nothing and the task stops with a message saying so. `clawdive doctor` checks this.
 

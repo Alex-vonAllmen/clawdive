@@ -51,6 +51,7 @@ pub mod record;
 pub mod saved;
 pub mod schedule;
 pub mod screenguard;
+pub mod scripts;
 pub mod secrets;
 pub mod service;
 pub mod settings;

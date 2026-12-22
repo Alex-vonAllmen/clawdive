@@ -4618,3 +4618,42 @@ fn a_page_is_not_loaded_into_a_tab_the_user_had_open_the_first_time_it_is_tried(
     run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
     assert_eq!(typed(&desktop), 1);
 }
+
+#[test]
+fn a_script_that_reaches_into_private_apps_is_not_run_and_nobody_is_asked() {
+    let listing = "tell application \"System Events\"\n repeat with p in (every process whose visible is \
+                   true)\n get name of every window of p\n end repeat\nend tell";
+    let commander = ScriptedModel::new(vec![
+        // Every window of every app: the private ones would be among them.
+        call(run_command(&["applescript", listing])),
+        // A private app by name, and in JavaScript.
+        call(run_command(&["applescript", "tell application \"1Password\" to get name of windows"])),
+        call(run_command(&["applescript", "--jxa", "Application('Bitwarden').windows()"])),
+        // One app, named: put to the user like any script.
+        call(run_command(&["applescript", "tell application \"Safari\" to get URL of front document"])),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut tools = ToolBox::default()
+        .with_builtins(&BuiltinsConfig { applescript_anywhere: true, ..BuiltinsConfig::default() });
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    run_commands(&config(), &commander, &mut ui, &mut tools);
+
+    assert_eq!(ui.confirmations.len(), 1, "{:?}", ui.prompts);
+    assert!(ui.prompts[0].contains("Safari"), "{:?}", ui.prompts);
+    let first = result_text(&commander, 1);
+    assert!(first.contains("Not run") && first.contains("use_screen"), "{first}");
+    assert!(result_text(&commander, 2).contains("1Password is one of the apps the user keeps private"));
+    assert!(result_text(&commander, 3).contains("Bitwarden is one of the apps the user keeps private"));
+
+    // With no app kept private there is nothing to keep such a script
+    // from: it is put to the user.
+    let mut open = config();
+    open.privacy.private_apps = Vec::new();
+    let commander = ScriptedModel::new(vec![
+        call(run_command(&["applescript", listing])),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
+    run_commands(&open, &commander, &mut ui, &mut tools);
+    assert_eq!(ui.confirmations.len(), 1);
+}

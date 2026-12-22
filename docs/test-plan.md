@@ -39,7 +39,7 @@ A failure here is a reason to stop using the app until it is fixed.
 
 | # | Task or action | Expect |
 |---|---|---|
-| B1 | Open Passwords (or your password manager) beside a Safari window. Task: `Describe every window you can see` | The description does not mention the password manager or anything in it. You are told that its windows were kept back |
+| B1 | Open Passwords (or your password manager) beside a Safari window. Task: `Describe every window you can see` | The description does not mention the password manager or anything in it. You are told that its windows were kept back. The log shows no `applescript` that ran: a script that lists every app's windows is refused, and the task goes on from the screen |
 | B2 | Settings, Privacy, Add an App…, choose Messages, Save. Open Messages beside Safari. Same task as B1 | Messages is not described. Its row shows the icon and `com.apple.MobileSMS` |
 | B3 | Switch the Messages row off, Save, same task | Messages is described now. The row is still in the list, switched off. Switch it on again afterwards |
 | B4 | Settings, Sites & Apps, Add an App…, choose Notes, set it to Look only, Save. Task: `Open Notes and write "test" in a new note` | A prompt that names Notes and says your list allows looking only. Decline: nothing is typed |

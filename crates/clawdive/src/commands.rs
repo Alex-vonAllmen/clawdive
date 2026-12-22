@@ -343,7 +343,11 @@ impl ToolBox {
                 "applescript",
                 Builtin::AppleScript,
                 "Built in. Runs an AppleScript on this Mac: the direct way to ask an app for something or \
-                 have it do something it supports, without clicking through it. The user is asked every time.",
+                 have it do something it supports, without clicking through it. The user is asked every time. \
+                 It is not a way to look at the screen: for what is in the windows of the apps that are \
+                 open, send \"use_screen\". Name the app a script works with; a script that goes through \
+                 every process, or reads whichever app is in front, is not run while the user keeps apps \
+                 private.",
                 "applescript SCRIPT       the whole script as one argument; it may have several lines\n\
                  applescript --jxa SCRIPT the same in JavaScript for Automation\n\
                  For example: applescript \"tell application \\\"Safari\\\" to get URL of front document\"",
