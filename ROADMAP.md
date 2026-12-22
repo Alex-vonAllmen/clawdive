@@ -16,7 +16,7 @@ A desktop agent for macOS that feels immediate and works with any model. It cove
 - **Cost in view.** Every task shows what it used and what it cost.
 - **Private by default.** Nothing sensitive on the screen, such as a password, an API key or a private chat, leaves the Mac for a hosted model. A check that runs on the Mac decides before each screenshot is sent.
 - **Approval from anywhere.** When an action needs a yes, the question reaches the user wherever they are, not only on the Mac's screen: the Mac may have no screen, or the user may be away from it.
-- **Any channel in.** The command line, the Mac app, and other agents through MCP, with approvals on the screen, the phone or, where the user allows it, through the agent that asked.
+- **Any channel in.** The command line, the Mac app, and other agents through MCP, with approvals on the screen, the phone or, where the user allows it, through the agent that asked. Built since: the app can be the MCP server itself (`[mcp] in_app`), so that an agent's task runs through the app, on its permissions and in view. Not yet run on a real Mac.
 
 ## Where it stands
 
@@ -33,6 +33,7 @@ What has been confirmed, and how:
 | Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
 | Other models | Fifteen open-weights models tried through ClawDive for clicking, commands and a planted instruction; see [docs/open-weights-models.md](docs/open-weights-models.md) |
+| Not yet on a real Mac, from the night of 22 December 2026 | The audit window in the app (Audit Trail…), and the app serving other agents itself (`[mcp] in_app`): the engine's side is tested against a stand-in for the app, the app's side compiles in CI |
 | Not yet on a real Mac | Everything built on the night of 20 December 2026: the built-in tools `fetch`, `download` and `applescript`, waits that end early, the check before a click, `clawdive calibrate` |
 | Everything else | About 360 tests on Linux and macOS in CI |
 
@@ -474,7 +475,7 @@ Where it meets what exists: ClawDive now refuses to type into password fields, b
 
 ### Latency, beyond the three items above
 
-- Replies are not streamed. Acting on a tool call as soon as it arrives would hide part of the model's time.
+- **Acting on a reply while it is still arriving: measured, not built, and a decision to take.** A reply with several actions arrives one action at a time. Measured on 23 December 2026 through OpenRouter, on a screenshot and a five-action reply, three runs each: with Claude Opus 5.5 the first action was complete 0.9 s before the reply ended (first action at 1.8 to 2.1 s, end at 2.6 to 3.0 s), with Claude Haiku 5.5 0.3 s before. Running each action as it arrives would hide up to that much per model call, and nothing for a reply with a single action. What speaks against it: a reply can end in a refusal by the provider's safety check, or be cut off at its length limit, after its first actions have arrived, and Anthropic's guidance is to run none of a turn's tool calls then. With the fallback that ClawDive asks for, the refused part is thrown away and another model answers instead: the actions already run would be ones no reply in the conversation contains. ClawDive's own gate would still have judged each action, so the exposure is small, but it is a rule broken for under a second. Options: leave it; build it as a setting that is off by default; or build it for models without such a check only. Everything the agent does with a reply is otherwise prefix-safe (the batch rules decide on each action from those before it), so the work is in the loop and the two model adapters, not in the rules.
 - Every screenshot still in the conversation is uploaded again on each step (1.1 MB by step ten in the measured run). A persistent session, or the provider's own conversation storage where it exists, would avoid that.
 - Faster models and lower reasoning effort are available now through configuration but have not been compared on real tasks. On a synthetic test, Claude Haiku 5.5 replied in about 1.5 s at roughly a thirtieth of the cost per step of Opus 5.5. Its accuracy on real screens is unmeasured.
 
@@ -486,7 +487,7 @@ A first version exists (see the decision below) with the shortcut and the text w
 - A settings window and a menu-bar icon exist, and have not been seen on a Mac: they compile and their logic is unit-tested, but layout, wording and behaviour are untried. The window asks the engine for the settings and hands changes back to it, so it never parses the config file itself.
 - The shortcut is set by clicking it and pressing the keys, and shown the way a Mac writes it (⌃⌥C). Any key that produces a character on the keyboard in use can be recorded, punctuation included, as can the named keys (Space, Return, arrows, function keys and the like).
 - An API key entered in the window goes into a plain file readable only by the user, as before. The Keychain is the right place.
-- The window covers the settings most people change. The rest (screenshot size, step limit, MCP, extra request headers) is in the config file only.
+- The window covers the settings most people change, since 22 December 2026 with a switch for serving other agents from the app. The rest (screenshot size, the MCP server's address and whether an agent may answer prompts, extra request headers, the model that finds positions) is in the config file only.
 - API keys are read from a plain file, `~/.config/clawdive/env`. They belong in the Keychain.
 - The app is signed ad hoc, so macOS asks for its permissions again after every rebuild. A stable signing identity and a notarised release would fix that.
 - There is no settings window; configuration is the same file the command line uses.
