@@ -114,6 +114,39 @@ fn rules() -> Vec<Rule> {
         ),
         rule("one-time code", r"(?i)\b(?:otp|passcode)\b[^\n\d]{0,20}\b(\d{4,8})\b", 1, always),
         rule("one-time code", r"(?i)\b(\d{4,8})\s+is\s+your\b[^\n]{0,30}\bcode\b", 1, always),
+        // The same in German, French and Italian. On the first run on a
+        // Mac set to German, codes in message previews were not caught.
+        rule(
+            "one-time code",
+            r"(?i)\b(?:best[aä]tigungs|sicherheits|verifizierungs|verifikations|anmelde|login|einmal|zugangs|aktivierungs|freischalt|authentifizierungs|sms)-?(?:code|pin|kennwort|passwort)\b[^\n\d]{0,30}\b(\d{4,8})\b",
+            1,
+            always,
+        ),
+        rule("one-time code", r"(?i)\b(?:m?tan|einmalkennwort)\b[^\n\d]{0,20}\b(\d{4,8})\b", 1, always),
+        rule(
+            "one-time code",
+            r"(?i)\b(?:ihr|dein|votre|ton|il\s+tuo|il\s+suo)\s+(?:code|codice)\b[^\n\d]{0,30}\b(\d{4,8})\b",
+            1,
+            always,
+        ),
+        rule(
+            "one-time code",
+            r"(?i)\b(\d{4,8})\s+(?:ist|lautet|est|è)\s+(?:ihr|dein|votre|ton|il\s+tuo|il\s+suo)\b[^\n]{0,30}\b(?:code|codice)\b",
+            1,
+            always,
+        ),
+        rule(
+            "one-time code",
+            r"(?i)\bcode\s+d[e']\s*(?:v[ée]rification|s[ée]curit[ée]|confirmation|connexion|validation|authentification)\b[^\n\d]{0,30}\b(\d{4,8})\b",
+            1,
+            always,
+        ),
+        rule(
+            "one-time code",
+            r"(?i)\bcodice\s+(?:di\s+)?(?:verifica|sicurezza|conferma|accesso|autenticazione)\b[^\n\d]{0,30}\b(\d{4,8})\b",
+            1,
+            always,
+        ),
         rule("card number", r"\b\d(?:[ -]?\d){12,18}\b", 0, luhn),
     ]
 }
@@ -404,6 +437,28 @@ mod tests {
             "[withheld: one-time code] is your Acme login code"
         );
         assert_eq!(redact("OTP: 9921"), "OTP: [withheld: one-time code]");
+        // As messages in German, French and Italian word them.
+        for (text, kept) in [
+            ("Ihr Bestätigungscode lautet 482913.", "Ihr Bestätigungscode lautet [withheld: one-time code]."),
+            ("Sicherheitscode: 4829", "Sicherheitscode: [withheld: one-time code]"),
+            (
+                "Ihr Code: 482913. Gültig für 10 Minuten.",
+                "Ihr Code: [withheld: one-time code]. Gültig für 10 Minuten.",
+            ),
+            ("482913 ist Ihr Saxo-Code", "[withheld: one-time code] ist Ihr Saxo-Code"),
+            ("Ihre mTAN lautet 482913", "Ihre mTAN lautet [withheld: one-time code]"),
+            (
+                "Votre code de vérification est 482913",
+                "Votre code de vérification est [withheld: one-time code]",
+            ),
+            ("Il tuo codice di verifica è 482913", "Il tuo codice di verifica è [withheld: one-time code]"),
+        ] {
+            assert_eq!(redact(text), kept);
+        }
+        // A number that is no code stays: an order, a year, a count.
+        for plain in ["Ihre Bestellung 482913 ist unterwegs", "Bis 2026 gültig", "Code Review um 1430 Uhr"] {
+            assert_eq!(redact(plain), plain);
+        }
         assert_eq!(redact("Paid with 4111 1111 1111 1111 today"), "Paid with [withheld: card number] today");
         assert_eq!(redact("card 5500-0000-0000-0004"), "card [withheld: card number]");
         // Sixteen digits that are not a card number stay.
