@@ -229,7 +229,7 @@ The engine uses the answer for one thing: a click on a button, link or menu item
 
 ### `focus` (optional)
 
-Sent before text is typed, to a host whose `hello` lists `focus`. Asks whether the keyboard's focus is in a password field.
+Sent before text is typed and before Return or Space is pressed, to a host whose `hello` lists `focus`. Asks whether the keyboard's focus is in a password field, and what the keyboard would press.
 
 ```json
 {"type": "focus", "id": 8}
@@ -240,6 +240,14 @@ Reply:
 ```json
 {"type": "reply", "id": 8, "ok": true, "secure": true, "role": "AXTextField"}
 ```
+
+A host may add what the keyboard would press, each with `role` and `label` as in `inspect`:
+
+```json
+{"type": "reply", "id": 8, "ok": true, "secure": false, "role": "AXTextField", "focused": {"role": "AXTextField", "label": "Name"}, "default_button": {"role": "AXButton", "label": "Delete"}}
+```
+
+`focused` is the element that has the focus, `default_button` the default button of its window, which Return presses wherever the focus is. The request is also sent before a press of Return or Space by itself. If either is a button or link whose label says that it sends, pays, deletes or publishes, the user is asked first, as for a click on it. A host that sends neither field is taken to know nothing, and the key is pressed.
 
 `secure` is `true` for a field that hides what is typed into it. `role` is for the record only. Reply `{"ok": false}` when the focused element cannot be read; the text is then typed, as it was before this check existed. With `secure` the engine sends no `perform` for the text and tells the model to ask the user to fill the field in.
 

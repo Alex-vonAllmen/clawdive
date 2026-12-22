@@ -11,8 +11,8 @@ use crate::batch::{plan, Held, Kind, MAX_BATCH};
 use crate::budget::Budget;
 use crate::geometry::{in_stop_corner, map_point, CoordSpace, Size};
 use crate::policy::{
-    authorize_in, command_risk, credential_risk, decide, listed_risk, Authorization, ConfirmMode, Decision,
-    Facts, Reason, Risk,
+    authorize_in, command_risk, credential_risk, decide, key_risk, listed_risk, Authorization, ConfirmMode,
+    Decision, Facts, Reason, Risk,
 };
 
 fn any_mode() -> ConfirmMode {
@@ -165,6 +165,36 @@ fn check_token(action: Action) {
     match result {
         Authorization::Approved(_) => assert!(!must_ask || reply),
         Authorization::Declined(_) => assert!(must_ask && !reply),
+    }
+}
+
+/// The rule for a key that presses a control, for every mode, every risk
+/// the key press has by itself, and every answer.
+///
+/// A press of Return or Space that the desktop says lands on a control
+/// which sends, pays, deletes or publishes is asked about unless
+/// confirmation is off. It runs after a yes and never after a no. And the
+/// fact only ever adds a question: a key press that would be asked about
+/// anyway still is, with the reason it had.
+#[kani::proof]
+fn a_key_that_presses_a_consequential_control_is_asked_about() {
+    let mode = any_mode();
+    let before = any_risk();
+    let on_control: bool = kani::any();
+    let risk = key_risk(before, on_control);
+
+    if on_control {
+        assert!(matches!(risk, Risk::Consequential(_)));
+        if mode != ConfirmMode::Never {
+            assert!(matches!(decide(mode, risk, true, None), Decision::Ask(_)));
+            assert!(decide(mode, risk, true, Some(true)) == Decision::Execute);
+            assert!(decide(mode, risk, true, Some(false)) == Decision::Decline);
+        }
+    } else {
+        assert!(risk == before);
+    }
+    if let Risk::Consequential(_) = before {
+        assert!(risk == before);
     }
 }
 

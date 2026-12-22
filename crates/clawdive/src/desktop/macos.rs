@@ -101,6 +101,14 @@ fn ax_text(element: &CFType, name: &'static str) -> Option<String> {
 /// accessibility interface describes the focused element. `None` when
 /// nothing answers.
 fn ax_password_field_focused() -> Option<bool> {
+    let focused = ax_focused()?;
+    let role = ax_text(&focused, "AXRole")?;
+    let subrole = ax_text(&focused, "AXSubrole").unwrap_or_default();
+    Some(role == "AXSecureTextField" || subrole == "AXSecureTextField")
+}
+
+/// The element that has the keyboard's focus, anywhere on the screen.
+fn ax_focused() -> Option<CFType> {
     // SAFETY: no arguments; the result is checked before use and owned.
     let system = unsafe { AXUIElementCreateSystemWide() };
     if system.is_null() {
@@ -110,10 +118,17 @@ fn ax_password_field_focused() -> Option<bool> {
     let system = unsafe { CFType::wrap_under_create_rule(system) };
     // SAFETY: `system` is a live accessibility element.
     unsafe { AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
-    let focused = ax_attribute(&system, "AXFocusedUIElement")?;
-    let role = ax_text(&focused, "AXRole")?;
-    let subrole = ax_text(&focused, "AXSubrole").unwrap_or_default();
-    Some(role == "AXSecureTextField" || subrole == "AXSecureTextField")
+    ax_attribute(&system, "AXFocusedUIElement")
+}
+
+/// What the keyboard would press: the focused element, and the default
+/// button of the window it is in. Read only.
+fn ax_key_targets() -> clawdive_core::control::KeyTargets {
+    let Some(focused) = ax_focused() else { return clawdive_core::control::KeyTargets::default() };
+    let default_button = ax_attribute(&focused, "AXWindow")
+        .and_then(|window| ax_attribute(&window, "AXDefaultButton"))
+        .map(|button| ax_control(&button));
+    clawdive_core::control::KeyTargets { focused: Some(ax_control(&focused)), default_button }
 }
 
 /// The bundle identifier of the app in the folder `app`, as its Info.plist
@@ -781,6 +796,10 @@ impl Desktop for MacDesktop {
 
     fn password_field_focused(&mut self) -> Option<bool> {
         ax_password_field_focused()
+    }
+
+    fn key_targets(&mut self) -> clawdive_core::control::KeyTargets {
+        ax_key_targets()
     }
 
     fn pointer(&mut self) -> Option<(i64, i64)> {

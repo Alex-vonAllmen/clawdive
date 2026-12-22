@@ -259,6 +259,15 @@ pub trait Desktop {
         None
     }
 
+    /// What the keyboard would press: the element that has the focus, and
+    /// the default button of its window, which Return presses wherever
+    /// the focus is. Used to ask before Return or Space lands on a button
+    /// whose label says that it sends, pays, deletes or publishes. Empty
+    /// if the desktop cannot tell.
+    fn key_targets(&mut self) -> clawdive_core::control::KeyTargets {
+        clawdive_core::control::KeyTargets::default()
+    }
+
     /// Whether the user has used the mouse or keyboard themselves since
     /// this was last asked, as far as this desktop notices by itself. A
     /// desktop that reports the pointer's position need not: the agent

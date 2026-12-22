@@ -1271,7 +1271,7 @@ fn engine_asks_the_host_what_a_click_lands_on_if_the_host_can_say() {
     assert_eq!(confirms[0]["action"], "click at (320, 200), on the button \"Send\"");
     assert_eq!(
         confirms[0]["reason"],
-        "the button or link under the pointer sends, pays, deletes or publishes"
+        "the button or link this presses sends, pays, deletes or publishes"
     );
     assert!(host.of_type("perform").is_empty());
 
@@ -1456,6 +1456,51 @@ fn engine_says_why_the_screen_could_not_be_checked() {
         "{infos:?}"
     );
     assert!(seen.try_iter().next().is_none());
+}
+
+#[test]
+fn engine_asks_before_return_presses_a_button_the_host_says_deletes() {
+    // A dialog is up whose default button is "Delete". The model presses
+    // Return. The host says what Return would press, and the user is asked.
+    let replies = || {
+        vec![
+            (200, openai_batch(json!([{"action": "key", "keys": "return"}]))),
+            (200, openai_batch(json!([{"action": "done", "summary": "Left alone."}]))),
+        ]
+    };
+    let (address, _seen) = serve(replies());
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["windows", "focus"]}));
+    host.run("tidy up", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("focus") => json!({
+            "ok": true, "secure": false, "role": "AXTextField",
+            "focused": {"role": "AXTextField", "label": "Name"},
+            "default_button": {"role": "AXButton", "label": "Delete"},
+        }),
+        Some("confirm") => json!({"approved": false}),
+        _ => json!({"ok": true}),
+    });
+    let asked = host.of_type("confirm");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["action"], "press return, which presses the button \"Delete\"");
+    assert_eq!(asked[0]["reason"], "the button or link this presses sends, pays, deletes or publishes");
+    assert!(host.of_type("perform").is_empty());
+
+    // A host from before this was asked for says only whether the field
+    // is a password field. Return is then pressed as before.
+    let (address, _seen) = serve(replies());
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "hello", "can": ["windows", "focus"]}));
+    host.run("tidy up", |request, _| match request["type"].as_str() {
+        Some("capture") => capture_reply(),
+        Some("focus") => json!({"ok": true, "secure": false, "role": "AXTextField"}),
+        _ => json!({"ok": true}),
+    });
+    assert!(host.of_type("confirm").is_empty());
+    assert_eq!(host.of_type("perform").len(), 1);
 }
 
 #[test]

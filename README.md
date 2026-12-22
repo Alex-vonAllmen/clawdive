@@ -4,7 +4,7 @@ An open-source desktop agent for macOS, built privacy first. You give it a task 
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests every change on macOS and Linux: about 510 tests of the engine, 16 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model, the check of a finished task and the record of each task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests every change on macOS and Linux: about 540 tests of the engine, 17 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model, the check of a finished task and the record of each task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## What it does
 
@@ -443,7 +443,7 @@ The rules that must not be wrong, in a crate that does nothing else. It has no I
 - **Coordinates.** From the model's picture to the screen, in pixels or on a 0 to 1000 grid, never off the screen.
 - **Lists.** Whether a web address or an app is covered by your lists.
 
-Sixteen properties of these are **proved** with [Kani](https://model-checking.github.io/kani/), a model checker that examines every input, not samples: a consequential action runs only after a yes; a no is never overridden; the gate asks at most once; a credential is filled in unasked only for the task it was given to; a mapped point is always on the screen; a run never exceeds its step budget. [What is verified](#what-is-verified) has the full table and, as important, what the proofs do not cover.
+Seventeen properties of these are **proved** with [Kani](https://model-checking.github.io/kani/), a model checker that examines every input, not samples: a consequential action runs only after a yes; a no is never overridden; the gate asks at most once; a credential is filled in unasked only for the task it was given to; a mapped point is always on the screen; a run never exceeds its step budget. [What is verified](#what-is-verified) has the full table and, as important, what the proofs do not cover.
 
 ### The engine: `crates/clawdive`
 
@@ -937,7 +937,9 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 **What a click lands on.** Before a click, ClawDive asks macOS what is under the pointer, through the accessibility interface. If it is a button, link or menu item labelled Send, Delete, Pay, Buy, Submit, Publish, Place order and the like (English, German and the common French, Italian and Spanish words), the click is asked about and the prompt names it: `click at (690, 445), on the button "Send"`. This does not depend on the model marking the click. Add words of your own with `label_words` under `[agent]`, for example `["check out", "freigeben"]`; `label_check = false` turns the check off.
 
-**The limit of that:** approval depends on recognising a consequential action. The label check narrows the gap for clicks and does not close it: a control that an app draws itself has no label, a label can be in a language the list does not cover, and an icon or a plain "OK" says nothing about what it does. Use `confirm = "always"` for anything you care about, and watch the run.
+**What a key presses.** A button can be pressed without a click: Return presses the highlighted button of a dialog wherever the keyboard's focus is, and Return or Space the button that has the focus. Before a press of Return or Space by itself, and before text that ends in Return, ClawDive asks macOS for both and holds their labels to the same list. The prompt then reads `press return, which presses the button "Delete"`. A text field that has the focus is not a button, whatever it is called. Not covered: a web form, which Return submits without any button having the focus.
+
+**The limit of that:** approval depends on recognising a consequential action. The label check narrows the gap for clicks and for Return and Space, and does not close it: a control that an app draws itself has no label, a label can be in a language the list does not cover, and an icon or a plain "OK" says nothing about what it does. Use `confirm = "always"` for anything you care about, and watch the run.
 
 **Stopping a run.** Move the pointer into the top-left corner of the screen, or press Ctrl-C in the terminal. The corner is checked before each action.
 
@@ -972,6 +974,7 @@ The safety-critical logic lives in `clawdive-core`, a crate with no I/O and no `
 | A no is never overridden; the gate never asks twice | All inputs |
 | The token that the desktop layer requires is issued only by the gate, after exactly one prompt when one is due | All clicks, moves, drags and scrolls |
 | A click on a control that the desktop calls consequential is asked about, whatever the model declared, and runs only after a yes (outside `never` mode) | All clicks, modes, declarations and answers |
+| A press of Return or Space that the desktop says lands on a consequential control is asked about and runs only after a yes (outside `never` mode); the fact only ever adds a question | All modes, risks and answers. That the rule is applied to a key press is tested, not proved |
 | A mapped coordinate is always on the screen | Every coordinate and every image and screen size |
 | Coordinate mapping cannot overflow or panic | All inputs |
 | A run never takes more steps than its budget | All budgets |

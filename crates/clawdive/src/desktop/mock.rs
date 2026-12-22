@@ -66,6 +66,10 @@ pub struct MockDesktop {
     /// The controls on the screen: left, top, width and height in screen
     /// points, and what the desktop says is there.
     pub controls: Vec<(Block, Control)>,
+    /// What the keyboard would press, as this desktop reports it.
+    pub key_targets: clawdive_core::control::KeyTargets,
+    /// How often that was asked.
+    pub key_lookups: u32,
     /// The positions the agent asked about, in order.
     pub inspected: Vec<ScreenPoint>,
     /// The windows on the screen, front to back. `None` makes this a
@@ -155,6 +159,8 @@ impl MockDesktop {
             page: None,
             page_script: VecDeque::new(),
             controls: Vec::new(),
+            key_targets: clawdive_core::control::KeyTargets::default(),
+            key_lookups: 0,
             inspected: Vec::new(),
             windows: Some(Vec::new()),
             installed: Vec::new(),
@@ -284,6 +290,11 @@ impl Desktop for MockDesktop {
             return Err(anyhow!("the text could not be read"));
         }
         Ok(self.text.clone())
+    }
+
+    fn key_targets(&mut self) -> clawdive_core::control::KeyTargets {
+        self.key_lookups += 1;
+        self.key_targets.clone()
     }
 
     fn control_at(&mut self, at: ScreenPoint) -> Option<Control> {

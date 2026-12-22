@@ -1268,7 +1268,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // field, where the engine types nothing.
             inputQueue.async {
                 if let field = ControlInspector.focusedField() {
-                    engine.reply(to: message, ["ok": true, "secure": field.secure, "role": field.role])
+                    var reply: JSONObject = ["ok": true, "secure": field.secure, "role": field.role]
+                    // What Return or Space would press, so that the engine
+                    // can ask before a key lands on a button that sends
+                    // or deletes.
+                    let targets = ControlInspector.keyTargets()
+                    if let focused = targets.focused {
+                        reply["focused"] = ["role": focused.role, "label": focused.label]
+                    }
+                    if let button = targets.defaultButton {
+                        reply["default_button"] = ["role": button.role, "label": button.label]
+                    }
+                    engine.reply(to: message, reply)
                 } else {
                     engine.reply(to: message, ["ok": false, "error": "the focused element could not be read"])
                 }

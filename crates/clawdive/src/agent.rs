@@ -3473,6 +3473,27 @@ impl<'a> Agent<'a> {
                             }
                         }
 
+                        // A key can press a button too: Return the default
+                        // button of a dialog and the button that has the
+                        // focus, Space the latter. The same labels are
+                        // asked about as under a click.
+                        if let Some(key) = clawdive_core::policy::pressing_key(&step.action) {
+                            if mode != ConfirmMode::Never && self.config.agent.label_check {
+                                let looking = Instant::now();
+                                let targets = self.desktop.key_targets();
+                                self.timings.action += looking.elapsed();
+                                let found = targets.pressed_by(key).into_iter().find_map(|control| {
+                                    let word = control.consequential_word(&self.config.agent.label_words)?;
+                                    Some((control.describe(), word))
+                                });
+                                if let Some((described, word)) = found {
+                                    facts = Facts::click(true);
+                                    self.trace(&format!("{number}\tpresses {described} ({word:?})"));
+                                    asked_step.lands_on = Some(described);
+                                }
+                            }
+                        }
+
                         facts.unlisted_site = beyond.site.is_some();
                         facts.unlisted_app = beyond.app.is_some();
                         facts.credential_assigned = fill

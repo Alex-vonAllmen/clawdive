@@ -1790,6 +1790,71 @@ fn the_label_check_can_be_turned_off_and_is_skipped_when_nobody_is_asked() {
 }
 
 #[test]
+fn return_or_space_on_a_button_that_sends_or_deletes_is_asked_about_like_a_click() {
+    use clawdive_core::control::KeyTargets;
+    let control = |role: &str, label: &str| Some(Control { role: role.into(), label: label.into() });
+    let press = |action: Value| {
+        ScriptedModel::new(vec![call(action), call(json!({"action": "done", "summary": "ok"}))])
+    };
+    let go = |targets: KeyTargets, action: Value, answers: &[bool], config: &Config| {
+        let model = press(action);
+        let mut desktop = MockDesktop::new();
+        desktop.key_targets = targets;
+        let mut ui =
+            ScriptedUi { confirm_answers: answers.iter().copied().collect(), ..ScriptedUi::default() };
+        run(config, &model, &mut desktop, &mut ui, RunOptions::default());
+        (ui.confirmations.clone(), ui.prompts.clone(), desktop.performed().len(), desktop.key_lookups)
+    };
+    let (key_return, key_space) =
+        (json!({"action": "key", "keys": "return"}), json!({"action": "key", "keys": "space"}));
+
+    // A dialog whose highlighted button is "Delete": Return presses it,
+    // wherever the keyboard's focus is. Declined, nothing is pressed.
+    let dialog =
+        KeyTargets { focused: control("AXTextField", "Name"), default_button: control("AXButton", "Delete") };
+    let (asked, prompts, performed, _) = go(dialog.clone(), key_return.clone(), &[false], &config());
+    assert_eq!(asked.iter().map(|(_, reason)| *reason).collect::<Vec<_>>(), vec![Reason::Control]);
+    assert_eq!(prompts, vec!["press return, which presses the button \"Delete\"".to_string()]);
+    assert_eq!(performed, 0);
+    // Allowed, it is.
+    assert_eq!(go(dialog.clone(), key_return.clone(), &[true], &config()).2, 1);
+    // Text confirmed with Return presses the same button.
+    let (asked, prompts, _, _) =
+        go(dialog.clone(), json!({"action": "type", "text": "old notes\n"}), &[false], &config());
+    assert_eq!(asked.len(), 1, "{prompts:?}");
+    assert!(prompts[0].ends_with("which presses the button \"Delete\""), "{prompts:?}");
+    // Space does not press a default button.
+    assert!(go(dialog.clone(), key_space.clone(), &[], &config()).0.is_empty());
+
+    // A button that has the focus is pressed by both keys.
+    let focused = KeyTargets { focused: control("AXButton", "Send"), default_button: None };
+    assert_eq!(go(focused.clone(), key_space.clone(), &[true], &config()).0.len(), 1);
+    assert_eq!(go(focused.clone(), key_return.clone(), &[true], &config()).0.len(), 1);
+
+    // Not asked about: a harmless default button, a text field with a
+    // telling name, any other key, and a desktop that cannot say.
+    let harmless =
+        KeyTargets { focused: control("AXTextField", "Send to"), default_button: control("AXButton", "OK") };
+    assert!(go(harmless.clone(), key_return.clone(), &[], &config()).0.is_empty());
+    let (asked, _, _, lookups) = go(dialog.clone(), json!({"action": "key", "keys": "tab"}), &[], &config());
+    assert!(asked.is_empty());
+    assert_eq!(lookups, 0, "nothing is looked up for a key that presses nothing");
+    assert!(go(KeyTargets::default(), key_return.clone(), &[], &config()).0.is_empty());
+
+    // The check goes with the one for clicks: off with it, and where
+    // nobody is asked anyway.
+    let mut off = config();
+    off.agent.label_check = false;
+    let mut never = config();
+    never.agent.confirm = Confirm::Never;
+    for config in [off, never] {
+        let (asked, _, performed, lookups) = go(dialog.clone(), key_return.clone(), &[], &config);
+        assert!(asked.is_empty());
+        assert_eq!((performed, lookups), (1, 0));
+    }
+}
+
+#[test]
 fn the_user_s_own_words_are_asked_about_too() {
     // "Archive" is not on the built-in list.
     let model = click_then_done(136, 567);

@@ -95,6 +95,44 @@ public enum ControlInspector {
         return (isPasswordField(role: role, subrole: subrole), role)
     }
 
+    /// What the keyboard would press: the element that has the focus, and
+    /// the default button of its window, which Return presses wherever
+    /// the focus is. Either can be missing. Read only, like the rest.
+    public static func keyTargets() -> (focused: ControlInfo?, defaultButton: ControlInfo?) {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, timeout)
+        guard let value = attribute(system, kAXFocusedUIElementAttribute),
+              CFGetTypeID(value) == AXUIElementGetTypeID()
+        else { return (nil, nil) }
+        // The type was checked on the line above.
+        let element = value as! AXUIElement
+        var defaultButton: ControlInfo?
+        if let window = attribute(element, kAXWindowAttribute), CFGetTypeID(window) == AXUIElementGetTypeID(),
+           let button = attribute(window as! AXUIElement, kAXDefaultButtonAttribute),
+           CFGetTypeID(button) == AXUIElementGetTypeID() {
+            defaultButton = labelled(button as! AXUIElement)
+        }
+        return (labelled(element), defaultButton)
+    }
+
+    /// An element with its label. A button or link without one of its own
+    /// takes the first text found directly inside it, as a button on a web
+    /// page keeps its words there.
+    private static func labelled(_ element: AXUIElement) -> ControlInfo {
+        let own = describe(element)
+        guard own.label.isEmpty, pressable.contains(own.role),
+              let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement]
+        else { return own }
+        return withLabel(own, from: children.prefix(levels).map { describe($0) })
+    }
+
+    /// `control` with the first label found among `inside`, if it has
+    /// none of its own.
+    static func withLabel(_ control: ControlInfo, from inside: [ControlInfo]) -> ControlInfo {
+        guard control.label.isEmpty, let found = inside.first(where: { !$0.label.isEmpty }) else { return control }
+        return ControlInfo(role: control.role, label: found.label)
+    }
+
     private static func hit(in root: AXUIElement, x: Int, y: Int) -> AXUIElement? {
         var found: AXUIElement?
         guard AXUIElementCopyElementAtPosition(root, Float(x), Float(y), &found) == .success else { return nil }

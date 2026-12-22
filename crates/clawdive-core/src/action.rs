@@ -413,6 +413,11 @@ impl Step {
 
     fn with_target(&self, action: String) -> String {
         let mut text = match &self.lands_on {
+            // A key does not land on anything; it presses what has the
+            // focus, or the window's default button.
+            Some(target) if !matches!(self.action, Action::Click { .. }) => {
+                format!("{action}, which presses {target}")
+            }
             Some(target) => format!("{action}, on {target}"),
             None => action,
         };

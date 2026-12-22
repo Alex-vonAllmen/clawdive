@@ -20,6 +20,40 @@ pub struct Control {
     pub label: String,
 }
 
+/// A key that presses a control without a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presses {
+    /// Return: the button or link that has the keyboard's focus, and the
+    /// default button of a window or dialog wherever the focus is.
+    Return,
+    /// Space: the button that has the keyboard's focus.
+    Space,
+}
+
+/// What the keyboard would press, as far as the desktop can tell.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyTargets {
+    /// The element that has the keyboard's focus.
+    pub focused: Option<Control>,
+    /// The default button of the window that has the focus: the one drawn
+    /// highlighted, which Return presses.
+    pub default_button: Option<Control>,
+}
+
+impl KeyTargets {
+    /// The controls that `key` would press: the focused one if it is
+    /// something that can be pressed, and for Return the default button.
+    /// A text field that has the focus is not pressed by either key.
+    pub fn pressed_by(&self, key: Presses) -> Vec<&Control> {
+        let focused = self.focused.as_ref().filter(|control| control.is_pressable());
+        let default_button = match key {
+            Presses::Return => self.default_button.as_ref(),
+            Presses::Space => None,
+        };
+        focused.into_iter().chain(default_button).collect()
+    }
+}
+
 /// The longest label that is looked at or shown, in characters.
 pub const MAX_LABEL_CHARS: usize = 200;
 
@@ -310,5 +344,22 @@ mod tests {
     fn a_very_long_label_is_cut_before_it_is_searched() {
         let label = format!("{} send", "word ".repeat(100));
         assert_eq!(word("AXButton", &label), None);
+    }
+
+    #[test]
+    fn return_presses_the_default_button_and_space_only_what_has_the_focus() {
+        let control = |role: &str, label: &str| Control { role: role.into(), label: label.into() };
+        let targets = KeyTargets {
+            focused: Some(control("AXTextField", "Send to")),
+            default_button: Some(control("AXButton", "Delete")),
+        };
+        // A text field is pressed by neither key, whatever it is called.
+        assert_eq!(targets.pressed_by(Presses::Return), vec![&control("AXButton", "Delete")]);
+        assert!(targets.pressed_by(Presses::Space).is_empty());
+        // A button with the focus is pressed by both.
+        let targets = KeyTargets { focused: Some(control("AXButton", "Send")), default_button: None };
+        assert_eq!(targets.pressed_by(Presses::Return), vec![&control("AXButton", "Send")]);
+        assert_eq!(targets.pressed_by(Presses::Space), vec![&control("AXButton", "Send")]);
+        assert!(KeyTargets::default().pressed_by(Presses::Return).is_empty());
     }
 }

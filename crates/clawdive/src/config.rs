@@ -249,7 +249,9 @@ pub struct AgentConfig {
     /// How text is entered.
     pub typing: Typing,
     /// Before a click, read the label of the button or link under the
-    /// pointer and ask if it says that it sends, pays, deletes or publishes.
+    /// pointer and ask if it says that it sends, pays, deletes or
+    /// publishes. Before Return or Space, the same for what the key would
+    /// press.
     pub label_check: bool,
     /// The user's own words that make a button or link one to ask about, on
     /// top of the built-in list.
@@ -1354,7 +1356,9 @@ completion_check = "unwatched"
 typing = "paste"
 # Before a click, read the label of the button or link under the pointer and
 # ask first if it says that it sends, pays, deletes or publishes, whatever
-# the model said about the click. Needs the Accessibility permission.
+# the model said about the click. The same before Return or Space, for the
+# button that has the keyboard's focus and a dialog's highlighted button.
+# Needs the Accessibility permission.
 label_check = true
 # Your own words to ask about, on top of the built-in list, e.g.
 # ["check out", "freigeben"].

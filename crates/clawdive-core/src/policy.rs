@@ -73,7 +73,7 @@ impl fmt::Display for Reason {
             Reason::LineBreak => "the text contains a line break, which submits in many apps",
             Reason::EveryAction => "confirmation is required for every action",
             Reason::Command => "commands are asked about unless you marked them as safe",
-            Reason::Control => "the button or link under the pointer sends, pays, deletes or publishes",
+            Reason::Control => "the button or link this presses sends, pays, deletes or publishes",
             Reason::Site => "this web site is not on your list of sites",
             Reason::App => "your list of apps does not cover this use of the app",
             Reason::Credential => {
@@ -178,6 +178,42 @@ pub fn click_risk(declared: bool, on_consequential_control: bool) -> Risk {
     }
 }
 
+/// How risky a key press or typed text is, once the desktop has said what
+/// it presses: Return presses a dialog's default button and the button
+/// that has the focus, Space the latter. A press that lands on a control
+/// which sends, pays, deletes or publishes is consequential, like a click
+/// on it. The fact only ever adds a question: what was consequential by
+/// itself stays so, with the reason it had.
+pub fn key_risk(by_itself: Risk, on_consequential_control: bool) -> Risk {
+    match by_itself {
+        Risk::Routine if on_consequential_control => Risk::Consequential(Reason::Control),
+        risk => risk,
+    }
+}
+
+/// The key of an action that presses a control without a click, if it has
+/// one: a press of Return or Space by itself, or text that ends in a line
+/// break, which is typed and then confirmed with Return.
+pub fn pressing_key(action: &Action) -> Option<crate::control::Presses> {
+    use crate::control::Presses;
+    match action {
+        Action::Key { keys } => {
+            let combo = KeyCombo::parse(keys).ok()?;
+            let m = combo.modifiers;
+            if m.cmd || m.ctrl || m.alt || m.shift {
+                return None;
+            }
+            match combo.key {
+                Key::Named(NamedKey::Return) => Some(Presses::Return),
+                Key::Named(NamedKey::Space) => Some(Presses::Space),
+                _ => None,
+            }
+        }
+        Action::Type { text } => text.ends_with(['\n', '\r']).then_some(Presses::Return),
+        _ => None,
+    }
+}
+
 /// How risky a command is, from the two facts that decide it: whether the
 /// model declared it consequential, and whether the user marked this very
 /// command as safe to run unasked.
@@ -223,8 +259,9 @@ pub fn listed_risk(risk: Risk, unlisted_site: bool, unlisted_app: bool) -> Risk 
 
 /// Classifies a step, given what is known about it from outside the
 /// model. `marked_safe` matters only for commands, and
-/// `on_consequential_control` only for clicks; `unlisted_site` and
-/// `unlisted_app` count for every action.
+/// `on_consequential_control` only for clicks, key presses and typed
+/// text, which can all press a control; `unlisted_site` and `unlisted_app`
+/// count for every action.
 ///
 /// A command is consequential unless the user said otherwise: it can do
 /// anything the program can, and nothing in its words tells a harmless one
@@ -246,13 +283,16 @@ fn classify_by_action(step: &Step, facts: Facts) -> Risk {
     if step.declared_consequential {
         return Risk::Consequential(Reason::DeclaredByModel);
     }
+    // Only a key that presses something can press a control: the fact
+    // counts for no other key and no other text, whoever set it.
+    let pressed = facts.on_consequential_control && pressing_key(&step.action).is_some();
     match &step.action {
         Action::Key { keys } => match KeyCombo::parse(keys) {
-            Ok(combo) => classify_combo(&combo),
+            Ok(combo) => key_risk(classify_combo(&combo), pressed),
             // An unparseable combination never executes; nothing to gate.
             Err(_) => Risk::Routine,
         },
-        Action::Type { text } => classify_text(text),
+        Action::Type { text } => key_risk(classify_text(text), pressed),
         _ => Risk::Routine,
     }
 }
@@ -607,8 +647,9 @@ mod tests {
             classify_in(&step(click(), true), Facts::click(true)),
             Risk::Consequential(Reason::DeclaredByModel)
         );
-        // The fact is about clicks only, and the one about commands does
-        // nothing for a click.
+        // The fact is about clicks and the keys that press a control, not
+        // about any other key, and the one about commands does nothing
+        // for a click.
         assert_eq!(classify_in(&step(key("a"), false), Facts::click(true)), Risk::Routine);
         assert_eq!(classify_in(&step(click(), false), Facts::command(true)), Risk::Routine);
 
@@ -723,5 +764,52 @@ mod tests {
         asked.off_app =
             Some(OffApp { name: "Notes".into(), id: String::new(), needs: Right::Read, listed: None });
         assert_eq!(asked.describe(), "type \"hello\", in Notes, which is not on your list of apps");
+    }
+
+    #[test]
+    fn a_key_that_presses_a_consequential_control_is_asked_about() {
+        use crate::control::Presses;
+        let step = |action: Action| Step {
+            action,
+            declared_consequential: false,
+            note: None,
+            lands_on: None,
+            off_site: None,
+            off_app: None,
+            caution: None,
+        };
+        let on_control = Facts::click(true);
+        // Return and Space by themselves, and text that ends in Return.
+        for action in [
+            Action::Key { keys: "return".into() },
+            Action::Key { keys: "space".into() },
+            Action::Type { text: "yes\n".into() },
+        ] {
+            assert_eq!(classify_in(&step(action.clone()), Facts::default()), Risk::Routine, "{action:?}");
+            assert_eq!(
+                classify_in(&step(action.clone()), on_control),
+                Risk::Consequential(Reason::Control),
+                "{action:?}"
+            );
+        }
+        // What was asked about anyway keeps its reason.
+        assert_eq!(
+            classify_in(&step(Action::Key { keys: "cmd+return".into() }), on_control),
+            Risk::Consequential(Reason::SendShortcut)
+        );
+        // Which actions press something at all.
+        let pressing = |action: Action| pressing_key(&action);
+        assert_eq!(pressing(Action::Key { keys: "Return".into() }), Some(Presses::Return));
+        assert_eq!(pressing(Action::Key { keys: "space".into() }), Some(Presses::Space));
+        assert_eq!(pressing(Action::Type { text: "Report\n".into() }), Some(Presses::Return));
+        for other in [
+            Action::Key { keys: "shift+return".into() },
+            Action::Key { keys: "cmd+space".into() },
+            Action::Key { keys: "tab".into() },
+            Action::Key { keys: "a".into() },
+            Action::Type { text: "Report".into() },
+        ] {
+            assert_eq!(pressing(other.clone()), None, "{other:?}");
+        }
     }
 }

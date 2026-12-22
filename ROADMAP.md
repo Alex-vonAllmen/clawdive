@@ -30,7 +30,7 @@ What has been confirmed, and how:
 | Claude on the Anthropic API | Used for all hands-on runs (Claude Opus 5.5) |
 | OpenRouter | Four models completed a short task against the live service, with the mock desktop |
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
-| Safety gate, command rule, coordinate mapping, step budget, action sequences | 14 Kani proofs |
+| Safety gate, command rule, coordinate mapping, step budget, action sequences | 17 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
 | Other models | Fifteen open-weights models tried through ClawDive for clicking, commands and a planted instruction; see [docs/open-weights-models.md](docs/open-weights-models.md) |
 | Not yet on a real Mac, from the night of 22 December 2026 | The audit window in the app (Audit Trail…), and the app serving other agents itself (`[mcp] in_app`): the engine's side is tested against a stand-in for the app, the app's side compiles in CI |
@@ -169,7 +169,7 @@ Before a click the engine asks the desktop what is under the pointer. A button, 
 
 - The macOS lookup compiles and is linked in CI but has not run against real apps. Whether browsers report web buttons the way the code expects is the main unknown.
 - Custom-drawn controls have no label, icons say nothing, and the word list is a list. The check narrows the gap; it does not close it.
-- Only clicks are covered. Return pressed while a Send button has focus is not.
+- Return and Space are covered since 22 December 2026: before either is pressed by itself, and before text that ends in Return, the desktop is asked for the element that has the focus and for the window's default button, and their labels are held to the same list. Tested with stand-ins; whether apps report their default button (`AXDefaultButton`) the way the code expects has not been seen on a real Mac. Still open there: a web form, which Return submits from a text field without any button having the focus.
 - If the lookup takes longer than half a second (two seconds through the app), the click is judged without it.
 
 ## Two things no alternative does

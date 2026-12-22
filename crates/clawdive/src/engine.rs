@@ -472,6 +472,27 @@ impl Desktop for RemoteDesktop {
         reply.get("secure").and_then(Value::as_bool)
     }
 
+    fn key_targets(&mut self) -> clawdive_core::control::KeyTargets {
+        let mut targets = clawdive_core::control::KeyTargets::default();
+        let mut host = self.host.borrow_mut();
+        host.drain();
+        if !host.can.iter().any(|name| name == "focus") {
+            return targets;
+        }
+        let Ok(reply) = host.request(json!({"type": "focus"}), INSPECT_TIMEOUT) else { return targets };
+        // A host from before this was asked for sends neither field, and
+        // nothing is known then.
+        let control = |name: &str| {
+            let found = reply.get(name)?;
+            let text = |key: &str| found.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+            let control = Control { role: text("role"), label: text("label") };
+            (!control.label.trim().is_empty()).then_some(control)
+        };
+        targets.focused = control("focused");
+        targets.default_button = control("default_button");
+        targets
+    }
+
     fn user_input_seen(&mut self) -> bool {
         let mut host = self.host.borrow_mut();
         host.drain();

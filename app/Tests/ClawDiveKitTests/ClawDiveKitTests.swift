@@ -1334,6 +1334,18 @@ final class InstalledAppsTests: XCTestCase {
     }
 }
 
+final class KeyTargetTests: XCTestCase {
+    func testAButtonWithoutALabelTakesTheTextInsideIt() {
+        let button = ControlInfo(role: "AXButton", label: "")
+        let inside = [ControlInfo(role: "AXImage", label: ""), ControlInfo(role: "AXStaticText", label: "Delete")]
+        XCTAssertEqual(ControlInspector.withLabel(button, from: inside), ControlInfo(role: "AXButton", label: "Delete"))
+        // Its own label stands, and nothing inside means nothing found.
+        let named = ControlInfo(role: "AXButton", label: "Cancel")
+        XCTAssertEqual(ControlInspector.withLabel(named, from: inside), named)
+        XCTAssertEqual(ControlInspector.withLabel(button, from: []), button)
+    }
+}
+
 final class AuditTextTests: XCTestCase {
     func testWhatTheChecksComeToIsSaidInASentence() {
         let fine = EngineCLI.Output(status: 0, stdout: "20 tasks, 525 events\nthe record is as it was written\n", stderr: "/tmp/record\n")
