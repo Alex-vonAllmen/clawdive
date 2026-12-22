@@ -1269,10 +1269,7 @@ fn engine_asks_the_host_what_a_click_lands_on_if_the_host_can_say() {
     let confirms = host.of_type("confirm");
     assert_eq!(confirms.len(), 1);
     assert_eq!(confirms[0]["action"], "click at (320, 200), on the button \"Send\"");
-    assert_eq!(
-        confirms[0]["reason"],
-        "the button or link this presses sends, pays, deletes or publishes"
-    );
+    assert_eq!(confirms[0]["reason"], "the button or link this presses sends, pays, deletes or publishes");
     assert!(host.of_type("perform").is_empty());
 
     // Approved, it runs.
