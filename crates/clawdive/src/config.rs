@@ -758,18 +758,9 @@ impl Default for PrivacyConfig {
 }
 
 /// What happens with a web site or an app that is on none of the user's
-/// lists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Unlisted {
-    /// The user is asked, once per task.
-    #[default]
-    Ask,
-    /// It is used like a listed one.
-    Allow,
-    /// It is not used, and the user is not asked.
-    Block,
-}
+/// lists. It is part of the rules for sites and apps, which are in the
+/// core.
+pub use clawdive_core::sites::Unlisted;
 
 /// Which web sites the agent may use.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

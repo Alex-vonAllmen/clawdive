@@ -4,7 +4,7 @@ An open-source desktop agent for macOS, built privacy first. You give it a task 
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests every change on macOS and Linux: about 540 tests of the engine, 17 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model, the check of a finished task and the record of each task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests every change on macOS and Linux: about 540 tests of the engine, 24 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model, the check of a finished task and the record of each task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## What it does
 
@@ -444,7 +444,7 @@ The rules that must not be wrong, in a crate that does nothing else. It has no I
 - **Coordinates.** From the model's picture to the screen, in pixels or on a 0 to 1000 grid, never off the screen.
 - **Lists.** Whether a web address or an app is covered by your lists.
 
-Seventeen properties of these are **proved** with [Kani](https://model-checking.github.io/kani/), a model checker that examines every input, not samples: a consequential action runs only after a yes; a no is never overridden; the gate asks at most once; a credential is filled in unasked only for the task it was given to; a mapped point is always on the screen; a run never exceeds its step budget. [What is verified](#what-is-verified) has the full table and, as important, what the proofs do not cover.
+Twenty-four properties of these are **proved** with [Kani](https://model-checking.github.io/kani/), a model checker that examines every input, not samples: a consequential action runs only after a yes; a no is never overridden; the gate asks at most once; a credential is filled in unasked only for the task it was given to; a mapped point is always on the screen; a run never exceeds its step budget. [What is verified](#what-is-verified) has the full table and, as important, what the proofs do not cover.
 
 ### The engine: `crates/clawdive`
 
@@ -982,6 +982,12 @@ The safety-critical logic lives in `clawdive-core`, a crate with no I/O and no `
 | A command runs unasked only where the user marked it safe, the model did not flag it, and the mode is not `always`; otherwise only after a yes, and never after a no | All modes, flags and answers |
 | Filling in a stored credential is asked about unless the user gave it to the saved task that is running; it happens only after a yes, and never after a no | All modes, declarations and answers |
 | An action on a site or in an app that the user's lists do not cover is asked about and runs only after a yes (outside `never` mode); the lists only ever add a question | All modes, risks and answers; for the token, all clicks, moves, drags and scrolls |
+| An entry of a list of sites covers a host only if it is that host or the host ends in it after a dot, and a path only if it is that path or the path goes on below it after a `/`: `example.com` never covers `notexample.com` or `example.com.evil.test` | Every entry, host and path of up to six bytes of any content (two proofs) |
+| Of two entries that cover a host, the one that names more of it is the more specific | Every host of up to six bytes |
+| A place is allowed only if an entry of the allow list that covers it is more specific than every entry of the block list that covers it; a tie goes to the block list | Every way three entries of each list can cover a place, with any weights |
+| A blocked site is refused whatever else holds; a no during the task is final; a site is used unasked only by the allow list, a yes, the setting for unlisted sites, or a browser listed for everything, which changes a question into a yes and nothing else | Every standing, answer and setting |
+| An entry of a list of apps stands for an app only by its name or its identifier, byte for byte; an empty entry stands for none | Every entry, name and identifier of up to six bytes |
+| An app on the never list is refused whatever else holds, also when it is on the other list; an app is used unasked only if its listed right covers the action, the user said yes to as much, or the setting allows unlisted apps; an app listed for looking is changed only after a yes to changing; where nobody is asked, nothing is asked | Every standing, right, answer and setting |
 | In a sequence of actions, nothing is aimed at a screen that an earlier action may have changed; `done` and `ask` run only alone; at most eight run | Every sequence of up to nine actions |
 
 Kani found one real bug during development: an integer overflow in coordinate mapping at extreme sizes. It is fixed and has a regression test.
@@ -990,7 +996,9 @@ The desktop layer can only execute an `Approved` token, and only the gate can co
 
 What the proofs do **not** cover:
 
-- Which site or app an action goes to. The proof starts from "the lists do not cover this"; reading the browser's address and the window under the pointer, and matching against the lists, are tested, not proved. Nor is the refusal of what the lists block: that happens before the gate.
+- Which site or app an action goes to, and how an address is read. The proofs about the lists start from a host and a path in the form they are compared in, and from an app's name made plain. Reading the browser's address and the window under the pointer, and turning a written address into host and path (user names, ports, `%XX`, `..`, upper case), are tested, not proved. A trick in how an address is written is therefore a matter for the tests.
+- Length. The matching is proved for texts of up to six bytes. The code has no branch on a length, so nothing changes beyond that, but the proof itself stops there.
+- That the engine applies the lists' verdict. It asks the core for it and puts it into words; that an action with a refusing verdict is not performed is the agent loop's code, tested.
 - Whether an action is *classified* as consequential. That is a heuristic (see Safety). For a click the proof starts from "the desktop says this control is consequential"; reading the label from macOS and matching it against the word list are tested, not proved.
 - String handling: JSON extraction, key names, shell patterns and the matching of a command against the patterns you marked safe are covered by unit and property tests, not proofs.
 - That the gate applies its rule to an action carrying text (typing, key presses, commands) is tested, not proved; the token proofs cover the pointer actions.

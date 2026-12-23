@@ -7,12 +7,20 @@
 //! with unit and property tests instead.
 
 use crate::action::{Action, Button, ModelPoint, Step};
+use crate::apps::{
+    asked_for, standing_of as app_standing_of, stands_for, verdict as app_verdict, Refused as AppRefused,
+    Right, Standing as AppStanding, Use as AppUse, Verdict as AppVerdict,
+};
 use crate::batch::{plan, Held, Kind, MAX_BATCH};
 use crate::budget::Budget;
 use crate::geometry::{in_stop_corner, map_point, CoordSpace, Size};
 use crate::policy::{
     authorize_in, command_risk, credential_risk, decide, key_risk, listed_risk, Authorization, ConfirmMode,
     Decision, Facts, Reason, Risk,
+};
+use crate::sites::{
+    host_covers, labels, path_covers, standing_of as site_standing_of, strongest, verdict as site_verdict,
+    Refused as SiteRefused, Standing as SiteStanding, Unlisted, Use as SiteUse, Verdict as SiteVerdict,
 };
 
 fn any_mode() -> ConfirmMode {
@@ -195,6 +203,279 @@ fn a_key_that_presses_a_consequential_control_is_asked_about() {
     }
     if let Risk::Consequential(_) = before {
         assert!(risk == before);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The lists of sites and apps: what an entry covers, which entry decides,
+// and what comes of it.
+//
+// What is proved here starts from a host and a path in the form they are
+// compared in, and from an app's name made plain. Getting there, from an
+// address as it is written to host and path and from a name to its plain
+// form, is string handling that these proofs do not reach; it is tested.
+// ---------------------------------------------------------------------------
+
+/// The longest host, path, entry or name the matching is proved for, in
+/// bytes. Every content of every length up to this is covered. The code
+/// has no branch on a length, so nothing changes beyond it; the proof
+/// itself stops here.
+const TEXT: usize = 6;
+
+/// An arbitrary text of up to [`TEXT`] bytes: its buffer and its length.
+fn any_text() -> ([u8; TEXT], usize) {
+    let bytes: [u8; TEXT] = kani::any();
+    let length: usize = kani::any();
+    kani::assume(length <= TEXT);
+    (bytes, length)
+}
+
+fn any_unlisted() -> Unlisted {
+    match kani::any::<u8>() % 3 {
+        0 => Unlisted::Ask,
+        1 => Unlisted::Allow,
+        _ => Unlisted::Block,
+    }
+}
+
+fn any_right() -> Right {
+    if kani::any() {
+        Right::Read
+    } else {
+        Right::Full
+    }
+}
+
+fn any_right_or_none() -> Option<Right> {
+    if kani::any() {
+        Some(any_right())
+    } else {
+        None
+    }
+}
+
+/// An entry of a list of sites covers a host exactly when it is that host
+/// or the host ends in it with a dot in front, for every entry and every
+/// host of up to [`TEXT`] bytes of any content.
+///
+/// So `example.com` covers `example.com` and `www.example.com`, and never
+/// `notexample.com` or `example.com.evil.test`: an entry is never matched
+/// in the middle of a host, nor by a host that only ends in its letters.
+#[kani::proof]
+#[kani::unwind(8)]
+fn a_site_entry_covers_its_host_and_its_subdomains_and_nothing_else() {
+    let ((host, h), (entry, e)) = (any_text(), any_text());
+    let covers = host_covers(&entry[..e], &host[..h]);
+
+    // The same, said without the library's own suffix test.
+    let mut ends_in_it = e <= h;
+    let mut at = 0;
+    while ends_in_it && at < e {
+        ends_in_it = host[h - e + at] == entry[at];
+        at += 1;
+    }
+    let whole_or_after_a_dot = ends_in_it && (e == h || host[h - e - 1] == b'.');
+    assert!(covers == (e == 0 || whole_or_after_a_dot));
+}
+
+/// The path of an entry covers a path exactly when it is that path or the
+/// path goes on below it after a `/`, for every pair of up to [`TEXT`]
+/// bytes. So `/rust-lang` never covers `/rust-language`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn a_site_entry_covers_its_path_and_what_is_below_it_and_nothing_else() {
+    let ((path, p), (entry, e)) = (any_text(), any_text());
+    let covers = path_covers(&entry[..e], &path[..p]);
+
+    let mut starts_with_it = e <= p;
+    let mut at = 0;
+    while starts_with_it && at < e {
+        starts_with_it = path[at] == entry[at];
+        at += 1;
+    }
+    let whole_or_before_a_slash = starts_with_it && (e == p || path[e] == b'/');
+    assert!(covers == (e == 0 || whole_or_before_a_slash));
+}
+
+/// Of two entries that cover the same host, the one that names more of it
+/// counts as more specific. This is what lets `docs.google.com` on one
+/// list overrule `google.com` on the other, whichever list each is on.
+#[kani::proof]
+#[kani::unwind(8)]
+fn of_two_entries_that_cover_a_host_the_longer_is_the_more_specific() {
+    let (host, h) = any_text();
+    let (shorter, longer): (usize, usize) = (kani::any(), kani::any());
+    kani::assume(1 <= shorter && shorter < longer && longer <= h);
+    let host = &host[..h];
+    let (short_entry, long_entry) = (&host[h - shorter..], &host[h - longer..]);
+    kani::assume(host_covers(short_entry, host) && host_covers(long_entry, host));
+    assert!(labels(long_entry) > labels(short_entry));
+    // And the entry for every site is less specific than any that names one.
+    assert!(labels(&[]) < labels(short_entry));
+}
+
+/// Which list decides, for every way three entries of each list can cover
+/// a place or not, with any weights.
+///
+/// A place that no entry covers is on neither list. Otherwise it is
+/// allowed exactly when some entry of the allow list that covers it is
+/// more specific than every entry of the block list that covers it. In
+/// every other case, a tie included, it is blocked: an entry of the block
+/// list is overruled only by a more specific one, never by a second
+/// entry, an equal one, or the order the lists are written in.
+#[kani::proof]
+#[kani::unwind(5)]
+fn the_more_specific_entry_decides_and_a_tie_goes_to_the_block_list() {
+    const ENTRIES: usize = 3;
+    // For each entry: whether it covers the place, and its weight.
+    let allow: [(bool, u8, u8); ENTRIES] = kani::any();
+    let block: [(bool, u8, u8); ENTRIES] = kani::any();
+    let weight = |entry: &(bool, u8, u8)| (entry.1 as usize, entry.2 as usize);
+    let best = |list: &[(bool, u8, u8); ENTRIES]| strongest(list.iter().filter(|entry| entry.0).map(weight));
+    let standing = site_standing_of(best(&allow), best(&block));
+
+    let covered = allow.iter().any(|entry| entry.0) || block.iter().any(|entry| entry.0);
+    assert!((standing == SiteStanding::Unlisted) == !covered);
+    let outweighs_every_block =
+        |one: &(bool, u8, u8)| one.0 && block.iter().all(|other| !other.0 || weight(one) > weight(other));
+    let allowed = allow.iter().any(outweighs_every_block);
+    assert!((standing == SiteStanding::Allowed) == allowed);
+    assert!((standing == SiteStanding::Blocked) == (covered && !allowed));
+}
+
+/// What comes of a site's standing, this task's answers and the settings,
+/// for every combination.
+///
+/// A blocked site is refused whatever else holds: no answer, no setting
+/// and no browser makes it usable. A no given during the task is as final
+/// for a site on neither list. A site is used unasked only if it is on the
+/// allow list, or on neither list and the user said yes, or the setting
+/// lets unlisted sites be used, or its question fell to a browser the user
+/// listed for everything. Where only listed sites may be used, nobody is
+/// asked. And that browser changes one thing only: a question into a yes.
+#[kani::proof]
+fn a_site_is_used_only_where_the_lists_or_the_user_allow_it() {
+    let standing = match kani::any::<u8>() % 3 {
+        0 => SiteStanding::Allowed,
+        1 => SiteStanding::Blocked,
+        _ => SiteStanding::Unlisted,
+    };
+    let of = SiteUse {
+        standing,
+        declined: kani::any(),
+        granted: kani::any(),
+        unlisted: any_unlisted(),
+        own_browser: kani::any(),
+    };
+    let verdict = site_verdict(of);
+
+    if standing == SiteStanding::Blocked {
+        assert!(verdict == SiteVerdict::Refuse(SiteRefused::Blocked));
+    }
+    if standing == SiteStanding::Unlisted && of.declined {
+        assert!(verdict == SiteVerdict::Refuse(SiteRefused::Declined));
+    }
+    if verdict == SiteVerdict::Free {
+        let by_the_list = standing == SiteStanding::Allowed;
+        let by_other_means = standing == SiteStanding::Unlisted
+            && !of.declined
+            && (of.granted
+                || of.unlisted == Unlisted::Allow
+                || (of.unlisted == Unlisted::Ask && of.own_browser));
+        assert!(by_the_list || by_other_means);
+    }
+    if of.unlisted == Unlisted::Block {
+        assert!(verdict != SiteVerdict::Ask);
+        if standing == SiteStanding::Unlisted && !of.granted {
+            assert!(matches!(verdict, SiteVerdict::Refuse(_)));
+        }
+    }
+    let elsewhere = site_verdict(SiteUse { own_browser: false, ..of });
+    if verdict != elsewhere {
+        assert!(elsewhere == SiteVerdict::Ask && verdict == SiteVerdict::Free && of.own_browser);
+    }
+}
+
+/// An entry of a list of apps stands for an app exactly when it is the
+/// app's name or its identifier, byte for byte, for every entry, name and
+/// identifier of up to [`TEXT`] bytes. An empty entry stands for no app,
+/// and an app whose identifier is not known is not found through it.
+#[kani::proof]
+#[kani::unwind(8)]
+fn an_app_entry_stands_for_an_app_only_by_its_name_or_its_identifier() {
+    let ((entry, e), (name, n), (id, i)) = (any_text(), any_text(), any_text());
+    let stands = stands_for(&entry[..e], &name[..n], &id[..i]);
+
+    let same = |other: &[u8; TEXT], length: usize| {
+        let mut same = e == length;
+        let mut at = 0;
+        while same && at < e {
+            same = entry[at] == other[at];
+            at += 1;
+        }
+        same
+    };
+    assert!(stands == (e > 0 && (same(&name, n) || (i > 0 && same(&id, i)))));
+}
+
+/// What comes of an app's standing, the right an action needs, this
+/// task's answers and the settings, for every combination.
+///
+/// An app on the list of those never used is refused whatever else holds,
+/// also when it is on the other list too. An app is used unasked only if
+/// its listed right covers the action, or the user said yes during the
+/// task to as much as is asked for, or it is on no list and the setting
+/// lets unlisted apps be used. In particular an app listed for looking is
+/// changed only after a yes to changing. A no to as much as is asked for
+/// or less is final. In a run where nobody is asked, nothing is asked. And
+/// what is asked for is what was decided on: everything for an app on no
+/// list, the action's own right for a listed one.
+#[kani::proof]
+fn an_app_is_used_only_where_the_lists_or_the_user_allow_it() {
+    let (prohibited, allowed) = (kani::any::<bool>(), any_right_or_none());
+    let standing = app_standing_of(prohibited, allowed);
+    // An app on both lists is prohibited; the lists say nothing else.
+    assert!((standing == AppStanding::Prohibited) == prohibited);
+    if !prohibited {
+        assert!(standing == allowed.map_or(AppStanding::Unlisted, AppStanding::Allowed));
+    }
+
+    let of = AppUse {
+        standing,
+        needs: any_right(),
+        declined: any_right_or_none(),
+        granted: any_right_or_none(),
+        unlisted: any_unlisted(),
+        confined: kani::any(),
+    };
+    let verdict = app_verdict(of);
+    let asked = asked_for(standing, of.needs);
+    let listed_covers = matches!(standing, AppStanding::Allowed(right) if right.covers(of.needs));
+    let said_no = of.declined.is_some_and(|declined| asked.covers(declined));
+    let said_yes = of.granted.is_some_and(|granted| granted.covers(asked));
+
+    if prohibited {
+        assert!(verdict == AppVerdict::Refuse(AppRefused::Prohibited));
+    }
+    if verdict == AppVerdict::Free {
+        let by_the_setting =
+            standing == AppStanding::Unlisted && of.unlisted == Unlisted::Allow && !of.confined;
+        assert!(!prohibited && (listed_covers || (!said_no && (said_yes || by_the_setting))));
+    }
+    if standing == AppStanding::Allowed(Right::Read) && of.needs == Right::Full && verdict == AppVerdict::Free
+    {
+        assert!(of.granted == Some(Right::Full));
+    }
+    if said_no && !listed_covers && !prohibited {
+        assert!(verdict == AppVerdict::Refuse(AppRefused::Declined));
+    }
+    if let AppVerdict::Ask { needs, listed } = verdict {
+        assert!(!of.confined && !said_no && !said_yes && !listed_covers);
+        assert!(needs == asked && listed == allowed);
+        assert!(listed.is_some() || of.unlisted == Unlisted::Ask);
+    }
+    if standing == AppStanding::Unlisted && of.unlisted == Unlisted::Block && !said_yes {
+        assert!(matches!(verdict, AppVerdict::Refuse(_)));
     }
 }
 

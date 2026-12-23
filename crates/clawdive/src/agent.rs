@@ -1614,10 +1614,7 @@ impl<'a> Agent<'a> {
     /// like anywhere else, and so is any site when only listed ones may
     /// be used.
     fn site_in(&self, place: &sites::Place, own_browser: bool) -> Ruling<String> {
-        match self.lists.site(place) {
-            Ruling::Ask(_) if own_browser => Ruling::Free,
-            ruling => ruling,
-        }
+        self.lists.site_in(place, own_browser)
     }
 
     /// The names of the apps the user keeps private: the entries that are

@@ -32,6 +32,141 @@ pub enum Standing {
     Unlisted,
 }
 
+/// What happens with a web site or an app that is on none of the user's
+/// lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unlisted {
+    /// The user is asked, once per task.
+    #[default]
+    Ask,
+    /// It is used like a listed one.
+    Allow,
+    /// It is not used, and the user is not asked.
+    Block,
+}
+
+/// Why a site is not used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// It is on the user's list of blocked sites.
+    Blocked,
+    /// The user said no to it during this task.
+    Declined,
+    /// It is on no list, and only listed sites may be used.
+    NotListed,
+}
+
+/// What the lists and this task's answers come to for one use of a site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// It may go ahead without a question.
+    Free,
+    /// The user is to be asked.
+    Ask,
+    /// It must not happen.
+    Refuse(Refused),
+}
+
+/// Everything that decides whether a site may be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Use {
+    /// Where the address stands with the user's two lists.
+    pub standing: Standing,
+    /// The user said no to this site during this task.
+    pub declined: bool,
+    /// The user said yes to this site during this task.
+    pub granted: bool,
+    /// What happens with a site that is on neither list.
+    pub unlisted: Unlisted,
+    /// The page is loaded in a browser that the user's own list of apps
+    /// has for everything: going to pages is part of that.
+    pub own_browser: bool,
+}
+
+/// Decides one use of a site.
+///
+/// A site on the block list is refused, whatever else holds. One on the
+/// allow list is used. For one on neither list, this task's answers come
+/// first, a no before a yes; then the setting for unlisted sites decides,
+/// and a browser the user listed for everything turns its question, and
+/// only its question, into a yes.
+pub fn verdict(of: Use) -> Verdict {
+    match of.standing {
+        Standing::Allowed => Verdict::Free,
+        Standing::Blocked => Verdict::Refuse(Refused::Blocked),
+        Standing::Unlisted if of.declined => Verdict::Refuse(Refused::Declined),
+        Standing::Unlisted if of.granted => Verdict::Free,
+        Standing::Unlisted => match of.unlisted {
+            Unlisted::Allow => Verdict::Free,
+            Unlisted::Ask if of.own_browser => Verdict::Free,
+            Unlisted::Ask => Verdict::Ask,
+            Unlisted::Block => Verdict::Refuse(Refused::NotListed),
+        },
+    }
+}
+
+/// Whether the entry `entry` covers `host`: it is the host itself or the
+/// host is one of its subdomains. The empty entry, which `*` is read as,
+/// covers every host.
+///
+/// A subdomain ends in the entry with a dot in front of it. That dot is
+/// what keeps `example.com` from covering `notexample.com`, and
+/// `github.com` from covering `github.com.sign-in.example`.
+pub fn host_covers(entry: &[u8], host: &[u8]) -> bool {
+    entry.is_empty()
+        || host == entry
+        || host.strip_suffix(entry).is_some_and(|front| front.last() == Some(&b'.'))
+}
+
+/// Whether the entry's path covers `path`: it is the path itself or the
+/// path goes on below it, after a `/`. The empty entry covers every path.
+///
+/// The `/` is what keeps `/rust-lang` from covering `/rust-language`.
+pub fn path_covers(entry: &[u8], path: &[u8]) -> bool {
+    entry.is_empty()
+        || path == entry
+        || path.strip_prefix(entry).is_some_and(|below| below.first() == Some(&b'/'))
+}
+
+/// How many parts a host has, counting from its dots. None for the empty
+/// host of the entry `*`.
+pub fn labels(host: &[u8]) -> usize {
+    if host.is_empty() {
+        0
+    } else {
+        1 + host.iter().filter(|byte| **byte == b'.').count()
+    }
+}
+
+/// How specific an entry is: the parts of its host, then the length of
+/// its path.
+pub type Weight = (usize, usize);
+
+/// The most specific of the entries of one list that cover a place.
+pub fn strongest(covering: impl Iterator<Item = Weight>) -> Option<Weight> {
+    covering.max()
+}
+
+/// Where a place stands, from the most specific entry of each list that
+/// covers it. The more specific one decides, and the block list wins a
+/// tie.
+pub fn standing_of(allow: Option<Weight>, block: Option<Weight>) -> Standing {
+    match (allow, block) {
+        (None, None) => Standing::Unlisted,
+        (Some(_), None) => Standing::Allowed,
+        (None, Some(_)) => Standing::Blocked,
+        (Some(allow), Some(block)) if allow > block => Standing::Allowed,
+        (Some(_), Some(_)) => Standing::Blocked,
+    }
+}
+
+/// Whether `host` is `site` or one of its subdomains, for a site named by
+/// its host alone.
+pub fn within(host: &str, site: &str) -> bool {
+    !site.is_empty() && host_covers(site.as_bytes(), host.as_bytes())
+}
+
 /// The host and path of a web address, in the form the lists are matched
 /// against.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,20 +384,14 @@ impl Pattern {
 
     /// Whether the entry covers `place`.
     pub fn matches(&self, place: &Place) -> bool {
-        let host_fits = self.host.is_empty()
-            || place.host == self.host
-            || place.host.strip_suffix(&self.host).is_some_and(|front| front.ends_with('.'));
-        let path_fits = self.path.is_empty()
-            || place.path == self.path
-            || place.path.strip_prefix(&self.path).is_some_and(|below| below.starts_with('/'));
-        host_fits && path_fits
+        host_covers(self.host.as_bytes(), place.host.as_bytes())
+            && path_covers(self.path.as_bytes(), place.path.as_bytes())
     }
 
     /// How specific the entry is: the parts of its host, then the length
     /// of its path.
-    fn weight(&self) -> (usize, usize) {
-        let labels = if self.host.is_empty() { 0 } else { self.host.split('.').count() };
-        (labels, self.path.len())
+    fn weight(&self) -> Weight {
+        (labels(self.host.as_bytes()), self.path.len())
     }
 
     /// The entry written out.
@@ -309,15 +438,9 @@ impl Rules {
     /// decides, and the block list wins a tie.
     pub fn standing(&self, place: &Place) -> Standing {
         let best = |list: &[Pattern]| {
-            list.iter().filter(|pattern| pattern.matches(place)).map(Pattern::weight).max()
+            strongest(list.iter().filter(|pattern| pattern.matches(place)).map(Pattern::weight))
         };
-        match (best(&self.allow), best(&self.block)) {
-            (None, None) => Standing::Unlisted,
-            (Some(_), None) => Standing::Allowed,
-            (None, Some(_)) => Standing::Blocked,
-            (Some(allow), Some(block)) if allow > block => Standing::Allowed,
-            (Some(_), Some(_)) => Standing::Blocked,
-        }
+        standing_of(best(&self.allow), best(&self.block))
     }
 }
 
@@ -463,5 +586,43 @@ mod tests {
         assert_eq!(host("transcript", true), None);
         assert_eq!(host("file:///etc/passwd", true), None);
         assert_eq!(host("", true), None);
+    }
+
+    #[test]
+    fn the_verdict_on_a_site_follows_the_list_then_the_answers_then_the_setting() {
+        let of = |standing, declined, granted, unlisted, own_browser| {
+            verdict(Use { standing, declined, granted, unlisted, own_browser })
+        };
+        // The block list holds against everything.
+        assert_eq!(
+            of(Standing::Blocked, false, true, Unlisted::Allow, true),
+            Verdict::Refuse(Refused::Blocked)
+        );
+        assert_eq!(of(Standing::Allowed, true, false, Unlisted::Block, false), Verdict::Free);
+        // On neither list: a no before a yes, then the setting.
+        assert_eq!(
+            of(Standing::Unlisted, true, true, Unlisted::Allow, true),
+            Verdict::Refuse(Refused::Declined)
+        );
+        assert_eq!(of(Standing::Unlisted, false, true, Unlisted::Block, false), Verdict::Free);
+        assert_eq!(of(Standing::Unlisted, false, false, Unlisted::Ask, false), Verdict::Ask);
+        assert_eq!(of(Standing::Unlisted, false, false, Unlisted::Ask, true), Verdict::Free);
+        assert_eq!(
+            of(Standing::Unlisted, false, false, Unlisted::Block, true),
+            Verdict::Refuse(Refused::NotListed)
+        );
+    }
+
+    #[test]
+    fn an_entry_covers_at_a_dot_and_at_a_slash_only() {
+        assert!(host_covers(b"example.com", b"example.com"));
+        assert!(host_covers(b"example.com", b"www.example.com"));
+        assert!(!host_covers(b"example.com", b"notexample.com"));
+        assert!(!host_covers(b"example.com", b"example.com.evil.test"));
+        assert!(host_covers(b"", b"anything.test"));
+        assert!(path_covers(b"/rust-lang", b"/rust-lang/cargo"));
+        assert!(!path_covers(b"/rust-lang", b"/rust-language"));
+        assert_eq!((labels(b""), labels(b"localhost"), labels(b"docs.google.com")), (0, 1, 3));
+        assert!(within("api.github.com", "github.com") && !within("github.com", ""));
     }
 }

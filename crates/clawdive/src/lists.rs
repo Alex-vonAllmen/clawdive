@@ -68,10 +68,7 @@ pub fn is_browser(app: &str) -> bool {
     BROWSERS.contains(&apps::plain(app).as_str())
 }
 
-/// Whether `host` is `site` or one of its subdomains.
-fn within(host: &str, site: &str) -> bool {
-    host == site || host.strip_suffix(site).is_some_and(|front| front.ends_with('.'))
-}
+use clawdive_core::sites::within;
 
 /// The lists and this task's answers.
 #[derive(Debug, Clone)]
@@ -186,88 +183,81 @@ impl Lists {
 
     /// What the lists say about using the site at `place`.
     pub fn site(&self, place: &Place) -> Ruling<String> {
+        self.site_in(place, false)
+    }
+
+    /// What the lists say about using the site at `place`. With
+    /// `own_browser`, the page is loaded in a browser that the user's own
+    /// list of apps has for everything, where a site on neither list is
+    /// not asked about. The decision is the core's ([`sites::verdict`]);
+    /// this puts it into words.
+    pub fn site_in(&self, place: &Place, own_browser: bool) -> Ruling<String> {
         let site = place.site();
-        match self.sites.standing(place) {
-            sites::Standing::Allowed => Ruling::Free,
-            sites::Standing::Blocked => Ruling::Refuse(format!(
+        let decided = sites::verdict(sites::Use {
+            standing: self.sites.standing(place),
+            declined: self.sites_no.iter().any(|no| within(&place.host, no)),
+            granted: self.sites_yes.iter().any(|yes| within(&place.host, yes)),
+            unlisted: self.sites_unlisted,
+            own_browser,
+        });
+        match decided {
+            sites::Verdict::Free => Ruling::Free,
+            sites::Verdict::Ask => Ruling::Ask(site),
+            sites::Verdict::Refuse(sites::Refused::Blocked) => Ruling::Refuse(format!(
                 "{site} is on the user's list of blocked sites. ClawDive does not use it, and the user is \
                  not asked. Do not try to reach its content another way, through a cache, an archive, a \
                  proxy or a translation service. Do the task without it, or say that it cannot be done \
                  without it."
             )),
-            sites::Standing::Unlisted => {
-                if self.sites_no.iter().any(|no| within(&place.host, no)) {
-                    return Ruling::Refuse(format!(
-                        "The user declined the use of {site} for this task. Do not try to reach its \
-                         content another way. Go on without it."
-                    ));
-                }
-                if self.sites_yes.iter().any(|yes| within(&place.host, yes)) {
-                    return Ruling::Free;
-                }
-                match self.sites_unlisted {
-                    Unlisted::Allow => Ruling::Free,
-                    Unlisted::Ask => Ruling::Ask(site),
-                    Unlisted::Block => Ruling::Refuse(format!(
-                        "{site} is not on the user's list of sites, and only listed sites may be used. \
-                         The user is not asked. Do the task with the sites that are allowed, or say that \
-                         it needs {site}."
-                    )),
-                }
-            }
+            sites::Verdict::Refuse(sites::Refused::Declined) => Ruling::Refuse(format!(
+                "The user declined the use of {site} for this task. Do not try to reach its content \
+                 another way. Go on without it."
+            )),
+            sites::Verdict::Refuse(sites::Refused::NotListed) => Ruling::Refuse(format!(
+                "{site} is not on the user's list of sites, and only listed sites may be used. The user \
+                 is not asked. Do the task with the sites that are allowed, or say that it needs {site}."
+            )),
         }
     }
 
-    /// What the lists say about an action that needs `needs` in the app
-    /// macOS calls `app`, whose bundle identifier is `id`. `id` is empty
-    /// where the desktop cannot tell it; a list entry that is an
-    /// identifier then does not match.
+    /// What the lists say about an action in `app` that needs `needs`.
+    /// `id` is the app's bundle identifier, empty where it is not known.
+    /// The decision is the core's ([`apps::verdict`]); this puts it into
+    /// words.
     pub fn app(&self, app: &str, id: &str, needs: Right) -> Ruling<OffApp> {
         let name = app.trim().to_string();
         let plain = apps::plain(app);
-        let said = |answers: &[(String, Right)], fits: &dyn Fn(Right) -> bool| {
-            answers.iter().any(|(answered, right)| *answered == plain && fits(*right))
+        let said = |answers: &[(String, Right)]| -> Vec<Right> {
+            answers.iter().filter(|(answered, _)| *answered == plain).map(|(_, right)| *right).collect()
         };
-        let listed = match self.apps.standing(app, id) {
-            apps::Standing::Prohibited => {
-                return Ruling::Refuse(format!(
-                    "{name} is on the user's list of apps that ClawDive never uses. The user is not asked. \
-                     Do the task without it, or say that it cannot be done without it."
-                ))
+        let decided = apps::verdict(apps::Use {
+            standing: self.apps.standing(app, id),
+            needs,
+            // A no to looking covers changing too, so the least declined
+            // counts; a yes to changing covers looking, so the most granted.
+            declined: said(&self.apps_no).into_iter().min(),
+            granted: said(&self.apps_yes).into_iter().max(),
+            unlisted: self.apps_unlisted,
+            confined: self.confined,
+        });
+        match decided {
+            apps::Verdict::Free => Ruling::Free,
+            apps::Verdict::Ask { needs, listed } => {
+                Ruling::Ask(OffApp { name, id: id.trim().to_string(), needs, listed })
             }
-            apps::Standing::Allowed(right) if right.covers(needs) => return Ruling::Free,
-            apps::Standing::Allowed(right) => Some(right),
-            apps::Standing::Unlisted => None,
-        };
-        // An app on no list is asked about once, as a whole: a yes covers
-        // everything in it for the rest of the task, and a no keeps the
-        // agent out of it. Looking and changing are told apart only for an
-        // app the user listed for looking. Asked about apart, opening an
-        // app and then typing in it were two questions about one app.
-        let needs = if listed.is_none() { Right::Full } else { needs };
-        // A no to looking covers changing too; a yes to changing covers looking.
-        if said(&self.apps_no, &|declined| needs.covers(declined)) {
-            return Ruling::Refuse(format!(
+            apps::Verdict::Refuse(apps::Refused::Prohibited) => Ruling::Refuse(format!(
+                "{name} is on the user's list of apps that ClawDive never uses. The user is not asked. \
+                 Do the task without it, or say that it cannot be done without it."
+            )),
+            apps::Verdict::Refuse(apps::Refused::Declined) => Ruling::Refuse(format!(
                 "The user declined this use of {name} for this task. Go on without it."
-            ));
-        }
-        if said(&self.apps_yes, &|granted| granted.covers(needs)) {
-            return Ruling::Free;
-        }
-        let asked = OffApp { name: name.clone(), id: id.trim().to_string(), needs, listed };
-        if self.confined {
-            return Ruling::Refuse(format!(
+            )),
+            apps::Verdict::Refuse(apps::Refused::Confined) => Ruling::Refuse(format!(
                 "{name} may not be used for this in this run: the task runs without questions, and only \
                  the apps it was saved with and the ones on the user's list may be used. Do what the \
                  steps call for with those, or say that the task needs {name}."
-            ));
-        }
-        match (listed, self.apps_unlisted) {
-            // The user gave this app a right, and this goes beyond it:
-            // that is always theirs to decide.
-            (Some(_), _) | (None, Unlisted::Ask) => Ruling::Ask(asked),
-            (None, Unlisted::Allow) => Ruling::Free,
-            (None, Unlisted::Block) => Ruling::Refuse(format!(
+            )),
+            apps::Verdict::Refuse(apps::Refused::NotListed) => Ruling::Refuse(format!(
                 "{name} is not on the user's list of apps, and only listed apps may be used. The user is \
                  not asked. Do the task with the apps that are allowed, or say that it needs {name}."
             )),
