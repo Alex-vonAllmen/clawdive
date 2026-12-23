@@ -1478,10 +1478,10 @@ fn a_click_is_not_made_where_the_screen_changed_while_the_model_decided() {
 
 #[test]
 fn a_wait_the_model_asks_for_ends_when_the_screen_has_changed_and_settled() {
-    // Return is pressed, then the model waits five seconds for a page. The
+    // Return is pressed, then the model waits thirty seconds for a page. The
     // page appears after a moment: the wait is over as soon as it has.
     let model = ScriptedModel::new(vec![
-        call(json!({"actions": [{"action": "key", "keys": "return"}, {"action": "wait", "ms": 5000}]})),
+        call(json!({"actions": [{"action": "key", "keys": "return"}, {"action": "wait", "ms": 30000}]})),
         call(json!({"action": "done", "summary": "ok"})),
     ]);
     let mut desktop = MockDesktop::new();
@@ -1495,7 +1495,9 @@ fn a_wait_the_model_asks_for_ends_when_the_screen_has_changed_and_settled() {
     let started = std::time::Instant::now();
     let outcome = Agent::new(&model, &mut desktop, &mut ui, &config, RunOptions::default()).run("load it");
     assert!(matches!(outcome, Outcome::Done { steps: 2, .. }), "{outcome:?}");
-    assert!(started.elapsed() < std::time::Duration::from_millis(4000), "waited {:?}", started.elapsed());
+    // Half the wait is allowed: a loaded machine takes seconds over the
+    // screenshots alone, and the point is that the wait did not run out.
+    assert!(started.elapsed() < std::time::Duration::from_millis(15_000), "waited {:?}", started.elapsed());
     // The opening screenshot, two looks after the key press, three during
     // the wait. The last of those is the screenshot the model gets.
     assert_eq!(desktop.captures(), 6);

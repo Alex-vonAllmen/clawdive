@@ -2601,9 +2601,15 @@ impl<'a> Agent<'a> {
                         // A program that is not on the user's list is not
                         // put to the user at all: it could not run anyway.
                         if !runner.tools().iter().any(|tool| &tool.name == program) {
+                            // Named, so that the next call uses one of them
+                            // and not the next guess: `open`, then
+                            // `osascript`, cost two calls on a real task.
+                            let names: Vec<&str> =
+                                runner.tools().iter().map(|tool| tool.name.as_str()).collect();
                             let text = format!(
-                                "{program:?} is not one of the tools you may run. Use a listed tool, or \
-                                 \"use_screen\"."
+                                "{program:?} is not one of the tools you may run. The tools are: {}. Use one \
+                                 of them, or \"use_screen\".",
+                                names.join(", ")
                             );
                             self.ui.report(&Report::Result { ok: false, text: "not a listed tool".into() });
                             tried.push(format!("{}: not a listed tool", step.action.describe()));

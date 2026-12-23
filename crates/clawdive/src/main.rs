@@ -1454,7 +1454,7 @@ fn command_record(command: &RecordCommand) -> Result<ExitCode> {
             eprintln!("{} ({} tasks recorded)", dir.display(), tasks.len());
             for task in tasks.iter().skip(tasks.len().saturating_sub(*last)) {
                 println!(
-                    "{}  {:<10}  {:<8}  {}  {}",
+                    "{}  {:<12}  {:<8}  {}  {}",
                     task.at.get(..19).unwrap_or(&task.at),
                     task.outcome.as_deref().unwrap_or("open"),
                     task.origin,

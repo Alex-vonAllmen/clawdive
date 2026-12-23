@@ -81,6 +81,9 @@ const ANYWHERE: &[&str] = &[
     "place your order",
     "empty trash",
     "move to trash",
+    // The same in British English, where the Trash is the Bin.
+    "empty bin",
+    "move to bin",
     // German
     "senden",
     "absenden",
@@ -131,6 +134,7 @@ const AT_THE_START: &[&str] = &[
     "merge",
     "reset",
     "trash",
+    "bin",
     "posten",
     "kommentieren",
     "bestätigen",
@@ -361,5 +365,17 @@ mod tests {
         assert_eq!(targets.pressed_by(Presses::Return), vec![&control("AXButton", "Send")]);
         assert_eq!(targets.pressed_by(Presses::Space), vec![&control("AXButton", "Send")]);
         assert!(KeyTargets::default().pressed_by(Presses::Return).is_empty());
+    }
+
+    #[test]
+    fn the_bin_is_the_trash_in_british_english() {
+        let button = |label: &str| Control { role: "AXButton".into(), label: label.into() };
+        for label in ["Empty Bin", "Empty Bin…", "Move to Bin", "Bin"] {
+            assert!(button(label).consequential_word(&[]).is_some(), "{label}");
+        }
+        // A word that only begins the same way is another word.
+        for label in ["Binary", "Combine", "Robin"] {
+            assert!(button(label).consequential_word(&[]).is_none(), "{label}");
+        }
     }
 }
