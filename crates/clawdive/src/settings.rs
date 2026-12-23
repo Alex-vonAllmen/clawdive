@@ -63,6 +63,7 @@ pub fn describe(file: &Path) -> Value {
         "config": serde_json::to_value(&config).unwrap_or(Value::Null),
         "model_preset": preset_of(&config.model),
         "commander_preset": config.models.commander.as_ref().and_then(preset_of),
+        "pointer_preset": config.models.pointer.as_ref().and_then(preset_of),
         "presets": presets,
     })
 }
@@ -74,6 +75,8 @@ pub struct Changes {
     pub model_preset: Option<Preset>,
     /// Replace `[models.commander]` with this preset's settings.
     pub commander_preset: Option<Preset>,
+    /// Replace `[models.pointer]` with this preset's settings.
+    pub pointer_preset: Option<Preset>,
     /// Settings by dotted path, such as `agent.confirm`. `null` removes
     /// the setting, or the whole section if the path names one.
     pub set: Vec<(String, Value)>,
@@ -140,6 +143,10 @@ pub fn apply(file: &Path, changes: &Changes) -> Result<()> {
     if let Some(preset) = changes.commander_preset {
         let models = table_at(document.as_table_mut(), &["models"])?;
         models.insert("commander", Item::Table(model_table(&preset.model_config())?));
+    }
+    if let Some(preset) = changes.pointer_preset {
+        let models = table_at(document.as_table_mut(), &["models"])?;
+        models.insert("pointer", Item::Table(model_table(&preset.model_config())?));
     }
     for (path, value) in &changes.set {
         let parts: Vec<&str> = path.split('.').collect();
@@ -285,6 +292,24 @@ mod tests {
         assert_eq!(described["problem"], Value::Null);
         assert_eq!(described["config"]["models"]["commander"]["model"], "claude-haiku-5-5");
         assert_eq!(described["presets"].as_array().unwrap().len(), 7);
+
+        // A model that finds positions, with a coordinate system of its own.
+        let pointer = Changes {
+            pointer_preset: preset("openrouter"),
+            ..set(&[
+                ("models.pointer.model", json!("qwen/qwen3-vl-30b-a3b-instruct")),
+                ("models.pointer.coordinates", json!("normalized_1000")),
+            ])
+        };
+        apply(&file, &pointer).unwrap();
+        let chosen = Config::load(&file).unwrap().models.pointer.unwrap();
+        assert_eq!(chosen.model, "qwen/qwen3-vl-30b-a3b-instruct");
+        assert_eq!(chosen.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(describe(&file)["pointer_preset"], "openrouter");
+        assert_eq!(describe(&file)["config"]["models"]["pointer"]["coordinates"], "normalized_1000");
+        apply(&file, &set(&[("models.pointer", Value::Null)])).unwrap();
+        assert!(Config::load(&file).unwrap().models.pointer.is_none());
+        assert_eq!(describe(&file)["pointer_preset"], Value::Null);
 
         apply(&file, &set(&[("models.commander", Value::Null)])).unwrap();
         assert!(Config::load(&file).unwrap().models.commander.is_none());

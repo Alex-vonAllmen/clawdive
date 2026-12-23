@@ -380,6 +380,7 @@ The log and the task records are readable by your account only. Screenshots are 
 | `web`, `applescript` | `[builtins]` | Whether the built-in tools are offered at all | `true` |
 | `audit_log` | `[approval]` | Where the approval log is kept; `"off"` for none | `~/Library/Logs/ClawDive` |
 | `updates` | `[app]` | Whether the app asks GitHub for a newer release by itself | `"off"` |
+| `screen_frame` | `[app]` | A glowing frame around the screen for as long as a task looks at it or acts on it | `true` |
 | `enabled`, `detail` | `[record]` | Whether a record of each task is kept, and whether it holds what models were told and answered or only that they were | `true`, `"actions"` |
 | `in_app` | `[mcp]` | Have the Mac app serve other agents itself while it runs. Off by default. |
 | `allow_lan`, `agent_may_approve` | `[mcp]` | Whether other machines reach the MCP server, and whether a calling agent may answer prompts | `false` |

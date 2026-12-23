@@ -937,6 +937,9 @@ pub fn serve(
         },
         "model": model.describe(),
         "max_steps": config.agent.max_steps,
+        // Whether the host is to draw a frame around the screen while a
+        // task works on it.
+        "screen_frame": config.app.screen_frame,
         // The shortcut the user chose for the host's task window, in the
         // form of a `key` action. Null if it does not parse.
         "shortcut": wire_keys(&config.app.shortcut).ok(),

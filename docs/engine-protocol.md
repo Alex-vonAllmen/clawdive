@@ -30,6 +30,8 @@ The engine's first line is one of:
 
 `build` is the version with the commit it was built from, such as `0.2.0 (fc8bfad71)`, for the host to show. `updates` is `[app] updates` from the config file: `"off"`, `"check"` or `"install"`. A host that offers updates looks for a newer release only when the user asks, or once a day where this is not `"off"`, and does both by running the engine's own commands, `clawdive update check --json` and `clawdive update install --json --app PATH` (see [updates.md](updates.md)); it does not ask anyone itself.
 
+`screen_frame` is `[app] screen_frame`: whether the host is to mark the screen for as long as a task has it. The Mac app draws a glowing frame along the screen's edges from the first `capture`, `perform` or `tree` request of a task (or the first step that runs a script) until `finished`, steady and dim while a `confirm` or `ask` is open or the task is paused. A task that only runs commands shows none.
+
 The message also carries `voice_shortcut`, in the same form or `null`, for a task that is spoken instead of typed, and `voice`, which says how speech becomes text:
 
 ```json

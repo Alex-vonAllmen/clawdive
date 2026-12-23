@@ -159,6 +159,12 @@ public struct SettingsSnapshot: Equatable {
     public var commanderEnabled = false
     public var commanderPreset = ""
     public var commanderModel = ""
+    /// A model of its own for finding positions on the screen: the screen
+    /// model then names what it wants to click, and this one finds it.
+    public var pointerEnabled = false
+    public var pointerPreset = ""
+    public var pointerModel = ""
+    public var pointerCoordinates = "image_pixels"
 
     public var shortcut = "ctrl+alt+c"
     /// Whether the app looks for a newer release by itself: "off",
@@ -176,6 +182,11 @@ public struct SettingsSnapshot: Equatable {
     /// Protocol, and the address it does so on.
     public var agentsInApp = false
     public var agentsListen = "127.0.0.1:7777"
+    /// Whether the agent that started a task may answer its approval
+    /// prompts, beside the screen and the phone.
+    public var agentMayApprove = false
+    /// Whether a frame is drawn around the screen while a task has it.
+    public var screenFrame = true
     public var ntfyTopic = ""
     public var timeoutSecs = 300
 
@@ -277,6 +288,14 @@ public struct SettingsSnapshot: Equatable {
         let agents = section("mcp")
         agentsInApp = (agents["in_app"] as? NSNumber)?.boolValue ?? agentsInApp
         agentsListen = text(agents, "listen", agentsListen)
+        agentMayApprove = (agents["agent_may_approve"] as? NSNumber)?.boolValue ?? agentMayApprove
+        screenFrame = (section("app")["screen_frame"] as? NSNumber)?.boolValue ?? screenFrame
+        if let pointer = section("models")["pointer"] as? JSONObject {
+            pointerEnabled = true
+            pointerPreset = json["pointer_preset"] as? String ?? ""
+            pointerModel = text(pointer, "model")
+            pointerCoordinates = text(pointer, "coordinates", pointerCoordinates)
+        }
         let approval = section("approval")
         ask = text(approval, "ask", ask)
         timeoutSecs = (approval["timeout_secs"] as? NSNumber)?.intValue ?? timeoutSecs
@@ -341,6 +360,22 @@ public struct SettingsSnapshot: Equatable {
         } else if old.commanderEnabled {
             set["models.commander"] = NSNull()
         }
+        if pointerEnabled {
+            if !old.pointerEnabled || pointerPreset != old.pointerPreset {
+                // A preset replaces the whole section, so the model's name
+                // and its coordinate system go in after it.
+                arguments += ["--pointer-preset", pointerPreset.isEmpty ? "anthropic" : pointerPreset]
+                set["models.pointer.model"] = pointerModel
+                set["models.pointer.coordinates"] = pointerCoordinates
+            } else {
+                if pointerModel != old.pointerModel { set["models.pointer.model"] = pointerModel }
+                if pointerCoordinates != old.pointerCoordinates {
+                    set["models.pointer.coordinates"] = pointerCoordinates
+                }
+            }
+        } else if old.pointerEnabled {
+            set["models.pointer"] = NSNull()
+        }
 
         // A new service brings its own coordinate system with it; the
         // choice is only written when it is the one thing that changed.
@@ -359,6 +394,11 @@ public struct SettingsSnapshot: Equatable {
         // The phone's details before the choice to use it, which needs them.
         if ntfyServer != old.ntfyServer { set["approval.ntfy.server"] = ntfyServer }
         if agentsInApp != old.agentsInApp { set["mcp.in_app"] = agentsInApp }
+        if agentsListen != old.agentsListen {
+            set["mcp.listen"] = agentsListen.trimmingCharacters(in: .whitespaces)
+        }
+        if agentMayApprove != old.agentMayApprove { set["mcp.agent_may_approve"] = agentMayApprove }
+        if screenFrame != old.screenFrame { set["app.screen_frame"] = screenFrame }
         if ntfyTopic != old.ntfyTopic { set["approval.ntfy.topic"] = ntfyTopic }
         if ask != old.ask { set["approval.ask"] = ask }
         if timeoutSecs != old.timeoutSecs { set["approval.timeout_secs"] = timeoutSecs }

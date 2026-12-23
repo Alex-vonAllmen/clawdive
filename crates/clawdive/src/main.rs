@@ -208,6 +208,10 @@ enum Command {
         /// Give command-line tools a model of their own, from this preset.
         #[arg(long)]
         commander_preset: Option<String>,
+        /// Give finding positions on the screen a model of its own, from
+        /// this preset.
+        #[arg(long)]
+        pointer_preset: Option<String>,
         /// Config file to change instead of ~/.config/clawdive/config.toml.
         #[arg(long, env = "CLAWDIVE_CONFIG")]
         config: Option<PathBuf>,
@@ -1650,6 +1654,7 @@ fn command_set(
     json: Option<&str>,
     model_preset: Option<&str>,
     commander_preset: Option<&str>,
+    pointer_preset: Option<&str>,
     file: Option<PathBuf>,
 ) -> Result<ExitCode> {
     use clawdive::settings::{self, Changes};
@@ -1665,6 +1670,7 @@ fn command_set(
     let mut changes = Changes {
         model_preset: preset(model_preset)?,
         commander_preset: preset(commander_preset)?,
+        pointer_preset: preset(pointer_preset)?,
         set: Vec::new(),
     };
     if let Some(json) = json {
@@ -1681,7 +1687,8 @@ fn command_set(
             serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
         changes.set.push((path.trim().to_string(), value));
     }
-    if changes.set.is_empty() && changes.model_preset.is_none() && changes.commander_preset.is_none() {
+    let presets = [changes.model_preset, changes.commander_preset, changes.pointer_preset];
+    if changes.set.is_empty() && presets.iter().all(Option::is_none) {
         bail!("nothing to change. Give settings as path=value, such as agent.confirm=always");
     }
     settings::apply(&file, &changes)?;
@@ -2408,6 +2415,7 @@ fn command_calibrate(settings: &Settings, set: bool) -> Result<ExitCode> {
     let changes = clawdive::settings::Changes {
         model_preset: None,
         commander_preset: None,
+        pointer_preset: None,
         set: vec![("model.coordinates".to_string(), serde_json::Value::String(name(chosen).to_string()))],
     };
     clawdive::settings::apply(&file, &changes)?;
@@ -2684,11 +2692,12 @@ fn main() -> ExitCode {
                 None => Err(anyhow::anyhow!("cannot tell where the config file is: HOME is not set")),
             }
         }
-        Command::Set { pairs, json, model_preset, commander_preset, config } => command_set(
+        Command::Set { pairs, json, model_preset, commander_preset, pointer_preset, config } => command_set(
             pairs,
             json.as_deref(),
             model_preset.as_deref(),
             commander_preset.as_deref(),
+            pointer_preset.as_deref(),
             config.clone(),
         ),
         Command::Tools { settings, json: true, .. } => command_tools_json(settings),

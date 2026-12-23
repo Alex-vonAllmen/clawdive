@@ -426,6 +426,9 @@ pub struct AppConfig {
     pub voice_shortcut: String,
     /// Whether the app looks for a newer release by itself.
     pub updates: Updates,
+    /// Draw a frame around the screen while a task works on it, so that
+    /// nobody at the Mac takes the moving pointer for their own doing.
+    pub screen_frame: bool,
 }
 
 /// Whether the app looks for a newer release by itself, and what it does
@@ -449,6 +452,7 @@ impl Default for AppConfig {
             shortcut: "ctrl+alt+c".into(),
             voice_shortcut: "ctrl+alt+v".into(),
             updates: Updates::Off,
+            screen_frame: true,
         }
     }
 }
@@ -1402,6 +1406,10 @@ voice_shortcut = "ctrl+alt+v"
 # the newer release once it is idle, where macOS keeps the app's permissions
 # across the update, and tells you otherwise.
 updates = "off"
+# A glowing frame around the screen for as long as a task looks at it or acts
+# on it, so that it is plain when ClawDive has the screen. It is steady and
+# dimmer while the task waits for you. It is never part of a screenshot.
+screen_frame = true
 
 # Dictating a task in the Mac app. "apple" uses macOS's own speech
 # recognition. With on_device_only it is done on this Mac or not at all:

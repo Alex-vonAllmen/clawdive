@@ -1334,6 +1334,87 @@ final class InstalledAppsTests: XCTestCase {
     }
 }
 
+final class TakeoverSignalTests: XCTestCase {
+    func testTheFrameComesWithTheScreenNotWithTheTask() {
+        var use = ScreenUse.none
+        let after = { (type: String, extra: JSONObject) -> ScreenUse in
+            var message = extra
+            message["type"] = type
+            use = TakeoverSignal.after(message, showing: use)
+            return use
+        }
+        // A command, and a prompt about it: the screen is untouched.
+        XCTAssertEqual(after("step", ["action": "run gh issue list"]), .none)
+        XCTAssertEqual(after("confirm", [:]), .none)
+        // The first look at the screen brings the frame up.
+        XCTAssertEqual(after("capture", [:]), .working)
+        XCTAssertEqual(after("step", ["action": "click at (10, 20)"]), .working)
+        // Waiting for the user, and back to work with the next action.
+        XCTAssertEqual(after("confirm", [:]), .waiting)
+        XCTAssertEqual(after("cancel", [:]), .waiting)
+        XCTAssertEqual(after("perform", [:]), .working)
+        XCTAssertEqual(after("info", ["text": "paused: you are using the mouse"]), .waiting)
+        XCTAssertEqual(after("info", ["text": "a notice"]), .waiting)
+        XCTAssertEqual(after("tree", [:]), .working)
+        XCTAssertEqual(after("ask", [:]), .waiting)
+        // The end takes it down, however the task ended.
+        XCTAssertEqual(after("finished", ["outcome": "failed"]), .none)
+        // A script drives apps too.
+        XCTAssertEqual(after("step", ["action": "run applescript \"tell application ...\""]), .working)
+        XCTAssertEqual(after("fatal", [:]), .none)
+    }
+
+    func testTheFrameIsFourStripsAlongTheEdges() {
+        let screen = CGRect(x: 0, y: 0, width: 1710, height: 1107)
+        let strips = TakeoverSignal.strips(around: screen, thickness: 14)
+        XCTAssertEqual(strips, [
+            CGRect(x: 0, y: 1093, width: 1710, height: 14),
+            CGRect(x: 0, y: 0, width: 1710, height: 14),
+            CGRect(x: 0, y: 0, width: 14, height: 1107),
+            CGRect(x: 1696, y: 0, width: 14, height: 1107),
+        ])
+        // The middle of the screen is under none of them.
+        XCTAssertFalse(strips.contains { $0.contains(CGPoint(x: 855, y: 553)) })
+        XCTAssertTrue(TakeoverSignal.strips(around: .zero, thickness: 14).isEmpty)
+    }
+}
+
+final class SettingsForModelsAndAgentsTests: XCTestCase {
+    private func changes(_ edit: (inout SettingsSnapshot) -> Void) throws -> (arguments: [String], set: JSONObject) {
+        let saved = SettingsSnapshot()
+        var draft = saved
+        edit(&draft)
+        let arguments = try XCTUnwrap(draft.arguments(changingFrom: saved))
+        let index = try XCTUnwrap(arguments.firstIndex(of: "--json"))
+        return (arguments, try XCTUnwrap(Wire.decode(arguments[index + 1])))
+    }
+
+    func testAModelForPositionsIsWrittenWithItsServiceAndCoordinates() throws {
+        let made = try changes {
+            $0.pointerEnabled = true
+            $0.pointerPreset = "openrouter"
+            $0.pointerModel = "qwen/qwen3-vl-30b-a3b-instruct"
+            $0.pointerCoordinates = "normalized_1000"
+        }
+        let flag = try XCTUnwrap(made.arguments.firstIndex(of: "--pointer-preset"))
+        XCTAssertEqual(made.arguments[flag + 1], "openrouter")
+        XCTAssertEqual(made.set["models.pointer.model"] as? String, "qwen/qwen3-vl-30b-a3b-instruct")
+        XCTAssertEqual(made.set["models.pointer.coordinates"] as? String, "normalized_1000")
+    }
+
+    func testTheAddressTheAgentsAnswersAndTheFrameAreSettings() throws {
+        let made = try changes {
+            $0.agentsListen = " 127.0.0.1:7800 "
+            $0.agentMayApprove = true
+            $0.screenFrame = false
+        }
+        XCTAssertEqual(made.set["mcp.listen"] as? String, "127.0.0.1:7800")
+        XCTAssertEqual(made.set["mcp.agent_may_approve"] as? Bool, true)
+        XCTAssertEqual(made.set["app.screen_frame"] as? Bool, false)
+        XCTAssertNil(made.set["mcp.in_app"])
+    }
+}
+
 final class KeyTargetTests: XCTestCase {
     func testAButtonWithoutALabelTakesTheTextInsideIt() {
         let button = ControlInfo(role: "AXButton", label: "")
@@ -1498,7 +1579,7 @@ final class UpdateTests: XCTestCase {
         let index = try XCTUnwrap(arguments.firstIndex(of: "--json"))
         let set = try XCTUnwrap(Wire.decode(arguments[index + 1]))
         XCTAssertEqual(set["mcp.in_app"] as? Bool, true)
-        // The address is shown, not changed from here.
+        // The address is written only when it was changed.
         XCTAssertNil(set["mcp.listen"])
     }
 }

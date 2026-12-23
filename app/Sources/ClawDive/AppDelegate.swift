@@ -121,6 +121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return model
     }()
     private lazy var auditWindow = AuditWindowController(cli: { [weak self] in self?.engineCLI() })
+    /// The frame around the screen while a task has it.
+    private let takeoverFrame = TakeoverFrame()
     private var envFileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/clawdive/env")
     }
@@ -1175,6 +1177,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handle(_ message: JSONObject) {
         guard let engine, let type = message["type"] as? String else { return }
+        // The frame around the screen follows what the task does with it.
+        takeoverFrame.show(TakeoverSignal.after(message, showing: takeoverFrame.shown))
         // Everything that says how the task went is kept, for afterwards.
         if taskRunning, let line = TaskLog.line(for: message) {
             taskLog.note(line)
@@ -1200,6 +1204,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ])
             // A newly started engine says anew whether it serves others.
             agentsItem.isHidden = true
+            // `[app] screen_frame`: the frame around the screen while a
+            // task works on it. An engine that does not say has it on.
+            takeoverFrame.enabled = message["screen_frame"] as? Bool ?? true
             setMood(.idle)
             modelName = message["model"] as? String ?? "model unknown"
             setState("Ready · \(modelName)")
@@ -1646,6 +1653,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func finishTask() {
         let wasRunning = taskRunning
         taskRunning = false
+        // Whatever ended the task, the screen is the user's again.
+        takeoverFrame.show(.none)
         stopItem.isEnabled = false
         if wasRunning {
             setMood(.idle)

@@ -487,7 +487,7 @@ A first version exists (see the decision below) with the shortcut and the text w
 - A settings window and a menu-bar icon exist, and have not been seen on a Mac: they compile and their logic is unit-tested, but layout, wording and behaviour are untried. The window asks the engine for the settings and hands changes back to it, so it never parses the config file itself.
 - The shortcut is set by clicking it and pressing the keys, and shown the way a Mac writes it (⌃⌥C). Any key that produces a character on the keyboard in use can be recorded, punctuation included, as can the named keys (Space, Return, arrows, function keys and the like).
 - An API key entered in the window goes into a plain file readable only by the user, as before. The Keychain is the right place.
-- The window covers the settings most people change, since 22 December 2026 with a switch for serving other agents from the app. The rest (screenshot size, the MCP server's address and whether an agent may answer prompts, extra request headers, the model that finds positions) is in the config file only.
+- The window covers the settings most people change, since 23 December 2026 with the model that finds positions, the address other agents use, whether an agent may answer prompts, and the frame around the screen. The rest (screenshot size, `allow_lan`, extra request headers) is in the config file only.
 - API keys are read from a plain file, `~/.config/clawdive/env`. They belong in the Keychain.
 - The app is signed ad hoc, so macOS asks for its permissions again after every rebuild. A stable signing identity and a notarised release would fix that.
 - There is no settings window; configuration is the same file the command line uses.

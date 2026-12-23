@@ -512,6 +512,18 @@ final class SettingsModel: ObservableObject {
         }
     }
 
+    /// A newly switched-on model for positions starts from the service the
+    /// screen model uses, with a small model that sees pictures.
+    func pointerToggled() {
+        guard draft.pointerEnabled else { return }
+        if draft.pointerPreset.isEmpty {
+            draft.pointerPreset = draft.modelPreset.isEmpty ? "anthropic" : draft.modelPreset
+        }
+        if draft.pointerModel.isEmpty, draft.pointerPreset == "anthropic" {
+            draft.pointerModel = "claude-haiku-5-5"
+        }
+    }
+
     func commanderToggled() {
         if draft.commanderEnabled, draft.commanderPreset.isEmpty {
             draft.commanderPreset = draft.modelPreset.isEmpty ? "anthropic" : draft.modelPreset
@@ -711,6 +723,12 @@ struct SettingsView: View {
                 hint("The shortcut for a spoken task is voice_shortcut under [app] in the config file "
                     + "(Control-Option-V unless changed).")
             }
+            Section("While a task has the screen") {
+                Toggle("Show a glowing frame around the screen", isOn: $model.draft.screenFrame)
+                hint("The frame comes up when a task first looks at the screen or acts on it, pulses while it "
+                    + "works, and is steady and dim while it waits for you. A task that only runs commands "
+                    + "shows none. It is never part of a screenshot.")
+            }
             Section("How far one task may go") {
                 TextField("Steps", value: $model.draft.maxSteps, format: .number)
                 TextField("Cost in dollars", value: $model.draft.maxCost, format: .number.precision(.fractionLength(0...2)))
@@ -779,6 +797,30 @@ struct SettingsView: View {
                 hint("This job reads no screenshots, so a small model is enough and much quicker. Without it, the "
                     + "model above does both jobs.")
             }
+            Section("The model that finds positions on the screen") {
+                Toggle("Use a separate model for this", isOn: $model.draft.pointerEnabled)
+                if model.draft.pointerEnabled {
+                    Picker("Service", selection: $model.draft.pointerPreset) {
+                        if model.draft.pointerPreset.isEmpty {
+                            Text("Choose…").tag("")
+                        }
+                        ForEach(model.draft.presets) { preset in
+                            Text(preset.title).tag(preset.name)
+                        }
+                    }
+                    TextField(
+                        "Model", text: $model.draft.pointerModel, prompt: Text("for example claude-haiku-5-5"))
+                    Picker("Positions on the screen", selection: $model.draft.pointerCoordinates) {
+                        Text("In pixels of the screenshot").tag("image_pixels")
+                        Text("On a grid from 0 to 1000").tag("normalized_1000")
+                    }
+                }
+                hint("The model that works the screen then names what it wants to click, and this one finds it "
+                    + "on the same screenshot. It is for a screen model that reasons well and aims badly. It "
+                    + "costs one more call for each thing clicked, and it needs to see pictures. Claude answers "
+                    + "in pixels; Qwen's vision models on the grid. Not used while the screen model runs on "
+                    + "this Mac and this one does not, since the screenshot would then leave the Mac.")
+            }
             Section("The model that turns speech into text") {
                 Toggle("Use a voice model for spoken tasks", isOn: Binding(
                     get: { model.draft.voiceEngine == "model" },
@@ -811,6 +853,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .onChange(of: model.draft.modelPreset) { model.modelPresetChanged() }
         .onChange(of: model.draft.commanderEnabled) { model.commanderToggled() }
+        .onChange(of: model.draft.pointerEnabled) { model.pointerToggled() }
     }
 
     private var toolList: some View {
@@ -895,6 +938,10 @@ struct SettingsView: View {
             }
             Section("Other agents, such as OpenClaw or Claude Code") {
                 Toggle("Let other agents hand ClawDive tasks while this app runs", isOn: $model.draft.agentsInApp)
+                TextField("Listens on", text: $model.draft.agentsListen, prompt: Text("127.0.0.1:7777"))
+                hint("An address on this Mac and a port. The same address is used by `clawdive mcp --http` "
+                    + "and `clawdive service`. One that other machines can reach is refused unless allow_lan "
+                    + "is set under [mcp] in the config file: nothing on this connection is encrypted.")
                 if model.draft.agentsInApp {
                     LabeledContent("Address") {
                         Text(model.agentsAddress).textSelection(.enabled)
@@ -910,6 +957,12 @@ struct SettingsView: View {
                     + "like one of yours: it is shown on the screen, held to your lists of sites and apps, asked "
                     + "about where yours are, and stopped the same way. Leave this off if you run "
                     + "`clawdive service`: the two would want the same address.")
+                Toggle("Let the agent that started a task answer its approval prompts",
+                       isOn: $model.draft.agentMayApprove)
+                hint("Off, prompts are answered by you alone, here or on your phone. On, the agent may answer "
+                    + "them as well, so that you can approve in the chat you have with it. ClawDive cannot tell "
+                    + "whether the agent asked you or decided by itself: the gate is then only as strong as "
+                    + "that agent's own rules. Each of its answers is logged as the agent's.")
             }
         }
         .formStyle(.grouped)
