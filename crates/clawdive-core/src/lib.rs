@@ -26,6 +26,7 @@ pub mod action;
 pub mod apps;
 pub mod batch;
 pub mod budget;
+pub mod chain;
 pub mod control;
 pub mod extract;
 pub mod geometry;

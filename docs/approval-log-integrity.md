@@ -90,6 +90,18 @@ The command exits with 1 if the chain is broken, if entries are missing from the
 | `given: MISMATCH` | The entry the phone was shown is not in the log with that hash |
 | `Keychain: no record` | Nothing to hold the log's end against on this machine |
 
+### What is proved about the check
+
+The logic of the check is in the core, apart from the hash, and is checked with [Kani](https://model-checking.github.io/kani/) for every input in its range:
+
+- Granted a hash that does not collide, the only file that passes both `chain: intact` and `Keychain: the log ends where it says` is the file that was written. An entry changed, removed, put in or moved, or a whole log written anew with fresh hashes, fails one of the two. This is shown for every log of up to three entries against every file whatever of up to three lines.
+- A log that has only gone on since an anchor was written is told apart from one that was rewritten before it.
+- A log that ends early is reported as missing exactly the entries it lacks.
+
+What this rests on and does not show: that SHA-256 does not collide, which is assumed; the reading of lines and the computing of hashes, which are tested; and the anchor. The proof says what the Keychain's copy is worth if it is intact. It says nothing about someone who rewrites the file and the Keychain item together, which is what the phone's copy is for.
+
+The task record uses the same chain and the same check, for each task's file and for the index.
+
 ## What was looked at and not built
 
 **Signing each entry.** A signature says who wrote an entry; the chain already says that nothing was changed since. A signature only adds something if the key cannot be used by whoever wants to forge. A key in a file or in the Keychain can be used by any program running as you. A key in the Secure Enclave cannot be copied, but it can be used, unless its use is tied to one app's identity or to your fingerprint. Tying it to the app needs a keychain access group, which needs the app to be signed with an Apple Developer ID, which ClawDive is not. Tying it to your fingerprint means Touch ID for every entry. Worth doing once the app has a Developer ID. Not tried.

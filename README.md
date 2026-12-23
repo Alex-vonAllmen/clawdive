@@ -4,7 +4,7 @@ An open-source desktop agent for macOS, built privacy first. You give it a task 
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests every change on macOS and Linux: about 540 tests of the engine, 24 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model, the check of a finished task and the record of each task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests every change on macOS and Linux: about 550 tests of the engine, 27 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model, the check of a finished task and the record of each task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## What it does
 
@@ -444,7 +444,7 @@ The rules that must not be wrong, in a crate that does nothing else. It has no I
 - **Coordinates.** From the model's picture to the screen, in pixels or on a 0 to 1000 grid, never off the screen.
 - **Lists.** Whether a web address or an app is covered by your lists.
 
-Twenty-four properties of these are **proved** with [Kani](https://model-checking.github.io/kani/), a model checker that examines every input, not samples: a consequential action runs only after a yes; a no is never overridden; the gate asks at most once; a credential is filled in unasked only for the task it was given to; a mapped point is always on the screen; a run never exceeds its step budget. [What is verified](#what-is-verified) has the full table and, as important, what the proofs do not cover.
+Twenty-seven properties of these are **proved** with [Kani](https://model-checking.github.io/kani/), a model checker that examines every input, not samples: a consequential action runs only after a yes; a no is never overridden; the gate asks at most once; a credential is filled in unasked only for the task it was given to; a mapped point is always on the screen; a run never exceeds its step budget. [What is verified](#what-is-verified) has the full table and, as important, what the proofs do not cover.
 
 ### The engine: `crates/clawdive`
 
@@ -988,6 +988,9 @@ The safety-critical logic lives in `clawdive-core`, a crate with no I/O and no `
 | A blocked site is refused whatever else holds; a no during the task is final; a site is used unasked only by the allow list, a yes, the setting for unlisted sites, or a browser listed for everything, which changes a question into a yes and nothing else | Every standing, answer and setting |
 | An entry of a list of apps stands for an app only by its name or its identifier, byte for byte; an empty entry stands for none | Every entry, name and identifier of up to six bytes |
 | An app on the never list is refused whatever else holds, also when it is on the other list; an app is used unasked only if its listed right covers the action, the user said yes to as much, or the setting allows unlisted apps; an app listed for looking is changed only after a yes to changing; where nobody is asked, nothing is asked | Every standing, right, answer and setting |
+| Granted a hash that does not collide, the only file that passes both the check of the chain and the comparison with its anchor is the file that was written: an entry changed, removed, put in, moved or replaced shows in one of the two, whatever is done to repair the hashes. A file that has only gone on since the anchor is told apart from one that was rewritten, and one that ends early is missing exactly the difference | Every file of up to three entries as written, against every file whatever of up to three lines |
+| A walk along a chain finds nothing wrong exactly when every entry carries the hash it must, the entries are numbered 1, 2, 3 in order and no line without a hash follows the chain's start; no entry number makes it overflow | Any three lines, any hashes and numbers |
+| A file passes as ending where its anchor says only at that number with that hash | Every length, anchor and answer |
 | In a sequence of actions, nothing is aimed at a screen that an earlier action may have changed; `done` and `ask` run only alone; at most eight run | Every sequence of up to nine actions |
 
 Kani found one real bug during development: an integer overflow in coordinate mapping at extreme sizes. It is fixed and has a regression test.
@@ -1004,7 +1007,8 @@ What the proofs do **not** cover:
 - That the gate applies its rule to an action carrying text (typing, key presses, commands) is tested, not proved; the token proofs cover the pointer actions.
 - The privacy check. That what a guard model did not clear is sent only after a yes is the engine's own code, tested with a scripted guard, and not part of the gate's proofs.
 - The completion check, which is a model's judgement and proves nothing.
-- The chains of the approval log and the task record, which are tested, not proved.
+- The hash. That SHA-256 gives different inputs different results is assumed, as everywhere; the proofs about the chains use a stand-in hash for which it holds by construction, and show that everything built on the hash is sound. Reading the lines of a file and computing the hashes are the engine's and are tested. So is the anchor itself: where it is kept, and that whoever has the user's account can rewrite the file and the Keychain item together.
+- Files longer than three entries. The chain's logic treats every entry alike, so nothing changes with length, but the proof stops there.
 - The macOS layer, the HTTP clients and the agent loop, which are tested but not proved.
 - The compiler. Unlike Anthropic's Rattle, nothing here is verified down to machine code; `rustc` and LLVM are trusted.
 

@@ -13,6 +13,7 @@ use crate::apps::{
 };
 use crate::batch::{plan, Held, Kind, MAX_BATCH};
 use crate::budget::Budget;
+use crate::chain::{against as chain_against, names, number_after, Against, Fault, Follows, Walk};
 use crate::geometry::{in_stop_corner, map_point, CoordSpace, Size};
 use crate::policy::{
     authorize_in, command_risk, credential_risk, decide, key_risk, listed_risk, Authorization, ConfirmMode,
@@ -204,6 +205,275 @@ fn a_key_that_presses_a_consequential_control_is_asked_about() {
     if let Risk::Consequential(_) = before {
         assert!(risk == before);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The chain of the approval log and of the record of tasks.
+//
+// A hash cannot be proved here: that SHA-256 gives two different inputs
+// different results is an assumption about SHA-256, and the whole of what
+// "tamper-evident" means rests on it. What can be proved is everything
+// else: that, granted such a hash, the checks let through one file only,
+// the one that was written.
+//
+// So the proofs use a hash for which the assumption holds by construction.
+// The hash of an entry is the entry together with everything it follows
+// on: the whole history. Two histories have the same hash exactly when
+// they are the same history.
+// ---------------------------------------------------------------------------
+
+/// The most entries a file has in these proofs, written or forged.
+const CHAIN: usize = 3;
+
+/// What an entry holds apart from its hash: the number it carries and its
+/// content. Both go into its hash.
+type Body = (Option<u64>, u8);
+
+/// What a chain starts from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// The first line of a file.
+    Genesis,
+    /// Lines from before the file was chained, by what they say.
+    Earlier(u8),
+}
+
+/// The hash that cannot collide: where the chain started and every entry
+/// since. Slots that are not in use are empty, so that two values are
+/// equal exactly when the histories are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct History {
+    start: Start,
+    bodies: [Body; CHAIN],
+    count: usize,
+}
+
+/// A hash as an entry carries it, or the hash of a history longer than
+/// any file here has room for, which therefore no entry carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ideal {
+    Of(History),
+    TooLong,
+}
+
+const EMPTY: Body = (None, 0);
+
+/// The hash of `body` following on `follows`. `earlier` is what the lines
+/// before the chain say, where there are such lines.
+fn ideal_link(follows: Follows<'_, Ideal>, body: Body, earlier: u8) -> Ideal {
+    let mut history = match follows {
+        Follows::Genesis => History { start: Start::Genesis, bodies: [EMPTY; CHAIN], count: 0 },
+        Follows::Earlier => History { start: Start::Earlier(earlier), bodies: [EMPTY; CHAIN], count: 0 },
+        Follows::Entry(Ideal::Of(history)) => *history,
+        Follows::Entry(Ideal::TooLong) => return Ideal::TooLong,
+    };
+    if history.count == CHAIN {
+        return Ideal::TooLong;
+    }
+    history.bodies[history.count] = body;
+    history.count += 1;
+    Ideal::Of(history)
+}
+
+/// Any hash an entry can carry: any history, in the one form it has.
+fn any_ideal() -> Ideal {
+    let start = if kani::any() { Start::Genesis } else { Start::Earlier(kani::any()) };
+    let count: usize = kani::any();
+    kani::assume(count <= CHAIN);
+    let mut bodies: [Body; CHAIN] = kani::any();
+    let mut at = 0;
+    while at < CHAIN {
+        if at >= count {
+            bodies[at] = EMPTY;
+        }
+        at += 1;
+    }
+    Ideal::Of(History { start, bodies, count })
+}
+
+/// A line of a file as someone might write it: with a hash or without,
+/// and with whatever number, content and hash they like.
+#[derive(Clone, Copy)]
+struct Line {
+    chained: bool,
+    body: Body,
+    hash: Ideal,
+}
+
+fn any_line() -> Line {
+    Line { chained: kani::any(), body: (kani::any(), kani::any()), hash: any_ideal() }
+}
+
+/// The main property of the chain, for a file of up to [`CHAIN`] entries
+/// written the way ClawDive writes it, and any file whatever of up to
+/// [`CHAIN`] lines put in its place: lines with or without a hash, with
+/// any numbers, any content and any hashes.
+///
+/// Granted a hash that does not collide:
+///
+/// * If the check of the chain finds nothing and the file ends where the
+///   anchor says, then the file is the one that was written: the same
+///   number of entries, each with the same number and the same content,
+///   and no line besides. So an entry that was changed, taken out, put in,
+///   moved or replaced, in any combination, with any attempt at repairing
+///   the hashes, shows in one of the two checks.
+/// * If the check finds nothing and the anchor's entry is in the file as
+///   the anchor has it, with more after it, then everything up to that
+///   entry is what was written: the file has only gone on.
+/// * A file with fewer entries than the anchor names is reported as
+///   missing exactly that many from its end.
+#[kani::proof]
+#[kani::unwind(5)]
+fn only_the_file_that_was_written_passes_the_chain_and_its_anchor() {
+    // The file as it was written, and its anchor.
+    let length: usize = kani::any();
+    kani::assume(1 <= length && length <= CHAIN);
+    let mut written: [Body; CHAIN] = [EMPTY; CHAIN];
+    let mut head = Ideal::TooLong;
+    let mut number: Option<u64> = None;
+    let mut at = 0;
+    while at < length {
+        number = Some(number_after(number));
+        written[at] = (number, kani::any());
+        let follows = if at == 0 { Follows::Genesis } else { Follows::Entry(&head) };
+        head = ideal_link(follows, written[at], 0);
+        at += 1;
+    }
+    let anchor = length as u64;
+    assert!(number == Some(anchor));
+
+    // The file as it is found.
+    let lines: usize = kani::any();
+    kani::assume(lines <= CHAIN);
+    let found: [Line; CHAIN] = [any_line(), any_line(), any_line()];
+    let earlier: u8 = kani::any();
+    let mut walk = Walk::<Ideal>::default();
+    let mut at = 0;
+    while at < lines {
+        let line = found[at];
+        if line.chained {
+            walk.entry(&line.hash, line.body.0, |follows| ideal_link(follows, line.body, earlier));
+        } else {
+            walk.unchained();
+        }
+        at += 1;
+    }
+    let entries =
+        found[..lines].iter().filter(|line| line.chained).map(|line| (line.body.0, line.hash == head));
+    let verdict = chain_against(walk.last(), anchor, names(entries, anchor));
+
+    // Whether the first `length` lines found are the entries written.
+    let mut begins_as_written = lines >= length;
+    let mut at = 0;
+    while begins_as_written && at < length {
+        begins_as_written = found[at].chained && found[at].body == written[at];
+        at += 1;
+    }
+    // Each case below does occur: the claims are not empty ones.
+    kani::cover!(walk.intact() && verdict == Against::Matches);
+    kani::cover!(walk.intact() && verdict == Against::Later(true));
+    kani::cover!(walk.intact() && verdict == Against::Rewritten);
+    kani::cover!(!walk.intact() && lines == length);
+    if walk.intact() && verdict == Against::Matches {
+        assert!(lines == length && begins_as_written);
+    }
+    if walk.intact() && verdict == Against::Later(true) {
+        assert!(lines > length && begins_as_written);
+    }
+    if walk.intact() && walk.entries < anchor {
+        assert!(verdict == Against::Missing(anchor - walk.entries));
+    }
+    // And the file that was written does pass.
+    if lines == length && begins_as_written {
+        let mut same_hashes = true;
+        let mut follows_on = Ideal::TooLong;
+        let mut at = 0;
+        while at < length {
+            let follows = if at == 0 { Follows::Genesis } else { Follows::Entry(&follows_on) };
+            follows_on = ideal_link(follows, written[at], 0);
+            same_hashes = same_hashes && found[at].hash == follows_on;
+            at += 1;
+        }
+        if same_hashes {
+            assert!(walk.intact() && verdict == Against::Matches);
+        }
+    }
+}
+
+/// What the walk along a chain reports, for any three lines and whatever
+/// hash each entry would have to carry, with any numbers: nothing is
+/// wrong exactly when no line without a hash comes after the chain has
+/// begun, every entry carries the hash it must, and the entries are
+/// numbered 1, 2, 3 in order. The walk hands each entry the right thing
+/// to follow on: nothing, the lines before the chain, or the hash of the
+/// entry before it. An intact chain ends at the number of its entries.
+/// And no number makes the walk overflow, the largest included.
+#[kani::proof]
+#[kani::unwind(5)]
+fn a_chain_is_intact_exactly_when_every_entry_follows_and_is_numbered_in_order() {
+    // For each line: whether it carries a hash, the hash it carries, the
+    // hash it would have to carry, and its number.
+    let lines: [(bool, u8, u8, Option<u64>); CHAIN] = kani::any();
+    let mut walk = Walk::<u8>::default();
+    let mut as_it_should_be = true;
+    let mut entries: u64 = 0;
+    let mut before: Option<u8> = None;
+    let mut earlier: u64 = 0;
+    for (chained, carried, due, number) in lines {
+        if !chained {
+            let fault = walk.unchained();
+            if before.is_some() {
+                assert!(fault == Some(Fault::Unchained));
+                as_it_should_be = false;
+            } else {
+                assert!(fault.is_none());
+                earlier += 1;
+            }
+            continue;
+        }
+        let faults = walk.entry(&carried, number, |follows| {
+            match (follows, before) {
+                (Follows::Entry(hash), Some(last)) => assert!(*hash == last),
+                (Follows::Genesis, None) => assert!(earlier == 0),
+                (Follows::Earlier, None) => assert!(earlier > 0),
+                _ => panic!("the entry was handed the wrong thing to follow on"),
+            }
+            due
+        });
+        entries += 1;
+        assert!(faults[0].is_some() == (carried != due));
+        assert!(faults[1].is_some() == (number != Some(entries)) || !as_it_should_be);
+        as_it_should_be = as_it_should_be && carried == due && number == Some(entries);
+        before = Some(carried);
+    }
+    assert!(walk.intact() == as_it_should_be);
+    assert!(walk.entries == entries && walk.earlier_lines == earlier);
+    if walk.intact() {
+        assert!(walk.last() == entries);
+        assert!(walk.head().map(|(_, hash)| *hash) == before);
+    }
+}
+
+/// How a file is held against its anchor, for every length, every anchor
+/// and either answer to whether the anchor's entry is in the file as the
+/// anchor has it. A file passes as ending where the anchor says only if
+/// it ends at that number with that hash. One that ends before it is
+/// missing exactly the difference. And an entry that is not there as the
+/// anchor has it is never passed over: the answer says so.
+#[kani::proof]
+fn a_file_is_held_against_its_anchor_by_number_and_hash() {
+    let (last, anchor, same): (u64, u64, bool) = (kani::any(), kani::any(), kani::any());
+    match chain_against(last, anchor, same) {
+        Against::Matches => assert!(last == anchor && same),
+        Against::Rewritten => assert!(last == anchor && !same),
+        Against::Later(found) => assert!(last > anchor && found == same),
+        Against::Missing(count) => assert!(last < anchor && count == anchor - last && count > 0),
+    }
+    // The number a new entry gets is the next one, where there is one.
+    let before: Option<u64> = kani::any();
+    let next = number_after(before);
+    assert!(next >= 1);
+    assert!(before.is_none_or(|before| before == u64::MAX || next == before + 1));
 }
 
 // ---------------------------------------------------------------------------

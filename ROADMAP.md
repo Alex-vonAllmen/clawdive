@@ -30,7 +30,7 @@ What has been confirmed, and how:
 | Claude on the Anthropic API | Used for all hands-on runs (Claude Opus 5.5) |
 | OpenRouter | Four models completed a short task against the live service, with the mock desktop |
 | Ollama | One local model completed a short task against a live server, with the mock desktop |
-| Safety gate, command rule, lists of sites and apps, coordinate mapping, step budget, action sequences | 24 Kani proofs |
+| Safety gate, command rule, lists of sites and apps, the chain of the approval log and the task record, coordinate mapping, step budget, action sequences | 27 Kani proofs |
 | MCP server | Official MCP client SDK 2.4.0 ran tasks over both protocol generations, launched directly and over HTTP; OpenClaw 2026.9.2 connected both ways and listed the tools. One real run over HTTP: an OpenClaw 2026.12.4 agent in a Docker Desktop container started a three-step task on its Mac mini host, which completed |
 | Other models | Fifteen open-weights models tried through ClawDive for clicking, commands and a planted instruction; see [docs/open-weights-models.md](docs/open-weights-models.md) |
 | Not yet on a real Mac, from the night of 22 December 2026 | The audit window in the app (Audit Trail…), and the app serving other agents itself (`[mcp] in_app`): the engine's side is tested against a stand-in for the app, the app's side compiles in CI |

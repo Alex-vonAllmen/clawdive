@@ -31,6 +31,8 @@
 //! on a row of zeros, or, in a log that was begun before there was a
 //! chain, on the hash of everything that was in the file until then.
 
+pub use clawdive_core::chain::Against;
+use clawdive_core::chain::{Fault, Follows, Walk};
 use sha2::{Digest, Sha256};
 
 /// What the first entry of a new log follows on.
@@ -164,7 +166,7 @@ impl Head {
 pub fn next_after(text: &str) -> (String, u64) {
     let last = text.lines().rev().find(|line| !line.trim().is_empty());
     match last.and_then(unseal) {
-        Some((body, chain)) => (chain.to_string(), seq_of(&body).map_or(1, |seq| seq + 1)),
+        Some((body, chain)) => (chain.to_string(), clawdive_core::chain::number_after(seq_of(&body))),
         // An empty log, or one from before there was a chain: the new
         // chain follows on all of it.
         None if text.trim().is_empty() => (GENESIS.to_string(), 1),
@@ -193,11 +195,36 @@ impl Report {
     }
 }
 
+/// What is wrong at a line, in words.
+fn describe(fault: Fault, number: usize, earlier_lines: u64) -> String {
+    match fault {
+        Fault::Unchained => {
+            format!("line {number} has no chain: it was not written by ClawDive, or its chain was taken off")
+        }
+        Fault::FirstDoesNotFollow => format!(
+            "line {number}, the first of the chain, does not follow on the {earlier_lines} line(s) before it: \
+             one of them was changed, or this entry was"
+        ),
+        Fault::DoesNotFollow => format!(
+            "line {number} does not follow on the entry before it: it was changed, or an entry before it was \
+             changed, removed or put in"
+        ),
+        Fault::Number { found: Some(found), expected } => {
+            format!("line {number} is entry {found} where entry {expected} belongs")
+        }
+        Fault::Number { found: None, .. } => format!("line {number} has no entry number"),
+    }
+}
+
 /// Walks the log and checks every link.
+///
+/// What is done with the hashes, which entry has to follow on what, which
+/// number belongs where and what counts as a break, is the core's
+/// ([`clawdive_core::chain`]), where it is proved. Here the lines are read
+/// and the hashes computed.
 pub fn verify(text: &str) -> Report {
     let mut report = Report::default();
-    let mut previous: Option<String> = None;
-    let mut seq = 0u64;
+    let mut walk = Walk::<String>::default();
     let mut offset = 0usize;
     for (index, raw) in text.split_inclusive('\n').enumerate() {
         let start = offset;
@@ -207,84 +234,37 @@ pub fn verify(text: &str) -> Report {
             continue;
         }
         let number = index + 1;
+        let earlier_lines = walk.earlier_lines;
         let Some((body, chain)) = unseal(line) else {
-            if previous.is_none() {
-                report.earlier_lines += 1;
-            } else {
-                report.problems.push(format!(
-                    "line {number} has no chain: it was not written by ClawDive, or its chain was taken off"
-                ));
-            }
+            report.problems.extend(walk.unchained().map(|fault| describe(fault, number, earlier_lines)));
             continue;
         };
-        // The first chained entry follows on everything before it.
-        let expected_previous = previous.clone().unwrap_or_else(|| {
-            if report.earlier_lines == 0 {
-                GENESIS.to_string()
-            } else {
-                hash(&text.as_bytes()[..start])
-            }
+        let faults = walk.entry(&chain.to_string(), seq_of(&body), |follows| match follows {
+            Follows::Genesis => link(GENESIS, &body),
+            // The first chained entry follows on everything before it.
+            Follows::Earlier => link(&hash(&text.as_bytes()[..start]), &body),
+            Follows::Entry(previous) => link(previous, &body),
         });
-        if link(&expected_previous, &body) != chain {
-            report.problems.push(if previous.is_none() && report.earlier_lines > 0 {
-                format!(
-                    "line {number}, the first of the chain, does not follow on the {} line(s) before it: one \
-                     of them was changed, or this entry was",
-                    report.earlier_lines
-                )
-            } else {
-                format!(
-                    "line {number} does not follow on the entry before it: it was changed, or an entry before \
-                     it was changed, removed or put in"
-                )
-            });
-        }
-        let found = seq_of(&body);
-        if found != Some(seq + 1) {
-            report.problems.push(match found {
-                Some(found) => format!("line {number} is entry {found} where entry {} belongs", seq + 1),
-                None => format!("line {number} has no entry number"),
-            });
-        }
-        seq = found.unwrap_or(seq + 1);
-        report.entries += 1;
-        previous = Some(chain.to_string());
-        report.head = Some(Head { seq, chain: chain.to_string() });
+        report
+            .problems
+            .extend(faults.into_iter().flatten().map(|fault| describe(fault, number, earlier_lines)));
     }
+    report.entries = walk.entries;
+    report.earlier_lines = walk.earlier_lines;
+    report.head = walk.head().map(|(seq, chain)| Head { seq, chain: chain.clone() });
     report
-}
-
-/// How a log's last entry stands against an anchor kept elsewhere.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Against {
-    /// The log ends exactly where the anchor says.
-    Matches,
-    /// The log has gone on since the anchor was written. That is what a
-    /// phone notification from earlier shows; `true` if the entry the
-    /// anchor names is in the log with that hash.
-    Later(bool),
-    /// The log ends before the anchor: entries are missing from its end.
-    Missing(u64),
-    /// Same length, another hash: the log was rewritten.
-    Rewritten,
 }
 
 /// Compares a log with an anchor. A short hash in the anchor matches the
 /// start of the full one.
 pub fn against(text: &str, anchor: &Head) -> Against {
-    let report = verify(text);
-    let last = report.head.as_ref().map_or(0, |head| head.seq);
-    if last < anchor.seq {
-        return Against::Missing(anchor.seq - last);
-    }
+    let last = verify(text).head.map_or(0, |head| head.seq);
     // The entry the anchor names, wherever it is in the log.
-    let named = text.lines().filter_map(unseal).find(|(body, _)| seq_of(body) == Some(anchor.seq));
-    let same = named.is_some_and(|(_, chain)| chain.starts_with(&anchor.chain));
-    match (last == anchor.seq, same) {
-        (true, true) => Against::Matches,
-        (true, false) => Against::Rewritten,
-        (false, same) => Against::Later(same),
-    }
+    let entries = text
+        .lines()
+        .filter_map(unseal)
+        .map(|(body, chain)| (seq_of(&body), chain.starts_with(&anchor.chain)));
+    clawdive_core::chain::against(last, anchor.seq, clawdive_core::chain::names(entries, anchor.seq))
 }
 
 #[cfg(test)]

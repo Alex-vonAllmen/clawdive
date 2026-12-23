@@ -160,7 +160,7 @@ struct Writer {
 
 impl Writer {
     fn append(&mut self, mut event: Value) -> Result<()> {
-        let seq = self.seq + 1;
+        let seq = clawdive_core::chain::number_after(Some(self.seq));
         if let Some(fields) = event.as_object_mut() {
             fields.insert("seq".into(), json!(seq));
         }
