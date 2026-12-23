@@ -3194,9 +3194,18 @@ fn mcp_task_outlives_the_call_and_is_polled_then_stopped() {
     // Looking without waiting, and waiting a little.
     let look = client.call("task_status", json!({"wait_secs": 0}));
     assert_eq!(look["structuredContent"]["state"], "running");
-    let later = client.call("task_status", json!({"task_id": id, "wait_secs": 1}));
-    assert_eq!(later["structuredContent"]["state"], "running");
-    assert!(later["structuredContent"]["steps"].as_u64().unwrap() >= 1);
+    // The first step can take a while on a slow machine: a screenshot is
+    // prepared before it. The task runs for twelve seconds at least.
+    let mut tries = 0;
+    let later = loop {
+        let later = client.call("task_status", json!({"task_id": id, "wait_secs": 1}));
+        assert_eq!(later["structuredContent"]["state"], "running", "{later}");
+        tries += 1;
+        if later["structuredContent"]["steps"].as_u64().unwrap() >= 1 || tries >= 10 {
+            break later;
+        }
+    };
+    assert!(later["structuredContent"]["steps"].as_u64().unwrap() >= 1, "{later}");
     assert_eq!(later["structuredContent"]["activity"], "wait 400 ms");
 
     // Stopping it.
@@ -3665,9 +3674,17 @@ fn mcp_over_http_task_outlives_the_request_and_can_be_stopped() {
     assert_eq!(started["structuredContent"]["state"], "running", "{started}");
     let id = started["structuredContent"]["task_id"].clone();
     assert_eq!(server.call("run_task", json!({"task": "another"}))["isError"], true);
-    let later = server.call("task_status", json!({"task_id": id, "wait_secs": 1}));
-    assert_eq!(later["structuredContent"]["state"], "running");
-    assert!(later["structuredContent"]["steps"].as_u64().unwrap() >= 1);
+    // As above: the first step is waited for, not assumed within a second.
+    let mut tries = 0;
+    let later = loop {
+        let later = server.call("task_status", json!({"task_id": id, "wait_secs": 1}));
+        assert_eq!(later["structuredContent"]["state"], "running", "{later}");
+        tries += 1;
+        if later["structuredContent"]["steps"].as_u64().unwrap() >= 1 || tries >= 10 {
+            break later;
+        }
+    };
+    assert!(later["structuredContent"]["steps"].as_u64().unwrap() >= 1, "{later}");
     let stopped = server.call("stop_task", json!({}));
     assert_eq!(stopped["structuredContent"]["state"], "stopped", "{stopped}");
     assert_eq!(stopped["structuredContent"]["summary"], "stop_task was called");
