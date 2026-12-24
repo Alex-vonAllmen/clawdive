@@ -70,6 +70,9 @@ public enum PageAddress {
         guard let app = NSWorkspace.shared.frontmostApplication, isBrowser(bundleID: app.bundleIdentifier) else {
             return nil
         }
+        // Asked with every screenshot, this is also where a browser is
+        // first told to describe its page, well before anything is clicked.
+        AccessibilityWake.frontApp()
         let element = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(element, timeout)
         guard let window = child(of: element, kAXFocusedWindowAttribute) ?? child(of: element, kAXMainWindowAttribute)

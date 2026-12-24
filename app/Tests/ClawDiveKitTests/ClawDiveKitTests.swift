@@ -986,6 +986,16 @@ final class ListsTests: XCTestCase {
         XCTAssertNil(Listing(request: ["app": ["name": "two\nlines"]]))
     }
 
+    func testChromiumBrowsersAreTheOnesAskedToDescribeTheirPages() {
+        for id in ["com.google.Chrome", "com.google.Chrome.canary", "com.brave.Browser", "com.microsoft.edgemac"] {
+            XCTAssertTrue(AccessibilityWake.isChromiumBrowser(id), id)
+        }
+        for id in ["com.apple.Safari", "org.mozilla.firefox", "com.google.chromeremotedesktop", ""] {
+            XCTAssertFalse(AccessibilityWake.isChromiumBrowser(id), id)
+        }
+        XCTAssertFalse(AccessibilityWake.isChromiumBrowser(nil))
+    }
+
     func testOnlyABrowsersWebAddressIsPassedOn() {
         XCTAssertTrue(PageAddress.isBrowser(bundleID: "com.apple.Safari"))
         XCTAssertTrue(PageAddress.isBrowser(bundleID: "com.google.Chrome"))

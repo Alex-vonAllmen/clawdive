@@ -79,14 +79,14 @@ The address is put into one form before it is compared, so that it cannot be dis
 
 1. **`fetch` and `download`.** The address is checked before the command runs. Each redirect on the way is checked again: one to a blocked site is not followed, and one to a site you would be asked about is not followed either, since nobody can be asked in the middle of a request. The model is told the address and can fetch it itself, which puts the question to you.
 2. **An address the agent types.** Text that starts with `https://` or `http://` is an address wherever it is typed. Text like `example.com/page` counts only when a browser is in front, since elsewhere it may be a file name.
-3. **The page a browser shows.** In the Mac app, ClawDive asks the browser in front for the address of its page, with each screenshot and before each action. This is what covers a link the agent clicked, a redirect, a search result.
+3. **The page a browser shows.** ClawDive asks the browser in front for the address of its page, with each screenshot and before each action. This is what covers a link the agent clicked, a redirect, a search result.
    - On a page of a blocked site the browser's window is blacked out in the screenshot before it is sent, so the model does not see the page. Nothing is done on it. The keys that leave it still work: back, close the tab, new tab, the address bar.
    - On a page of a site that is on neither list, the next action is put to you. A no makes the page a blocked one for the rest of the task.
 
 ### What it cannot see
 
 - **A page reached by a link is seen once before you are asked.** The question comes with the first action on the page, and the screenshot the model needs to choose that action has the page in it. To keep unlisted pages from the model altogether, set `unlisted = "block"`: such a page is then blacked out like a blocked one.
-- **The command line has no page check.** Only the Mac app reads the browser's address. From the terminal, the lists cover what the agent fetches and types.
+- **The command line reads the address too**, since 24 December 2026: `clawdive run`, `clawdive mcp` and the service ask the browser in front the same way. Before that only the Mac app did, and from a terminal the lists covered what the agent fetched and typed. This has not run on a real Mac yet.
 - **Only browsers are asked**, and only the window in front. The list of browsers is in `PageAddress.swift`. A page in a browser that is not on it, or one that does not tell macOS where it is, is not checked.
 - **Content that arrives through another site.** The lists go by the address in front. A blocked page read through a search engine's cache, a web archive, a translation service or a link shortener counts as that other site. The model is told not to do this, and it is an instruction, not a barrier.
 - **Tools you listed yourself.** A command-line tool under `[tools]` that reaches the web is yours to judge; its commands are asked about unless you marked them safe. `applescript` is always asked about.

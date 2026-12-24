@@ -394,6 +394,58 @@ pub(crate) fn is_bundle_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+/// The browsers that are asked for the address of their page, by bundle
+/// identifier in lower case. The Mac app keeps the same list.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BROWSER_IDS: &[&str] = &[
+    "com.apple.safari",
+    "com.apple.safaritechnologypreview",
+    "com.google.chrome",
+    "com.google.chrome.beta",
+    "com.google.chrome.canary",
+    "org.chromium.chromium",
+    "org.mozilla.firefox",
+    "org.mozilla.firefoxdeveloperedition",
+    "org.mozilla.nightly",
+    "company.thebrowser.browser",
+    "company.thebrowser.dia",
+    "com.microsoft.edgemac",
+    "com.brave.browser",
+    "com.operasoftware.opera",
+    "com.vivaldi.vivaldi",
+    "com.kagi.kagimacos",
+    "com.duckduckgo.macos.browser",
+    "com.openai.atlas",
+];
+
+/// Whether the app with this bundle identifier is a browser that is asked
+/// where its page is.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_browser_id(id: &str) -> bool {
+    BROWSER_IDS.contains(&id.to_lowercase().as_str())
+}
+
+/// Whether the app with this bundle identifier is a browser built on
+/// Chromium, which describes a page's controls only once it is asked to.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_chromium_browser(id: &str) -> bool {
+    let id = id.to_lowercase();
+    ["com.google.chrome", "org.chromium.chromium", "com.microsoft.edgemac", "com.brave.browser"]
+        .iter()
+        .any(|known| id == *known || id.starts_with(&format!("{known}.")))
+        || ["com.operasoftware.opera", "com.vivaldi.vivaldi", "company.thebrowser.browser"]
+            .contains(&id.as_str())
+}
+
+/// What a browser gave as its page's address, if it is a web address:
+/// trimmed, and cut to a length no real address reaches.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn usable_address(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let lower = raw.to_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")).then(|| raw.chars().take(4096).collect())
+}
+
 /// What the model is told when an app was opened and did not come to the
 /// front. `front` is the identifier of the app that is there instead.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -464,6 +516,31 @@ mod tests {
         assert!(said.contains("com.apple.Terminal is in front, and keys sent now would go there"));
         let unknown = not_in_front("Notes", None, Duration::from_secs(14));
         assert!(unknown.contains("another app may be in front"));
+    }
+
+    #[test]
+    fn browsers_are_known_by_their_identifiers() {
+        assert!(is_browser_id("com.google.Chrome") && is_browser_id("com.apple.Safari"));
+        assert!(!is_browser_id("com.apple.Terminal") && !is_browser_id(""));
+        // The ones that describe a page only when asked.
+        assert!(is_chromium_browser("com.google.Chrome") && is_chromium_browser("com.google.Chrome.canary"));
+        assert!(is_chromium_browser("com.brave.Browser") && is_chromium_browser("com.microsoft.edgemac"));
+        assert!(!is_chromium_browser("com.apple.Safari") && !is_chromium_browser("org.mozilla.firefox"));
+        assert!(!is_chromium_browser("com.google.chromeremotedesktop"));
+    }
+
+    #[test]
+    fn only_a_web_address_counts_as_a_page() {
+        assert_eq!(
+            usable_address("  https://mail.google.com/mail/u/0/#inbox\n").as_deref(),
+            Some("https://mail.google.com/mail/u/0/#inbox")
+        );
+        assert_eq!(usable_address("HTTP://example.com").as_deref(), Some("HTTP://example.com"));
+        for not in ["", "file:///Users/sam/notes.html", "chrome://settings", "about:blank", "mail.google.com"]
+        {
+            assert_eq!(usable_address(not), None, "{not}");
+        }
+        assert_eq!(usable_address(&format!("https://example.com/{}", "a".repeat(9000))).unwrap().len(), 4096);
     }
 
     #[test]

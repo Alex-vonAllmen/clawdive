@@ -56,6 +56,20 @@ public enum ControlInspector {
     /// the main display. `nil` when nothing answers: Accessibility has not
     /// been granted, or the app there draws its own controls.
     public static func control(atX x: Int, y: Int) -> ControlInfo? {
+        guard AccessibilityWake.frontApp() else { return lookUp(atX: x, y: y) }
+        // The app was asked to describe its windows just now, and does so
+        // in its own time: look until something that can be pressed
+        // answers, a few times.
+        var found: ControlInfo?
+        for _ in 0..<AccessibilityWake.tries {
+            Thread.sleep(forTimeInterval: AccessibilityWake.pause)
+            found = lookUp(atX: x, y: y)
+            if let found, pressable.contains(found.role) { break }
+        }
+        return found
+    }
+
+    private static func lookUp(atX x: Int, y: Int) -> ControlInfo? {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, timeout)
         guard var element = hit(in: system, x: x, y: y) else { return nil }
@@ -99,6 +113,7 @@ public enum ControlInspector {
     /// the default button of its window, which Return presses wherever
     /// the focus is. Either can be missing. Read only, like the rest.
     public static func keyTargets() -> (focused: ControlInfo?, defaultButton: ControlInfo?) {
+        if AccessibilityWake.frontApp() { Thread.sleep(forTimeInterval: AccessibilityWake.pause) }
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, timeout)
         guard let value = attribute(system, kAXFocusedUIElementAttribute),

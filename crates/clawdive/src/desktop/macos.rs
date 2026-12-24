@@ -15,7 +15,9 @@ use clawdive_core::control::Control;
 use clawdive_core::geometry::{ScreenPoint, Size};
 use clawdive_core::keys::{Key, KeyCombo, Modifiers};
 use clawdive_core::policy::Approved;
+use core_foundation::array::CFArray;
 use core_foundation::base::{CFRelease, CFType, CFTypeRef, TCFType};
+use core_foundation::boolean::CFBoolean;
 use core_foundation::bundle::{CFBundle, CFBundleGetIdentifier};
 use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
@@ -34,7 +36,7 @@ use core_graphics::window::{
     kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowOwnerName,
     kCGWindowOwnerPID,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -62,6 +64,8 @@ extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementSetAttributeValue(element: CFTypeRef, attribute: CFStringRef, value: CFTypeRef) -> i32;
+    fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
 }
 
 /// `kAXErrorSuccess`.
@@ -73,6 +77,14 @@ const AX_TIMEOUT_SECONDS: f32 = 0.5;
 /// the button or link it belongs to: the text of a button on a web page is
 /// often an element of its own, a few levels inside the button.
 const AX_LEVELS: usize = 5;
+/// How far below a browser's window its page is looked for, and among how
+/// many elements at most. Each one is a question to the browser.
+const AX_PAGE_DEPTH: usize = 12;
+const AX_PAGE_ELEMENTS: usize = 300;
+/// How long an app gets to describe its windows after it was first asked
+/// to, and how often a click's target is looked up again meanwhile.
+const AX_WAKE_PAUSE: Duration = Duration::from_millis(250);
+const AX_WAKE_TRIES: usize = 3;
 
 /// One attribute of an accessibility element, if the app answers.
 fn ax_attribute(element: &CFType, name: &'static str) -> Option<CFType> {
@@ -88,6 +100,121 @@ fn ax_attribute(element: &CFType, name: &'static str) -> Option<CFType> {
     }
     // SAFETY: on success the function hands over an object the caller owns.
     Some(unsafe { CFType::wrap_under_create_rule(value) })
+}
+
+/// The app that has the keyboard's focus, as an accessibility element.
+fn ax_front_app() -> Option<CFType> {
+    // SAFETY: no arguments; the result is checked before use and owned.
+    let system = unsafe { AXUIElementCreateSystemWide() };
+    if system.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null result of a Create function, owned by the caller.
+    let system = unsafe { CFType::wrap_under_create_rule(system) };
+    // SAFETY: `system` is a live accessibility element.
+    unsafe { AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
+    let app = ax_attribute(&system, "AXFocusedApplication")?;
+    // SAFETY: `app` is a live accessibility element.
+    unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
+    Some(app)
+}
+
+/// The process an accessibility element belongs to.
+fn ax_pid(element: &CFType) -> Option<i32> {
+    let mut pid: i32 = 0;
+    // SAFETY: `element` is a live accessibility element and `pid` a valid
+    // place for the result.
+    let status = unsafe { AXUIElementGetPid(element.as_CFTypeRef(), &mut pid) };
+    (status == AX_SUCCESS && pid > 0).then_some(pid)
+}
+
+/// Sets a yes-or-no attribute of an app to yes. Whether the app took it.
+fn ax_switch_on(app: &CFType, name: &'static str) -> bool {
+    let attribute = CFString::from_static_string(name);
+    let yes = CFBoolean::true_value();
+    // SAFETY: all three are live objects for the length of the call.
+    let status = unsafe {
+        AXUIElementSetAttributeValue(app.as_CFTypeRef(), attribute.as_concrete_TypeRef(), yes.as_CFTypeRef())
+    };
+    status == AX_SUCCESS
+}
+
+/// Has the app in front describe what is in its windows, where it does not
+/// by itself. Chrome and the apps built on it say nothing of a page's
+/// buttons and links until something asks them to: a click on "Send" then
+/// lands on nothing that has a name. Asked once per process; `true` when
+/// this call did the asking, after which the app needs a moment.
+fn ax_wake(woken: &mut HashSet<i32>) -> bool {
+    let Some(app) = ax_front_app() else { return false };
+    let Some(pid) = ax_pid(&app) else { return false };
+    if !woken.insert(pid) {
+        return false;
+    }
+    // The attribute made for this, which Chrome and Electron apps know.
+    if ax_switch_on(&app, "AXManualAccessibility") {
+        return true;
+    }
+    // What a screen reader sets. It changes how such an app moves its
+    // windows, so it is kept to the browsers that need it.
+    let id = bundle_id_of_process(pid).unwrap_or_default();
+    super::is_chromium_browser(&id) && ax_switch_on(&app, "AXEnhancedUserInterface")
+}
+
+/// The address of the page in the front window, if the app in front is a
+/// browser and says where it is.
+fn ax_page_address() -> Option<String> {
+    let app = ax_front_app()?;
+    let id = bundle_id_of_process(ax_pid(&app)?)?;
+    if !super::is_browser_id(&id) {
+        return None;
+    }
+    let window = ax_attribute(&app, "AXFocusedWindow").or_else(|| ax_attribute(&app, "AXMainWindow"))?;
+    // Safari and the Chromium browsers name the page's address as the
+    // window's document.
+    if let Some(address) = ax_text(&window, "AXDocument").and_then(|text| super::usable_address(&text)) {
+        return Some(address);
+    }
+    // Otherwise the page itself is asked: the first web area in the
+    // window, searched level by level so that the page is found before a
+    // frame inside it.
+    let mut level = vec![window];
+    let mut seen = 0usize;
+    for _ in 0..AX_PAGE_DEPTH {
+        let mut next = Vec::new();
+        for element in &level {
+            seen += 1;
+            if seen > AX_PAGE_ELEMENTS {
+                return None;
+            }
+            if ax_text(element, "AXRole").as_deref() == Some("AXWebArea") {
+                let address = ax_attribute(element, "AXURL").and_then(|value| {
+                    if let Some(url) = value.downcast::<CFURL>() {
+                        return Some(url.get_string().to_string());
+                    }
+                    value.downcast::<CFString>().map(|text| text.to_string())
+                });
+                return address.and_then(|text| super::usable_address(&text));
+            }
+            if let Some(children) =
+                ax_attribute(element, "AXChildren").and_then(|value| value.downcast::<CFArray>())
+            {
+                for child in children.iter() {
+                    let child: *const c_void = *child;
+                    if !child.is_null() {
+                        // SAFETY: an element of a live array, which owns
+                        // it: taken under the get rule, which retains it
+                        // for as long as it is used here.
+                        next.push(unsafe { CFType::wrap_under_get_rule(child.cast()) });
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        level = next;
+    }
+    None
 }
 
 /// A text attribute of an accessibility element, if it has one.
@@ -425,6 +552,8 @@ pub struct MacDesktop {
     /// The bundle identifier of each process that owned a window, empty
     /// where it has none.
     app_ids: HashMap<i32, String>,
+    /// The processes that were asked to describe their windows.
+    woken: HashSet<i32>,
     /// The screen, held for the task this desktop was opened for.
     _lock: Option<super::lock::DesktopLock>,
 }
@@ -476,7 +605,13 @@ impl MacDesktop {
     /// Reads the keyboard layout. Does not check permissions; see
     /// [`accessibility_granted`] and [`screen_recording_granted`].
     pub fn new(typing: Typing) -> Result<MacDesktop> {
-        Ok(MacDesktop { layout: layout_map(), typing, app_ids: HashMap::new(), _lock: None })
+        Ok(MacDesktop {
+            layout: layout_map(),
+            typing,
+            app_ids: HashMap::new(),
+            woken: HashSet::new(),
+            _lock: None,
+        })
     }
 
     /// Keeps `lock` for as long as this desktop lives.
@@ -744,6 +879,9 @@ fn point(at: ScreenPoint) -> CGPoint {
 
 impl Desktop for MacDesktop {
     fn capture(&mut self) -> Result<RawCapture> {
+        // The app in front is asked to describe its windows as soon as it
+        // is seen, so that it has done so by the time something is clicked.
+        ax_wake(&mut self.woken);
         let bounds = CGDisplay::main().bounds();
         let screen = Size { w: bounds.size.width.round() as u32, h: bounds.size.height.round() as u32 };
         let directory = tempfile::tempdir().context("creating a temporary directory")?;
@@ -817,7 +955,25 @@ impl Desktop for MacDesktop {
     }
 
     fn control_at(&mut self, at: ScreenPoint) -> Option<Control> {
-        ax_control_at(at)
+        if !ax_wake(&mut self.woken) {
+            return ax_control_at(at);
+        }
+        // The app was asked to describe its windows just now, and does so
+        // in its own time: look until something that can be pressed
+        // answers, a few times.
+        let mut found = None;
+        for _ in 0..AX_WAKE_TRIES {
+            sleep(AX_WAKE_PAUSE);
+            found = ax_control_at(at);
+            if found.as_ref().is_some_and(Control::is_pressable) {
+                break;
+            }
+        }
+        found
+    }
+
+    fn page_address(&mut self) -> Option<String> {
+        ax_page_address()
     }
 
     fn windows(&mut self) -> Option<Vec<Window>> {
@@ -833,6 +989,9 @@ impl Desktop for MacDesktop {
     }
 
     fn key_targets(&mut self) -> clawdive_core::control::KeyTargets {
+        if ax_wake(&mut self.woken) {
+            sleep(AX_WAKE_PAUSE);
+        }
         ax_key_targets()
     }
 
