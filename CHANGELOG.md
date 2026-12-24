@@ -36,6 +36,8 @@
 
 **An app that does not come to the front fails the action.** `open_app` used to wait 4 seconds and report success either way, so keys sent next could land in the app that was still in front. It now asks the app forward a second time, waits up to 10 seconds more, and fails with the name of the app that is in front, which ends the call and has the model look again.
 
+**`clawdive doctor --look`.** Waits a few seconds, then says what ClawDive can read of the app in front: whether it took the request to describe its windows, what address its page has, and what is under the pointer, each with the error macOS gave where there was one. For finding out why a button's name or a page is not seen. Nothing is clicked.
+
 **Buttons in Chrome have names, and the command line reads the page's address.** Chrome and apps built on it are asked once to describe their windows, so that a click on "Send" on a web page is known as that and asked about by its label. `clawdive run`, `clawdive mcp` and the service now read the address of the page in front as the Mac app does, so the site lists also cover a page that was already open or reached by a link.
 
 **Phone prompts, after the first real run.** A question waits up to 1.5 seconds after the notification before it, because one sent in the same second as the last answer's notice raised no alert on an iPhone. The Return key reads "then press Return" in the title and in the notice of how a question ended, as it does in the text. Who started a task has a line of its own. A task stopped by the agent that started it, or by that agent's silence, is no longer announced as stopped by the user.

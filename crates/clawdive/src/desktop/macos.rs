@@ -50,6 +50,8 @@ extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
     /// Returns an `AXUIElementRef` the caller owns.
     fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    /// Returns an `AXUIElementRef` the caller owns.
+    fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     /// On success `element` receives an `AXUIElementRef` the caller owns.
     fn AXUIElementCopyElementAtPosition(
@@ -70,6 +72,9 @@ extern "C" {
 
 /// `kAXErrorSuccess`.
 const AX_SUCCESS: i32 = 0;
+/// `kAXErrorFailure` and `kAXErrorNoValue`.
+const AX_FAILURE: i32 = -25200;
+const AX_NO_VALUE: i32 = -25212;
 /// How long an app gets to answer a question about its controls. The
 /// system's default is six seconds, far too long to hold up a click for.
 const AX_TIMEOUT_SECONDS: f32 = 0.5;
@@ -86,8 +91,8 @@ const AX_PAGE_ELEMENTS: usize = 300;
 const AX_WAKE_PAUSE: Duration = Duration::from_millis(250);
 const AX_WAKE_TRIES: usize = 3;
 
-/// One attribute of an accessibility element, if the app answers.
-fn ax_attribute(element: &CFType, name: &'static str) -> Option<CFType> {
+/// One attribute of an accessibility element, or the error macOS gave.
+fn ax_copy(element: &CFType, name: &'static str) -> std::result::Result<CFType, i32> {
     let attribute = CFString::from_static_string(name);
     let mut value: CFTypeRef = std::ptr::null();
     // SAFETY: `element` is a live accessibility element, `attribute` a live
@@ -95,15 +100,23 @@ fn ax_attribute(element: &CFType, name: &'static str) -> Option<CFType> {
     let status = unsafe {
         AXUIElementCopyAttributeValue(element.as_CFTypeRef(), attribute.as_concrete_TypeRef(), &mut value)
     };
-    if status != AX_SUCCESS || value.is_null() {
-        return None;
+    if status != AX_SUCCESS {
+        return Err(status);
+    }
+    if value.is_null() {
+        return Err(AX_NO_VALUE);
     }
     // SAFETY: on success the function hands over an object the caller owns.
-    Some(unsafe { CFType::wrap_under_create_rule(value) })
+    Ok(unsafe { CFType::wrap_under_create_rule(value) })
 }
 
-/// The app that has the keyboard's focus, as an accessibility element.
-fn ax_front_app() -> Option<CFType> {
+/// One attribute of an accessibility element, if the app answers.
+fn ax_attribute(element: &CFType, name: &'static str) -> Option<CFType> {
+    ax_copy(element, name).ok()
+}
+
+/// The element that stands for the whole screen.
+fn ax_system() -> Option<CFType> {
     // SAFETY: no arguments; the result is checked before use and owned.
     let system = unsafe { AXUIElementCreateSystemWide() };
     if system.is_null() {
@@ -113,10 +126,44 @@ fn ax_front_app() -> Option<CFType> {
     let system = unsafe { CFType::wrap_under_create_rule(system) };
     // SAFETY: `system` is a live accessibility element.
     unsafe { AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
-    let app = ax_attribute(&system, "AXFocusedApplication")?;
+    Some(system)
+}
+
+/// The process of the app in front, as the system's own list of running
+/// apps has it.
+fn front_pid() -> Option<i32> {
+    let front = Command::new("/usr/bin/lsappinfo").arg("front").output().ok()?;
+    let asn = String::from_utf8_lossy(&front.stdout).trim().to_string();
+    if asn.is_empty() {
+        return None;
+    }
+    let info = Command::new("/usr/bin/lsappinfo").args(["info", "-only", "pid", &asn]).output().ok()?;
+    super::parse_pid(&String::from_utf8_lossy(&info.stdout))
+}
+
+/// The accessibility element of the app that runs as `pid`.
+fn ax_app_of(pid: i32) -> Option<CFType> {
+    // SAFETY: any number may be passed; the result is checked and owned.
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if app.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null result of a Create function, owned by the caller.
+    let app = unsafe { CFType::wrap_under_create_rule(app) };
     // SAFETY: `app` is a live accessibility element.
     unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
     Some(app)
+}
+
+/// The app in front, as an accessibility element: the one that has the
+/// keyboard's focus, or else the one the system lists as in front.
+fn ax_front_app() -> Option<CFType> {
+    if let Some(app) = ax_system().and_then(|system| ax_attribute(&system, "AXFocusedApplication")) {
+        // SAFETY: `app` is a live accessibility element.
+        unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
+        return Some(app);
+    }
+    ax_app_of(front_pid()?)
 }
 
 /// The process an accessibility element belongs to.
@@ -128,15 +175,19 @@ fn ax_pid(element: &CFType) -> Option<i32> {
     (status == AX_SUCCESS && pid > 0).then_some(pid)
 }
 
-/// Sets a yes-or-no attribute of an app to yes. Whether the app took it.
-fn ax_switch_on(app: &CFType, name: &'static str) -> bool {
+/// Sets a yes-or-no attribute of an app to yes. What macOS answered.
+fn ax_set_yes(app: &CFType, name: &'static str) -> i32 {
     let attribute = CFString::from_static_string(name);
     let yes = CFBoolean::true_value();
     // SAFETY: all three are live objects for the length of the call.
-    let status = unsafe {
+    unsafe {
         AXUIElementSetAttributeValue(app.as_CFTypeRef(), attribute.as_concrete_TypeRef(), yes.as_CFTypeRef())
-    };
-    status == AX_SUCCESS
+    }
+}
+
+/// Sets a yes-or-no attribute of an app to yes. Whether the app took it.
+fn ax_switch_on(app: &CFType, name: &'static str) -> bool {
+    ax_set_yes(app, name) == AX_SUCCESS
 }
 
 /// Has the app in front describe what is in its windows, where it does not
@@ -384,29 +435,175 @@ fn ax_control(element: &CFType) -> Control {
     Control { role, label: label.unwrap_or_default() }
 }
 
+/// The accessibility element at a screen position, or the error macOS
+/// gave.
+fn ax_hit(at: ScreenPoint) -> std::result::Result<CFType, i32> {
+    let system = ax_system().ok_or(AX_FAILURE)?;
+    let mut found: CFTypeRef = std::ptr::null();
+    // SAFETY: `system` is live, and `found` a valid place for the result.
+    let status = unsafe {
+        AXUIElementCopyElementAtPosition(system.as_CFTypeRef(), at.x as f32, at.y as f32, &mut found)
+    };
+    if status != AX_SUCCESS {
+        return Err(status);
+    }
+    if found.is_null() {
+        return Err(AX_NO_VALUE);
+    }
+    // SAFETY: on success the function hands over an element the caller owns.
+    Ok(unsafe { CFType::wrap_under_create_rule(found) })
+}
+
+/// An element in a line: its role and what it is called, where it says.
+fn ax_line(element: &CFType) -> String {
+    let control = ax_control(element);
+    let role = if control.role.is_empty() { "(no role)".to_string() } else { control.role };
+    let label: String = control.label.chars().take(60).collect();
+    if label.is_empty() {
+        role
+    } else {
+        format!("{role} {label:?}")
+    }
+}
+
+/// See [`super::look`].
+pub fn look(wait: Duration, say: &mut dyn FnMut(String)) {
+    use super::ax_error;
+    say(format!(
+        "In {} s this reads the app in front and what is under the pointer. Bring the app forward and \
+         rest the pointer on the button now. Nothing is clicked or typed.",
+        wait.as_secs()
+    ));
+    sleep(wait);
+
+    say(format!("accessibility permitted for this program: {}", accessibility_granted()));
+    let listed = front_pid();
+    say(format!("in front, by the system's list: process {listed:?}"));
+    let focused = ax_system().ok_or(AX_FAILURE).and_then(|system| ax_copy(&system, "AXFocusedApplication"));
+    match &focused {
+        Ok(app) => say(format!("in front, by the keyboard's focus: process {:?}", ax_pid(app))),
+        Err(code) => say(format!("in front, by the keyboard's focus: {}", ax_error(*code))),
+    }
+    let Some(app) = focused.ok().or_else(|| listed.and_then(ax_app_of)) else {
+        say("No app in front could be reached. Nothing more can be read.".into());
+        return;
+    };
+    let pid = ax_pid(&app);
+    let id = pid.and_then(bundle_id_of_process).unwrap_or_default();
+    say(format!(
+        "app: {} (process {pid:?})",
+        if id.is_empty() { "(no identifier found)" } else { id.as_str() }
+    ));
+    say(format!(
+        "  a browser asked for its address: {}; a Chromium browser: {}",
+        super::is_browser_id(&id),
+        super::is_chromium_browser(&id)
+    ));
+
+    // What a task does first: ask the app to describe its windows.
+    let manual = ax_set_yes(&app, "AXManualAccessibility");
+    say(format!("asked to describe its windows (AXManualAccessibility): {}", ax_error(manual)));
+    if manual != AX_SUCCESS && super::is_chromium_browser(&id) {
+        let enhanced = ax_set_yes(&app, "AXEnhancedUserInterface");
+        say(format!("asked the way a screen reader does (AXEnhancedUserInterface): {}", ax_error(enhanced)));
+    }
+    sleep(Duration::from_millis(800));
+
+    // The page's address.
+    let window = ax_copy(&app, "AXFocusedWindow").or_else(|first| {
+        say(format!("focused window: {}", ax_error(first)));
+        ax_copy(&app, "AXMainWindow")
+    });
+    match &window {
+        Err(code) => say(format!("window: {}", ax_error(*code))),
+        Ok(window) => {
+            say(format!("window: {}", ax_line(window)));
+            match ax_copy(window, "AXDocument") {
+                Ok(value) => {
+                    let text = value.downcast::<CFString>().map(|text| text.to_string());
+                    say(format!("  its document: {text:?}"));
+                }
+                Err(code) => say(format!("  its document: {}", ax_error(code))),
+            }
+            match ax_copy(window, "AXChildren") {
+                Ok(value) => {
+                    let roles: Vec<String> = value
+                        .downcast::<CFArray>()
+                        .map(|children| {
+                            children
+                                .iter()
+                                .filter(|child| !child.is_null())
+                                .take(12)
+                                // SAFETY: an element of a live array, taken
+                                // under the get rule as in the search below.
+                                .map(|child| {
+                                    ax_line(&unsafe { CFType::wrap_under_get_rule((*child).cast()) })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    say(format!("  directly inside it: {}", roles.join(", ")));
+                }
+                Err(code) => say(format!("  what is inside it: {}", ax_error(code))),
+            }
+        }
+    }
+    let started = Instant::now();
+    let address = ax_page_address();
+    say(format!("page address, as a task would get it: {address:?} ({} ms)", started.elapsed().as_millis()));
+
+    // What is under the pointer, asked three times: an app that answers
+    // in its own time may say more the second time.
+    let pointer = MacDesktop::source()
+        .ok()
+        .and_then(|source| CGEvent::new(source).ok())
+        .map(|event| event.location())
+        .map(|at| (at.x.round().max(0.0) as u32, at.y.round().max(0.0) as u32));
+    let Some((x, y)) = pointer else {
+        say("The pointer's position could not be read.".into());
+        return;
+    };
+    let at = ScreenPoint { x, y };
+    say(format!("pointer at ({x}, {y})"));
+    for attempt in 1..=3 {
+        let started = Instant::now();
+        match ax_hit(at) {
+            Err(code) => {
+                say(format!("  look {attempt}: {} ({} ms)", ax_error(code), started.elapsed().as_millis()))
+            }
+            Ok(element) => {
+                let mut chain = vec![ax_line(&element)];
+                let mut above = element;
+                for _ in 0..7 {
+                    let Some(parent) = ax_attribute(&above, "AXParent") else { break };
+                    chain.push(ax_line(&parent));
+                    above = parent;
+                }
+                say(format!(
+                    "  look {attempt} ({} ms): {}",
+                    started.elapsed().as_millis(),
+                    chain.join("  <  ")
+                ));
+            }
+        }
+        sleep(Duration::from_millis(250));
+    }
+    match ax_control_at(at) {
+        Some(control) => say(format!(
+            "a click here would be taken as: {} (a word that asks: {:?})",
+            control.describe(),
+            control.consequential_word(&[])
+        )),
+        None => say("a click here would be taken as: nothing that has a name".into()),
+    }
+}
+
 /// The button, link or other control at a screen position, as the
 /// accessibility interface describes it. `None` when nothing answers:
 /// without the Accessibility permission, or for an app that draws its own
 /// controls.
 fn ax_control_at(at: ScreenPoint) -> Option<Control> {
-    // SAFETY: no arguments; the result is checked before use and owned.
-    let system = unsafe { AXUIElementCreateSystemWide() };
-    if system.is_null() {
-        return None;
-    }
-    // SAFETY: a non-null result of a Create function, owned by the caller.
-    let system = unsafe { CFType::wrap_under_create_rule(system) };
-    let mut found: CFTypeRef = std::ptr::null();
-    // SAFETY: `system` is live, and `found` a valid place for the result.
-    let status = unsafe {
-        AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), AX_TIMEOUT_SECONDS);
-        AXUIElementCopyElementAtPosition(system.as_CFTypeRef(), at.x as f32, at.y as f32, &mut found)
-    };
-    if status != AX_SUCCESS || found.is_null() {
-        return None;
-    }
-    // SAFETY: on success the function hands over an element the caller owns.
-    let mut element = unsafe { CFType::wrap_under_create_rule(found) };
+    let mut element = ax_hit(at).ok()?;
 
     // The element under the pointer, or the nearest thing above it that can
     // be pressed. A button without a label of its own takes the first text
@@ -1043,6 +1240,20 @@ mod tests {
             assert!(window.area.w > 0 && window.area.h > 0, "{window:?}");
             assert!(window.id.is_empty() || crate::desktop::is_bundle_id(&window.id), "{window:?}");
         }
+    }
+
+    #[test]
+    fn the_look_at_the_app_in_front_ends_and_says_something() {
+        // Whatever is in front, and with or without the permission: it
+        // has to come back, and say at least where it started and whether
+        // it may look.
+        let mut lines = Vec::new();
+        look(Duration::ZERO, &mut |line| lines.push(line));
+        assert!(lines.len() >= 3, "{lines:?}");
+        assert!(lines[1].starts_with("accessibility permitted for this program: "), "{lines:?}");
+        // The page's address, read as a task does, comes back too.
+        let _ = ax_page_address();
+        let _ = ax_wake(&mut HashSet::new());
     }
 
     #[test]

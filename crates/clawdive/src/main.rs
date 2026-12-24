@@ -96,6 +96,12 @@ enum Command {
     Doctor {
         #[command(flatten)]
         settings: Settings,
+        /// In place of the checks: wait this many seconds, then say what
+        /// ClawDive can read of the app in front, of its page's address
+        /// and of what is under the pointer. For finding out why a
+        /// button's name or a page is not seen. Nothing is clicked.
+        #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "5")]
+        look: Option<u64>,
     },
     /// Find out which coordinate system the model answers in: it is asked
     /// to click a few things on a picture of a screen, in each system.
@@ -2704,7 +2710,11 @@ fn main() -> ExitCode {
         Command::Key { command } => command_key(command),
         Command::Transcribe { file, settings } => command_transcribe(file, settings),
         Command::Service { command } => command_service(command),
-        Command::Doctor { settings } => command_doctor(settings),
+        Command::Doctor { look: Some(seconds), .. } => {
+            clawdive::desktop::look(Duration::from_secs((*seconds).min(60)), &mut |line| println!("{line}"));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Doctor { settings, look: None } => command_doctor(settings),
         Command::Calibrate { settings, set } => command_calibrate(settings, *set),
         Command::Init { preset, path, force } => command_init(*preset, path.clone(), *force),
         Command::Config { settings, json: false } => command_config(settings),

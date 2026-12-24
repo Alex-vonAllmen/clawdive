@@ -462,6 +462,48 @@ pub(crate) fn not_in_front(app: &str, front: Option<&str>, waited: Duration) -> 
     )
 }
 
+/// Extracts the process number from `lsappinfo` output: `"pid"=4711`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_pid(output: &str) -> Option<i32> {
+    let line = output.lines().find(|line| line.contains('='))?;
+    let (_, value) = line.split_once('=')?;
+    value.trim().trim_matches('"').parse::<i32>().ok().filter(|pid| *pid > 0)
+}
+
+/// An accessibility error of macOS in words, with its number.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn ax_error(code: i32) -> String {
+    let name = match code {
+        0 => "ok",
+        -25200 => "failure",
+        -25201 => "illegal argument",
+        -25202 => "the element is gone",
+        -25204 => "the app did not answer in time",
+        -25205 => "the app does not have this attribute",
+        -25208 => "not implemented by the app",
+        -25211 => "accessibility is not permitted for this program",
+        -25212 => "no value",
+        _ => "another error",
+    };
+    format!("{name} ({code})")
+}
+
+/// Says what ClawDive can read of the app in front and of what is under
+/// the pointer, after `wait`: for finding out why a button's label or a
+/// page's address is not found. It reads, and asks the app in front to
+/// describe its windows as a task would; nothing is clicked or typed.
+#[cfg(target_os = "macos")]
+pub fn look(wait: Duration, say: &mut dyn FnMut(String)) {
+    macos::look(wait, say);
+}
+
+/// Says what ClawDive can read of the app in front. Only on macOS.
+#[cfg(not(target_os = "macos"))]
+pub fn look(_wait: Duration, say: &mut dyn FnMut(String)) {
+    say("This looks at the app in front through macOS's accessibility interface, and runs only on a Mac."
+        .into());
+}
+
 /// Extracts the identifier from `lsappinfo` output.
 ///
 /// The first line is `"CFBundleIdentifier"="com.apple.Safari"`. Some macOS
@@ -541,6 +583,17 @@ mod tests {
             assert_eq!(usable_address(not), None, "{not}");
         }
         assert_eq!(usable_address(&format!("https://example.com/{}", "a".repeat(9000))).unwrap().len(), 4096);
+    }
+
+    #[test]
+    fn a_process_number_is_read_from_the_systems_list() {
+        assert_eq!(parse_pid("\"pid\"=4711\n"), Some(4711));
+        assert_eq!(parse_pid("pid = 12"), Some(12));
+        for not in ["", "\"pid\"=[ NULL ]", "\"pid\"=0", "\"pid\"=-3", "nothing here"] {
+            assert_eq!(parse_pid(not), None, "{not}");
+        }
+        assert_eq!(ax_error(-25204), "the app did not answer in time (-25204)");
+        assert_eq!(ax_error(-1), "another error (-1)");
     }
 
     #[test]
