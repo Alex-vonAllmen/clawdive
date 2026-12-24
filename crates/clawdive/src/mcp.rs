@@ -552,7 +552,21 @@ fn conduct(
     let timings = agent.timings;
     let record = agent.record_trace();
     let check = agent.completion.take();
-    notify_finished(&config.approval, &outcome);
+    // The owner's phone is told who stopped a task. Left as the agent
+    // loop words it, a stop by the caller, or by the caller's silence,
+    // would read "stopped by the user", who did nothing.
+    let told = match (&outcome, &lock(progress).stop) {
+        (Outcome::Stopped { steps, .. }, Some(Stop::Client(why))) => Outcome::Stopped {
+            reason: format!("Stopped for the agent that started the task, not by you: {why}."),
+            steps: *steps,
+        },
+        (Outcome::Stopped { steps, .. }, Some(Stop::NeedsInput)) => Outcome::Stopped {
+            reason: "It asked a question, which went back to the agent that started the task.".into(),
+            steps: *steps,
+        },
+        _ => outcome.clone(),
+    };
+    notify_finished(&config.approval, &told);
     Ok(Conducted { outcome, totals, timings, check, record })
 }
 

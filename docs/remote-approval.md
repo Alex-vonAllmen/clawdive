@@ -61,6 +61,7 @@ What this does not protect against: whoever can read your topic can answer in yo
 |---|---|---|
 | A prompt can be answered, on every channel at once | 120 s; 1 to 3600 | `timeout_secs` under `[approval]`, or Settings, Approval |
 | Slack around that span for a reply's stamp on the ntfy server | 2 s before, 2 s after | fixed |
+| A question waits after the notification before it, so that the phone alerts for each | 1.5 s at most | fixed |
 | Listening again after the connection to ntfy drops | every 10 s, until the prompt ends | fixed |
 | ntfy keeps a message, the question included | 12 hours on the public server | the ntfy server's own setting |
 | The Mac app has to show a prompt and send back the answer | 600 s at most, and never longer than `timeout_secs` | fixed |

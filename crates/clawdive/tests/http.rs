@@ -2073,7 +2073,7 @@ fn phone_allows_an_action() {
     assert!(text.starts_with("type \"the launch codes\"\n\nIf you allow: this action runs."), "{text}");
     assert!(text.contains("\nAsked because the model marked this action as consequential."), "{text}");
     assert!(text.contains("\nThe model says: Reply to Sam"), "{text}");
-    assert!(text.contains("\n\nTask: answer Sam."), "{text}");
+    assert!(text.contains("\n\nTask: answer Sam\n"), "{text}");
     assert!(text.contains("\n\nYou can answer for 5 s, until "), "{text}");
     assert!(text.ends_with("Each button works once. No answer declines."), "{text}");
     // The end takes the question's place where the phone's app can do
@@ -2206,6 +2206,53 @@ fn a_prompt_on_the_phone_says_which_task_and_which_step_it_belongs_to() {
         "{text}"
     );
     assert_eq!(published[1]["message"].as_str().unwrap().lines().next(), Some("typing text"));
+}
+
+#[test]
+fn a_question_reads_well_on_a_phone_and_does_not_arrive_with_the_last_answer() {
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    let config = ntfy.config(AskWhere::Remote, 300);
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    let gap = Duration::from_millis(400);
+    let fast = Ntfy::new(&config.ntfy)
+        .unwrap()
+        .with_reconnect_delay(Duration::from_millis(20))
+        .with_question_gap(gap);
+    let task = format!("Open Gmail and write to me. {}", "Say hello. ".repeat(40));
+    let mut ui = ApprovalUi::new(&mut screen, &config, &task)
+        .unwrap()
+        .with_ntfy(fast)
+        .with_origin(clawdive::approval::Origin::Agent("openclaw-bundle-mcp 0.0.0".into()));
+    let mut step = send_step();
+    step.action = Action::Type { text: "https://mail.example.com/#compose\n".into() };
+    assert!(ui.confirm(&step, Reason::Site));
+    // The answer has just been announced. The next question waits a
+    // moment, so that the phone does not get the two at once and show
+    // one alert for both.
+    let asked = std::time::Instant::now();
+    assert!(ui.confirm(&step, Reason::Site));
+    assert!(asked.elapsed() >= gap - Duration::from_millis(50), "{:?}", asked.elapsed());
+    drop(ui);
+
+    let published = ntfy.published();
+    // The Return key is said in words, in the title and where the answer
+    // is announced as in the text: not as a line break spelt out.
+    let title = published[0]["title"].as_str().unwrap();
+    assert!(title.contains("then press Return"), "{title}");
+    let announced = published[1]["message"].as_str().unwrap();
+    assert!(announced.starts_with("type \"https://mail.example.com/#compose\", then press Return"));
+    for text in [title, announced] {
+        assert!(!text.contains("\\n"), "{text}");
+    }
+    // Who started the task has a line of its own, after a task's text
+    // that was cut short.
+    let text = published[0]["message"].as_str().unwrap();
+    assert!(
+        text.contains(
+            "…\nIt was handed over by another agent, which calls itself \"openclaw-bundle-mcp 0.0.0\"."
+        ),
+        "{text}"
+    );
 }
 
 #[test]
@@ -2351,7 +2398,10 @@ fn binary_takes_approval_from_the_phone() {
         let question = published[0]["message"].as_str().unwrap();
         assert!(question.contains("press cmd+delete"));
         // Who started the task, and which step of the run this is.
-        assert!(question.contains("Task: delete it, started from a terminal on the Mac."), "{question}");
+        assert!(
+            question.contains("Task: delete it\nIt was started from a terminal on the Mac."),
+            "{question}"
+        );
         assert!(question.contains("Step 1 of at most 40 in this run."), "{question}");
         let outcome = if allowed { "Allowed from your phone" } else { "Declined from your phone" };
         assert_eq!(published[1]["title"], outcome);

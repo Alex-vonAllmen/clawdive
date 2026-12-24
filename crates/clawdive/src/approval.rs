@@ -30,13 +30,18 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long to wait before listening again after the connection to the
 /// reply topic closes or fails. Public ntfy servers limit how often a client
 /// may connect, so this must not be short.
 const RECONNECT_AFTER: Duration = Duration::from_secs(10);
+/// The least time between a notification and a question that follows it.
+/// A question published in the same second as the notice that the one
+/// before it was answered reached the ntfy server, and no alert for it
+/// came up on an iPhone: the phone showed one notification for the two.
+const QUESTION_GAP: Duration = Duration::from_millis(1500);
 
 /// Random bytes as lowercase hex.
 pub(crate) fn random_hex(bytes: usize) -> Result<String> {
@@ -243,7 +248,9 @@ pub fn notice(asked: &Asked<'_>) -> (String, String) {
     let full = asked.detail == Detail::Full;
     let step = asked.step;
     let title = if full {
-        format!("ClawDive asks: {}", clip(&step.describe(), 70))
+        // In the words of the prompt itself: "then press Return", not a
+        // line break spelt out as two characters.
+        format!("ClawDive asks: {}", clip(&step.describe_for_approval(200), 70))
     } else {
         format!("ClawDive asks: allow {}?", kind_of(&step.action))
     };
@@ -272,7 +279,14 @@ pub fn notice(asked: &Asked<'_>) -> (String, String) {
             }
         }
         (Some(_), false) => text.push_str(&format!("Task: a saved task{from}.")),
-        (None, true) => text.push_str(&format!("Task: {}{from}.", clip(asked.task, 200))),
+        (None, true) => {
+            // Who started it gets a line of its own: after a task's text
+            // that had to be cut short, it would read as part of the task.
+            text.push_str(&format!("Task: {}", clip(asked.task, 200)));
+            if !origin.is_empty() {
+                text.push_str(&format!("\nIt was {origin}."));
+            }
+        }
         (None, false) => text.push_str(&format!("Task: one{from}.")),
     }
     if let Some((number, most)) = asked.number {
@@ -336,7 +350,7 @@ fn outcome_notice(
         (_, None) => ("Declined: the question could not be put".to_string(), "x", 3),
     };
     let what = match detail {
-        Detail::Full => clip(&step.describe(), 200),
+        Detail::Full => clip(&step.describe_for_approval(200), 200),
         Detail::Minimal => kind_of(&step.action).to_string(),
     };
     let mut text = format!("{what}\n\nThe buttons of the question do nothing any more.");
@@ -418,6 +432,9 @@ pub struct Ntfy {
     token: Option<String>,
     client: Arc<JsonClient>,
     reconnect_after: Duration,
+    /// When this connection last published anything.
+    published: Mutex<Option<Instant>>,
+    question_gap: Duration,
 }
 
 impl Ntfy {
@@ -440,6 +457,8 @@ impl Ntfy {
             token,
             client: Arc::new(JsonClient::new(Duration::from_secs(30))?),
             reconnect_after: RECONNECT_AFTER,
+            published: Mutex::new(None),
+            question_gap: QUESTION_GAP,
         })
     }
 
@@ -456,11 +475,28 @@ impl Ntfy {
         }
     }
 
+    /// Leaves less room between a notification and a question. For tests.
+    pub fn with_question_gap(mut self, gap: Duration) -> Ntfy {
+        self.question_gap = gap;
+        self
+    }
+
     fn publish(&self, mut message: Value) -> Result<Value> {
         message["topic"] = json!(self.topic);
         // ntfy takes a JSON message at the server's root, not the topic's URL.
         let url = format!("{}/", self.server);
-        Ok(self.client.post(&url, &self.headers(), &message)?)
+        let sent = self.client.post(&url, &self.headers(), &message)?;
+        *self.published.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        Ok(sent)
+    }
+
+    /// Waits until a question can follow what was published last without
+    /// arriving on the phone in the same moment.
+    fn keep_apart(&self) {
+        let last = *self.published.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(wait) = last.and_then(|last| self.question_gap.checked_sub(last.elapsed())) {
+            std::thread::sleep(wait);
+        }
     }
 
     /// Sends a plain notification.
@@ -505,6 +541,7 @@ impl Ntfy {
             }
             action
         };
+        self.keep_apart();
         let sent = self.publish(json!({
             "title": title,
             "message": text,
