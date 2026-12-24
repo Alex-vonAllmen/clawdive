@@ -135,14 +135,12 @@ impl Print {
                 bottom = bottom.max(row + 1);
             }
         }
-        (right > left).then(|| {
-            [
-                left as f32 / columns as f32,
-                top as f32 / rows as f32,
-                right as f32 / columns as f32,
-                bottom as f32 / rows as f32,
-            ]
-        })
+        (right > left).then_some([
+            left as f32 / columns as f32,
+            top as f32 / rows as f32,
+            right as f32 / columns as f32,
+            bottom as f32 / rows as f32,
+        ])
     }
 
     /// The share of cells, 0 to 1, whose brightness differs noticeably.
