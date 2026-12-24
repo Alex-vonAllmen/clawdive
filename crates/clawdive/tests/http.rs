@@ -1870,6 +1870,9 @@ enum Phone {
     /// Taps Allow, but only after the reply topic has been listened to this
     /// many times.
     AllowAfterPolls(usize),
+    /// A reply with the right code that the server took in long after the
+    /// question ran out, and delivers now.
+    AllowTooLate,
 }
 
 const TOPIC: &str = "clawdive-test-0123456789abcdef";
@@ -1917,9 +1920,15 @@ impl FakeNtfy {
                 } else if url.starts_with(&format!("/{TOPIC}-reply/json")) {
                     let mut polls = polls_in.lock().unwrap();
                     polls.push(url.clone());
-                    let answer =
-                        |text: String| json!({"event": "message", "message": text}).to_string() + "\n";
+                    // As ntfy sends a reply: with its own id and the second
+                    // it took it in, one after the question.
+                    let stamped = |text: String, time: i64| {
+                        json!({"id": "reply7", "time": time, "event": "message", "message": text}).to_string()
+                            + "\n"
+                    };
+                    let answer = |text: String| stamped(text, 1_700_000_001);
                     match phone {
+                        Phone::AllowTooLate => stamped(format!("allow {code}"), 1_700_090_000),
                         Phone::Allow => answer(format!("allow {code}")),
                         Phone::Deny => answer(format!("deny {code}")),
                         Phone::Silent => String::new(),
@@ -2051,15 +2060,34 @@ fn phone_allows_an_action() {
     assert_eq!(screen.blocking_confirms, 0);
     assert!(screen.infos.iter().any(|info| info == "allowed from your phone"), "{:?}", screen.infos);
 
+    // The question, and then how it ended.
     let published = ntfy.published();
-    assert_eq!(published.len(), 1);
+    assert_eq!(published.len(), 2, "{published:?}");
     let question = &published[0];
     assert_eq!(question["topic"], TOPIC);
-    assert_eq!(question["title"], "ClawDive: allow this action?");
+    assert_eq!(question["title"], "ClawDive asks: type \"the launch codes\"");
     assert_eq!(question["priority"], 4);
     let text = question["message"].as_str().unwrap();
-    assert!(text.contains("type \"the launch codes\""), "{text}");
-    assert!(text.contains("Reply to Sam"));
+    // What is to be done, what a yes does, why it is asked, what it is
+    // for, which task, and for how long the question stands.
+    assert!(text.starts_with("type \"the launch codes\"\n\nIf you allow: this action runs."), "{text}");
+    assert!(text.contains("\nAsked because the model marked this action as consequential."), "{text}");
+    assert!(text.contains("\nThe model says: Reply to Sam"), "{text}");
+    assert!(text.contains("\n\nTask: answer Sam."), "{text}");
+    assert!(text.contains("\n\nYou can answer for 5 s, until "), "{text}");
+    assert!(text.ends_with("Each button works once. No answer declines."), "{text}");
+    // The end takes the question's place where the phone's app can do
+    // that, by its sequence; it has no buttons, and does not ring.
+    let outcome = &published[1];
+    assert_eq!(outcome["title"], "Allowed from your phone");
+    assert_eq!(outcome["sequence_id"], question["sequence_id"]);
+    assert!(question["sequence_id"].as_str().unwrap().starts_with("clawdive-"));
+    assert!(outcome.get("actions").is_none());
+    assert_eq!(outcome["priority"], 2);
+    assert!(outcome["message"]
+        .as_str()
+        .unwrap()
+        .contains("The buttons of the question do nothing any more."));
 
     // Two buttons that post this question's code to the reply topic.
     let actions = question["actions"].as_array().unwrap();
@@ -2097,7 +2125,87 @@ fn no_answer_or_a_wrong_code_declines() {
         assert!(screen.infos.iter().any(|info| info.contains("no answer in time")), "{:?}", screen.infos);
         // It kept listening until the time ran out.
         assert!(ntfy.polls.lock().unwrap().len() > 3);
+        // And the phone is told that the question is over.
+        let published = ntfy.published();
+        assert_eq!(published.len(), 2, "{published:?}");
+        assert_eq!(published[1]["title"], "Expired and declined: nobody answered in 1 s");
+        assert_eq!(published[1]["sequence_id"], published[0]["sequence_id"]);
     }
+}
+
+#[test]
+fn a_reply_the_server_took_in_after_the_question_ran_out_does_not_count() {
+    // The code is right. The server's own stamp on the reply is a day
+    // after the question: a reply held back and delivered late, or one
+    // replayed. It is not an answer.
+    let ntfy = FakeNtfy::start(Phone::AllowTooLate);
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    assert!(!approve(&ntfy, &ntfy.config(AskWhere::Remote, 1), &mut screen));
+    assert!(screen.infos.iter().any(|info| info.contains("no answer in time")), "{:?}", screen.infos);
+    assert!(!screen.infos.iter().any(|info| info.contains("from your phone")), "{:?}", screen.infos);
+}
+
+#[test]
+fn a_prompt_on_the_phone_says_which_task_and_which_step_it_belongs_to() {
+    use clawdive::approval::Origin;
+    use clawdive::ui::{Context, Report};
+    let ntfy = FakeNtfy::start(Phone::Deny);
+    let config = ntfy.config(AskWhere::Remote, 300);
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    let fast = Ntfy::new(&config.ntfy).unwrap().with_reconnect_delay(Duration::from_millis(20));
+    let mut ui = ApprovalUi::new(&mut screen, &config, "weekly report")
+        .unwrap()
+        .with_ntfy(fast)
+        .with_origin(Origin::Schedule);
+    // What the agent tells its interface as a saved task runs.
+    ui.context(&Context::SavedTask { name: "Weekly report".into(), steps: 4 });
+    ui.context(&Context::SavedSteps { from: 3, to: 3, about: "Send the mail to the team".into() });
+    ui.report(&Report::Step { number: 7, max: 40, note: None, action: "type".into() });
+    assert!(!ui.confirm(&send_step(), Reason::EveryAction));
+    drop(ui);
+    let text = ntfy.published()[0]["message"].as_str().unwrap().to_string();
+    assert!(
+        text.contains(
+            "Task: \"Weekly report\", a saved task of 4 steps, started by its schedule, with nobody at the \
+             Mac asking for it now.\nIt is at step 3: Send the mail to the team\nStep 7 of at most 40 in this \
+             run."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("If you allow: this one action runs. The next one is asked about again."),
+        "{text}"
+    );
+    assert!(text.contains("You can answer for 5 min, until "), "{text}");
+
+    // With little detail asked for, nothing of the task or the action
+    // goes through the server: what kind of action, what kind of task.
+    let ntfy = FakeNtfy::start(Phone::Deny);
+    let mut config = ntfy.config(AskWhere::Remote, 300);
+    config.ntfy.detail = clawdive::config::Detail::Minimal;
+    let mut screen = ScreenUi::new(Screen::Blocking(true));
+    let fast = Ntfy::new(&config.ntfy).unwrap().with_reconnect_delay(Duration::from_millis(20));
+    let mut ui = ApprovalUi::new(&mut screen, &config, "weekly report")
+        .unwrap()
+        .with_ntfy(fast)
+        .with_origin(Origin::Agent("OpenClaw 2026.12.4".into()));
+    ui.context(&Context::SavedTask { name: "Weekly report".into(), steps: 4 });
+    assert!(!ui.confirm(&send_step(), Reason::EveryAction));
+    drop(ui);
+    let published = ntfy.published();
+    let all = published.iter().map(Value::to_string).collect::<String>();
+    for kept in ["launch codes", "Weekly report", "Reply to Sam", "weekly report"] {
+        assert!(!all.contains(kept), "{kept} went through the server: {all}");
+    }
+    assert_eq!(published[0]["title"], "ClawDive asks: allow typing text?");
+    let text = published[0]["message"].as_str().unwrap();
+    assert!(
+        text.contains(
+            "Task: a saved task, handed over by another agent, which calls itself \"OpenClaw 2026.12.4\"."
+        ),
+        "{text}"
+    );
+    assert_eq!(published[1]["message"].as_str().unwrap().lines().next(), Some("typing text"));
 }
 
 #[test]
@@ -2156,9 +2264,9 @@ fn asked_on_both_the_screen_answers_first_and_the_phone_is_told() {
         assert!(!*screen.cancelled.lock().unwrap());
         let published = ntfy.published();
         assert_eq!(published.len(), 2);
-        assert_eq!(published[1]["title"], "ClawDive: answered on the Mac");
-        let told = published[1]["message"].as_str().unwrap();
-        assert_eq!(told.contains("allowed"), answer);
+        let title = if answer { "Allowed on the Mac" } else { "Declined on the Mac" };
+        assert_eq!(published[1]["title"], title);
+        assert_eq!(published[1]["sequence_id"], published[0]["sequence_id"]);
     }
 }
 
@@ -2237,14 +2345,20 @@ fn binary_takes_approval_from_the_phone() {
         assert_eq!(stderr.contains("allowed from your phone"), allowed, "stderr: {stderr}");
         assert_eq!(stderr.contains("declined by the user"), !allowed, "stderr: {stderr}");
 
-        // The question, then a notification that the task ended.
+        // The question, how it ended, then a notification that the task ended.
         let published = ntfy.published();
-        assert_eq!(published.len(), 2, "{published:?}");
-        assert!(published[0]["message"].as_str().unwrap().contains("press cmd+delete"));
-        assert_eq!(published[1]["title"], "ClawDive finished");
+        assert_eq!(published.len(), 3, "{published:?}");
+        let question = published[0]["message"].as_str().unwrap();
+        assert!(question.contains("press cmd+delete"));
+        // Who started the task, and which step of the run this is.
+        assert!(question.contains("Task: delete it, started from a terminal on the Mac."), "{question}");
+        assert!(question.contains("Step 1 of at most 40 in this run."), "{question}");
+        let outcome = if allowed { "Allowed from your phone" } else { "Declined from your phone" };
+        assert_eq!(published[1]["title"], outcome);
+        assert_eq!(published[2]["title"], "ClawDive finished");
         // A task that ends right after a no was not achieved.
         let ended = if allowed { "Finished the job." } else { "Not achieved: Finished the job." };
-        assert_eq!(published[1]["message"], ended);
+        assert_eq!(published[2]["message"], ended);
     }
 }
 
@@ -2684,6 +2798,11 @@ fn binary_logs_phone_approvals_and_shows_the_log() {
     assert_eq!(records[0]["timeout_secs"], 20);
     assert_eq!(records[1]["event"], "approved");
     assert_eq!(records[1]["answered_on"], "phone");
+    // How the task was started, and all that ntfy says of the reply: its
+    // message and when the server took it in.
+    assert_eq!(records[0]["origin"], "terminal");
+    assert_eq!(records[1]["answered_by"]["ntfy_message"], "reply7");
+    assert_eq!(records[1]["answered_by"]["ntfy_time"], "2023-11-14T22:13:21Z");
 
     // `approval log` reads it back, one line per prompt.
     let output = clawdive()
@@ -3432,7 +3551,12 @@ struct HttpMcp {
 
 impl HttpMcp {
     fn start(model: &str, extra_args: &[&str]) -> HttpMcp {
+        HttpMcp::start_with(model, extra_args, &[])
+    }
+
+    fn start_with(model: &str, extra_args: &[&str], environment: &[(&str, &std::path::Path)]) -> HttpMcp {
         let mut child = clawdive()
+            .envs(environment.iter().copied())
             .env("CLAWDIVE_MCP_TOKEN", MCP_TOKEN)
             .args(["mcp", "--http", "--listen", "127.0.0.1:0"])
             .args(["--base-url", model, "--model", "fake", "--confirm-ui", "terminal"])
@@ -3521,6 +3645,22 @@ impl Drop for HttpMcp {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn a_task_started_over_http_is_logged_with_where_the_request_came_from() {
+    let (model, _seen) =
+        serve(vec![(200, openai_batch(json!([{"action": "done", "summary": "Nothing to do."}])))]);
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("approvals.jsonl");
+    let mut server = HttpMcp::start_with(&model, &[], &[("CLAWDIVE_AUDIT_LOG", &log)]);
+    let ended = server.call("run_task", json!({"task": "look around", "wait_secs": 30}));
+    assert_eq!(ended["structuredContent"]["state"], "done", "{ended}");
+    let records = audit_records(&log);
+    assert_eq!(records[0]["event"], "task_started");
+    // The address the request came from: a port of this machine here.
+    let remote = records[0]["remote"].as_str().unwrap_or_default();
+    assert!(remote.starts_with("127.0.0.1:") && remote.len() > "127.0.0.1:".len(), "{}", records[0]);
 }
 
 #[test]
@@ -3897,11 +4037,10 @@ fn an_agent_allowed_to_answer_is_one_more_channel_and_is_logged_as_such() {
     drop(ui);
     let published = ntfy.published();
     assert_eq!(published.len(), 2, "{published:?}");
-    assert_eq!(published[1]["title"], "ClawDive: answered by the agent");
-    assert_eq!(
-        published[1]["message"],
-        "The action was declined by the agent that started the task, not by you."
-    );
+    // The owner's phone rings for it: somebody else answered in their place.
+    assert_eq!(published[1]["title"], "Declined by the agent that started the task, not by you");
+    assert_eq!(published[1]["priority"], 4);
+    assert_eq!(published[1]["sequence_id"], published[0]["sequence_id"]);
 
     let records = audit_records(&log);
     let outcomes: Vec<(Value, &str, Value)> = records
@@ -4033,6 +4172,13 @@ fn mcp_lets_the_agent_pass_on_an_answer_only_where_the_user_turned_that_on() {
     let records = audit_records(&log);
     let events: Vec<&str> = records.iter().map(|record| record["event"].as_str().unwrap()).collect();
     assert_eq!(events, vec!["task_started", "requested", "approved"]);
+    // With what the agent says it is, and how its request came in. Its
+    // name is its own word; that it spoke over standard input is not.
+    let by = &records[2]["answered_by"];
+    assert_eq!(by["remote"], "standard input, on this Mac", "{by}");
+    assert!(by["client"].as_str().is_some_and(|client| !client.is_empty()), "{by}");
+    assert_eq!(records[0]["remote"], "standard input, on this Mac");
+    assert_eq!(records[1]["origin"], "agent");
     assert_eq!(records[1]["asked_on"], json!(["phone", "agent"]));
     assert_eq!(records[2]["answered_on"], "agent");
     let titles: Vec<String> = ntfy
@@ -4042,7 +4188,11 @@ fn mcp_lets_the_agent_pass_on_an_answer_only_where_the_user_turned_that_on() {
         .collect();
     assert_eq!(
         titles,
-        vec!["ClawDive: allow this action?", "ClawDive: answered by the agent", "ClawDive finished"]
+        vec![
+            "ClawDive asks: press cmd+delete",
+            "Allowed by the agent that started the task, not by you",
+            "ClawDive finished"
+        ]
     );
 }
 

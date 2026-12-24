@@ -921,11 +921,13 @@ struct SettingsView: View {
                     Text("On both; the first answer counts").tag("both")
                 }
                 TextField("Give up after (seconds)", value: $model.draft.timeoutSecs, format: .number)
-                hint("An action nobody answers in that time is not carried out.")
+                hint("A prompt can be answered for this long, wherever it was put, and once. After that the "
+                    + "action is not carried out, and a late answer counts for nothing. An hour at most.")
             }
             Section("Your phone, through the ntfy app") {
                 TextField("Topic", text: $model.draft.ntfyTopic, prompt: Text("clawdive-…"))
                 TextField("Server", text: $model.draft.ntfyServer)
+                TextField("Name of the phone", text: $model.draft.ntfyDevice, prompt: Text("for example Sam's iPhone"))
                 HStack {
                     Button("Make a new topic") { model.newTopic() }
                     Button("Copy the topic") { model.copyTopic() }
@@ -934,7 +936,9 @@ struct SettingsView: View {
                 }
                 .disabled(model.busy)
                 hint("The topic works as a password: whoever knows it can read the prompts and answer them. "
-                    + "Subscribe to it in the ntfy app on your phone. The prompts pass through the ntfy server.")
+                    + "Subscribe to it in the ntfy app on your phone. The prompts pass through the ntfy server. "
+                    + "The name is written into the approval log with every answer from the phone; ntfy "
+                    + "itself does not say which device answered.")
             }
             Section("Other agents, such as OpenClaw or Claude Code") {
                 Toggle("Let other agents hand ClawDive tasks while this app runs", isOn: $model.draft.agentsInApp)

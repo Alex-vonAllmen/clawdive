@@ -1026,8 +1026,15 @@ pub fn serve(
                 // Every approval prompt goes through the approval interface,
                 // which delivers it to the host, the user's phone or both,
                 // and records it. Everything else still goes to the host.
+                // A task the app started on its schedule says so in every
+                // prompt that leaves the Mac: nobody asked for it just now.
+                let origin = if message.get("unwatched").and_then(Value::as_bool) == Some(true) {
+                    crate::approval::Origin::Schedule
+                } else {
+                    crate::approval::Origin::App
+                };
                 let mut approvals = match ApprovalUi::new(&mut screen, &config.approval, &task) {
-                    Ok(approvals) => approvals,
+                    Ok(approvals) => approvals.with_origin(origin),
                     Err(error) => {
                         let text = format!("approvals are not available: {error:#}");
                         host.borrow_mut()

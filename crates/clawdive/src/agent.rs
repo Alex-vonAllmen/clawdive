@@ -2180,6 +2180,10 @@ impl<'a> Agent<'a> {
     }
 
     fn run_stretches(&mut self, task: &SavedTask) -> Outcome {
+        self.ui.context(&crate::ui::Context::SavedTask {
+            name: task.name.trim().to_string(),
+            steps: task.steps.len(),
+        });
         if let Err(error) =
             task.validate().and_then(|()| self.lists.for_task(&task.sites, &task.apps, task.unasked()))
         {
@@ -2203,6 +2207,13 @@ impl<'a> Agent<'a> {
             if let Some(line) = &segment.announce {
                 self.ui.report(&Report::Info(line.clone()));
             }
+            // For a prompt that is read away from the Mac: which part of
+            // the saved task an action belongs to.
+            self.ui.context(&crate::ui::Context::SavedSteps {
+                from: segment.steps.0,
+                to: segment.steps.1,
+                about: segment.about.clone(),
+            });
             self.confirm_override = segment.confirm;
             // Each stretch starts from the screen as it is.
             self.settled = None;

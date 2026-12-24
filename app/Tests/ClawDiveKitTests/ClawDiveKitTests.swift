@@ -1412,6 +1412,9 @@ final class SettingsForModelsAndAgentsTests: XCTestCase {
         XCTAssertEqual(made.set["mcp.agent_may_approve"] as? Bool, true)
         XCTAssertEqual(made.set["app.screen_frame"] as? Bool, false)
         XCTAssertNil(made.set["mcp.in_app"])
+        // The phone's name, for the approval log.
+        let named = try changes { $0.ntfyDevice = " Sam's iPhone " }
+        XCTAssertEqual(named.set["approval.ntfy.device"] as? String, "Sam's iPhone")
     }
 }
 

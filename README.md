@@ -762,7 +762,7 @@ clawdive approval test
 - `"remote"`: prompts go to your phone only.
 - `"both"`: both at once, and the first answer counts. The other prompt is then withdrawn.
 
-When a prompt is sent, your phone shows what ClawDive wants to do and why, with Allow and Deny buttons. No answer within `timeout_secs` (five minutes by default) declines the action. With `notify_finished` on, you also get a notification when a task ends.
+When a prompt is sent, your phone shows what ClawDive wants to do, what your yes would bring about, why you are asked, which task it belongs to and who started it (you at the Mac, its schedule, or another agent), and for how long you can answer, with Allow and Deny buttons. No answer within `timeout_secs` (five minutes by default, an hour at most) declines the action. When the question is settled, on whichever channel, a second notification says how: on Android and in ntfy's web app it takes the question's place; ntfy's iPhone app shows it below the question, whose buttons then do nothing. With `notify_finished` on, you also get a notification when a task ends. [docs/remote-approval.md](docs/remote-approval.md) has the wording, every time limit, and what the log keeps about who answered.
 
 What you should know before turning this on:
 
@@ -770,9 +770,9 @@ What you should know before turning this on:
 - **Prompts pass through the ntfy server.** With the public server that is a third party, and a prompt says what is about to be done, including text about to be typed. Set `detail = "minimal"` to send only the kind of action and the reason, or run your own ntfy server and set `server` to it.
 - **Questions cannot be answered remotely.** If the model asks you something, your phone is notified, but the answer has to be given at the Mac.
 - **This channel starts nothing.** It delivers approvals. Tasks are started at the Mac, or by another agent through the MCP server described below.
-- **The public server has limits.** It allows 250 messages a day and 60 requests per five minutes from one network address. ClawDive uses one message and one connection per prompt, so this is ample on a home connection, but an address shared with many others can run out. A prompt that cannot be sent is declined.
+- **The public server has limits.** It allows 250 messages a day and 60 requests per five minutes from one network address. ClawDive uses two messages and one connection per prompt, the question and how it ended, so this is ample on a home connection, but an address shared with many others can run out. A prompt that cannot be sent is declined.
 
-Each prompt carries a random code made for it alone, and only an answer with that code counts. An answer to an earlier prompt, or a stray message on the topic, does nothing.
+Each prompt carries a random code made for it alone, and only an answer with that code counts, once, and only while the prompt stands. An answer to an earlier prompt, a second tap, a reply delivered after the time ran out, or a stray message on the topic does nothing.
 
 ## Approval log
 
@@ -793,6 +793,8 @@ The file is `~/Library/Logs/ClawDive/approvals.jsonl`, one JSON object per line,
 {"event":"requested","id":"5f0c…","at":"2026-12-19T08:14:02Z","task":"reply to Sam","action":"press cmd+return","reason":"this shortcut sends or submits in many apps","note":"Send it","asked_on":["phone","screen"],"timeout_secs":300}
 {"event":"approved","id":"5f0c…","at":"2026-12-19T08:14:08Z","answered_on":"phone","waited_ms":6412}
 ```
+
+The second line also carries `answered_by`: for the phone, the id and time ntfy gave the reply and the name you gave the phone; for an agent, the name it gives for itself and the address its request came from. ntfy does not say which device answered, so the phone's name is your own word. The first line's `origin` says how the task was started: `app`, `schedule`, `terminal` or `agent`.
 
 The second line's `event` is `approved`, `declined`, `timed_out` (nobody answered on any channel within `timeout_secs`) or `not_delivered` (the prompt could not be sent and there was no other channel). `answered_on` is `screen`, `phone`, `agent` (the agent that started the task, where you allowed that) or `null`. A `requested` line with no partner means ClawDive was stopped while the prompt was open; `approval log` shows it as `unsettled`.
 

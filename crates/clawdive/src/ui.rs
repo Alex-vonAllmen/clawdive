@@ -61,9 +61,37 @@ pub trait PendingConfirm {
 }
 
 /// How the agent reaches the user.
+/// What a task is doing in larger terms than one step. An interface that
+/// passes a prompt on to somewhere the rest of the progress is not seen,
+/// a phone above all, says it there: a prompt without it is a click at a
+/// position, with nothing to judge it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Context {
+    /// The task's words name a saved task, and that is what runs.
+    SavedTask {
+        /// The task's name.
+        name: String,
+        /// How many steps it has.
+        steps: usize,
+    },
+    /// A stretch of the saved task begins: these of its steps, counted
+    /// from 1.
+    SavedSteps {
+        /// The first step of the stretch.
+        from: usize,
+        /// The last step of the stretch.
+        to: usize,
+        /// What those steps say.
+        about: String,
+    },
+}
+
 pub trait Ui {
     /// Asks whether an action may run. `false` declines it.
     fn confirm(&mut self, step: &Step, reason: Reason) -> bool;
+    /// Takes note of what the task is doing in larger terms. An interface
+    /// that wraps another passes it on.
+    fn context(&mut self, _context: &Context) {}
     /// Asks the user a question. `None` means no answer.
     fn ask(&mut self, question: &str) -> Option<String>;
     /// Shows progress.

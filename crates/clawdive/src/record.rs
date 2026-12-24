@@ -429,6 +429,10 @@ impl<'a> Recorder<'a> {
 }
 
 impl Ui for Recorder<'_> {
+    fn context(&mut self, context: &crate::ui::Context) {
+        self.inner.context(context);
+    }
+
     fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
         let asked = std::time::Instant::now();
         let allowed = self.inner.confirm(step, reason);

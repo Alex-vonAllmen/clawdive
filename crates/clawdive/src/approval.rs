@@ -70,7 +70,8 @@ fn kind_of(action: &Action) -> &'static str {
     }
 }
 
-/// The text of an approval notification.
+/// The text of an approval notification, without what surrounds it. See
+/// [`notice`] for the whole of it.
 pub fn approval_text(step: &Step, reason: Reason, detail: Detail) -> String {
     match detail {
         Detail::Full => {
@@ -85,10 +86,298 @@ pub fn approval_text(step: &Step, reason: Reason, detail: Detail) -> String {
     }
 }
 
+/// Who started the task a prompt belongs to. Read on a phone, a prompt
+/// says it: an action from a task that nobody at the Mac asked for is
+/// another matter than one from a task just typed in.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Origin {
+    /// Not said.
+    #[default]
+    Unknown,
+    /// Typed or spoken into the Mac app.
+    App,
+    /// Started by the Mac app on its schedule, with nobody asking.
+    Schedule,
+    /// Started from a terminal on the Mac.
+    Terminal,
+    /// Handed over by another agent. The name is the one that agent gave
+    /// for itself, which nothing here checks.
+    Agent(String),
+}
+
+impl Origin {
+    /// For the prompt: how the task was started, in words.
+    pub fn words(&self) -> String {
+        match self {
+            Origin::Unknown => String::new(),
+            Origin::App => "typed at the Mac".into(),
+            Origin::Schedule => "started by its schedule, with nobody at the Mac asking for it now".into(),
+            Origin::Terminal => "started from a terminal on the Mac".into(),
+            Origin::Agent(name) if name.trim().is_empty() => "handed over by another agent".into(),
+            Origin::Agent(name) => {
+                format!("handed over by another agent, which calls itself \"{}\"", clip(name, 60))
+            }
+        }
+    }
+
+    /// For the log: `app`, `schedule`, `terminal`, `agent` or nothing.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Origin::Unknown => "",
+            Origin::App => "app",
+            Origin::Schedule => "schedule",
+            Origin::Terminal => "terminal",
+            Origin::Agent(_) => "agent",
+        }
+    }
+}
+
+/// `text` on one line, cut to `most` characters.
+fn clip(text: &str, most: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= most {
+        line
+    } else {
+        let cut: String = line.chars().take(most.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+/// What happens if the user says yes, for the prompt on a phone: the
+/// reason says why they are asked, this says what they are agreeing to.
+/// With `named`, apps and sites are named; without, nothing of the action
+/// is.
+pub fn consequence(step: &Step, reason: Reason, named: bool) -> String {
+    let app = step.off_app.as_ref().filter(|_| named);
+    let site = step.off_site.as_deref().filter(|_| named);
+    match reason {
+        Reason::Control => "the button or link is pressed. What it sends, pays for, deletes or publishes \
+                            is done, and ClawDive cannot take it back."
+            .into(),
+        Reason::Command => "the command runs on your Mac with your rights. What it changes, ClawDive \
+                            cannot undo."
+            .into(),
+        Reason::Site => match site {
+            Some(site) => format!(
+                "this action runs, and ClawDive may use {site} for the rest of this task without \
+                 asking again."
+            ),
+            None => "this action runs, and ClawDive may use that web site for the rest of this task \
+                     without asking again."
+                .into(),
+        },
+        Reason::App => {
+            let (name, everything) = match app {
+                Some(app) => (app.name.as_str(), app.needs == clawdive_core::apps::Right::Full),
+                None => ("that app", true),
+            };
+            if everything {
+                format!(
+                    "this action runs, and ClawDive may use {name} for the rest of this task, typing \
+                     and changing things included, without asking again."
+                )
+            } else {
+                format!(
+                    "this action runs, and ClawDive may look around in {name} for the rest of this \
+                     task without asking again."
+                )
+            }
+        }
+        Reason::Credential => "the stored sign-in detail is typed into the page in front. The model \
+                               does not get to see it."
+            .into(),
+        Reason::Private => "what the privacy check on your Mac held back is sent to the model's \
+                            provider."
+            .into(),
+        Reason::DeleteShortcut => "the shortcut is pressed, and what is selected is deleted.".into(),
+        Reason::SendShortcut => "the shortcut is pressed. In most apps that sends or submits what is \
+                                 on the screen."
+            .into(),
+        Reason::SessionShortcut => "the shortcut is pressed. It logs out or ends the session, and \
+                                    unsaved work can be lost."
+            .into(),
+        Reason::ShellCommand => "the text is typed. In a terminal it runs as a command.".into(),
+        Reason::LineBreak => "the text is typed with its line breaks. In a chat or a form, each line \
+                              break sends."
+            .into(),
+        Reason::DeclaredByModel => "this action runs. The model itself says it cannot easily be \
+                                    undone."
+            .into(),
+        Reason::EveryAction => "this one action runs. The next one is asked about again.".into(),
+    }
+}
+
+/// What a notification that asks is made from.
+pub struct Asked<'a> {
+    /// The action.
+    pub step: &'a Step,
+    /// Why it is asked about.
+    pub reason: Reason,
+    /// How much the notification may say.
+    pub detail: Detail,
+    /// The task, in the words it was given.
+    pub task: &'a str,
+    /// Who started it.
+    pub origin: &'a Origin,
+    /// The saved task that runs, if one does: its name and how many
+    /// steps it has.
+    pub saved: Option<&'a (String, usize)>,
+    /// The steps of the saved task being done: first, last, and what
+    /// they say.
+    pub stretch: Option<&'a (usize, usize, String)>,
+    /// The step of the run, and the most it may take.
+    pub number: Option<(u32, u32)>,
+    /// For how long the question can be answered, in words: "5 min, until
+    /// 22:41".
+    pub valid: &'a str,
+    /// Where the approval log stood when this was asked.
+    pub logged: Option<&'a Head>,
+}
+
+/// The title and the text of a notification that asks.
+///
+/// In order: what is to be done, what a yes brings about, why it is asked,
+/// what the model says it is for, which task and which part of it, and
+/// for how long the question stands.
+pub fn notice(asked: &Asked<'_>) -> (String, String) {
+    let full = asked.detail == Detail::Full;
+    let step = asked.step;
+    let title = if full {
+        format!("ClawDive asks: {}", clip(&step.describe(), 70))
+    } else {
+        format!("ClawDive asks: allow {}?", kind_of(&step.action))
+    };
+    let mut text = if full {
+        step.describe_for_approval(1000)
+    } else {
+        format!("ClawDive wants to do {}.", kind_of(&step.action))
+    };
+    text.push_str(&format!("\n\nIf you allow: {}", consequence(step, asked.reason, full)));
+    text.push_str(&format!("\nAsked because {}.", asked.reason));
+    if let Some(note) = step.note.as_deref().filter(|_| full) {
+        text.push_str(&format!("\nThe model says: {}", clip(note, 300)));
+    }
+
+    // Which task, and which part of it.
+    let origin = asked.origin.words();
+    let from = if origin.is_empty() { String::new() } else { format!(", {origin}") };
+    text.push_str("\n\n");
+    match (asked.saved, full) {
+        (Some((name, steps)), true) => {
+            text.push_str(&format!("Task: \"{}\", a saved task of {steps} steps{from}.", clip(name, 80)));
+            if let Some((first, last, about)) = asked.stretch {
+                let which =
+                    if first == last { format!("step {first}") } else { format!("steps {first} to {last}") };
+                text.push_str(&format!("\nIt is at {which}: {}", clip(about, 200)));
+            }
+        }
+        (Some(_), false) => text.push_str(&format!("Task: a saved task{from}.")),
+        (None, true) => text.push_str(&format!("Task: {}{from}.", clip(asked.task, 200))),
+        (None, false) => text.push_str(&format!("Task: one{from}.")),
+    }
+    if let Some((number, most)) = asked.number {
+        text.push_str(&format!("\nStep {number} of at most {most} in this run."));
+    }
+    text.push_str(&format!(
+        "\n\nYou can answer for {}. Each button works once. No answer declines.",
+        asked.valid
+    ));
+    if let Some(head) = asked.logged {
+        // The phone keeps what the Mac cannot rewrite: where the log
+        // stood when this was asked.
+        text.push_str(&format!("\nLog entry {}:{}", head.seq, head.short()));
+    }
+    (title, text)
+}
+
+/// How long a question stands, in words: "5 min" or "45 s", and until
+/// when by the clock where that is given.
+pub fn valid_for(open_for: Duration, until: Option<&str>) -> String {
+    let seconds = open_for.as_secs();
+    let length = if seconds >= 120 { format!("{} min", seconds / 60) } else { format!("{seconds} s") };
+    match until {
+        Some(until) => format!("{length}, until {until}"),
+        None => length,
+    }
+}
+
+/// The title, text, tag and priority of the notification that says how a
+/// question ended. It takes the question's place where the phone's app can
+/// do that, and follows it where it cannot: either way the user sees that
+/// the buttons are spent, and how it went.
+fn outcome_notice(
+    resolution: &Resolution,
+    step: &Step,
+    detail: Detail,
+    open_for: Duration,
+    logged: Option<&Head>,
+) -> (String, String, &'static str, u8) {
+    let verdict = if resolution.approved { "Allowed" } else { "Declined" };
+    let (title, tag, priority) = match (resolution.outcome, resolution.channel) {
+        ("timed_out", _) => (
+            format!("Expired and declined: nobody answered in {}", valid_for(open_for, None)),
+            "hourglass",
+            3,
+        ),
+        ("not_recorded", _) => {
+            ("Declined: the answer could not be written to the approval log".to_string(), "x", 4)
+        }
+        // The answer came from this phone: no need to ring again for it.
+        (_, Some("phone")) => (
+            format!("{verdict} from your phone"),
+            if resolution.approved { "white_check_mark" } else { "x" },
+            2,
+        ),
+        (_, Some("screen")) => {
+            (format!("{verdict} on the Mac"), if resolution.approved { "white_check_mark" } else { "x" }, 3)
+        }
+        // Somebody else answered in the owner's place: that rings.
+        (_, Some(_)) => (format!("{verdict} by the agent that started the task, not by you"), "warning", 4),
+        (_, None) => ("Declined: the question could not be put".to_string(), "x", 3),
+    };
+    let what = match detail {
+        Detail::Full => clip(&step.describe(), 200),
+        Detail::Minimal => kind_of(&step.action).to_string(),
+    };
+    let mut text = format!("{what}\n\nThe buttons of the question do nothing any more.");
+    if let Some(head) = logged {
+        text.push_str(&format!("\nLog entry {}:{}", head.seq, head.short()));
+    }
+    (title, text, tag, priority)
+}
+
+/// The time span in which an answer counts, by the ntfy server's clock in
+/// seconds: from just before the question was accepted to when it runs
+/// out. The Mac's own clock ends the wait; this keeps out a reply that the
+/// server took in outside the span and delivered late, after a reconnect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    /// The first second that counts.
+    pub from: i64,
+    /// The last second that counts.
+    pub until: i64,
+}
+
+/// An answer that came from the phone, with what the ntfy server says
+/// about the message that carried it. That is all that is known of who
+/// tapped: ntfy tells a subscriber neither the sender's address nor its
+/// device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneAnswer {
+    /// Allow or deny.
+    pub approved: bool,
+    /// The id the ntfy server gave the reply.
+    pub message_id: Option<String>,
+    /// When the server took it in, in seconds since 1970.
+    pub time: Option<i64>,
+}
+
 /// Reads the reply topic's messages and returns the answer carried by the
-/// first one that has this question's code. Everything else is ignored:
-/// other questions' answers, stray messages, and anything malformed.
-pub fn find_answer(replies: &str, code: &str) -> Option<bool> {
+/// first one that has this question's code and, where `window` is given
+/// and the message says when the server took it in, was taken in within
+/// it. Everything else is ignored: other questions' answers, stray
+/// messages, anything malformed, and replies from outside the span.
+pub fn find_reply(replies: &str, code: &str, window: Option<Window>) -> Option<PhoneAnswer> {
     let allow = format!("allow {code}");
     let deny = format!("deny {code}");
     replies.lines().find_map(|line| {
@@ -97,14 +386,28 @@ pub fn find_answer(replies: &str, code: &str) -> Option<bool> {
             return None;
         }
         let text = message.get("message").and_then(Value::as_str)?.trim();
-        if text == allow {
-            Some(true)
+        let approved = if text == allow {
+            true
         } else if text == deny {
-            Some(false)
+            false
         } else {
-            None
+            return None;
+        };
+        let time = message.get("time").and_then(Value::as_i64);
+        if let (Some(window), Some(time)) = (window, time) {
+            if time < window.from || time > window.until {
+                return None;
+            }
         }
+        let message_id = message.get("id").and_then(Value::as_str).map(str::to_string);
+        Some(PhoneAnswer { approved, message_id, time })
     })
+}
+
+/// The answer carried by the first reply that has this question's code,
+/// whenever it was sent. See [`find_reply`].
+pub fn find_answer(replies: &str, code: &str) -> Option<bool> {
+    find_reply(replies, code, None).map(|answer| answer.approved)
 }
 
 /// A connection to an ntfy server.
@@ -166,9 +469,26 @@ impl Ntfy {
         Ok(())
     }
 
+    /// Publishes how a question ended, under the question's sequence id.
+    /// An app that knows sequences puts it in the question's place, so the
+    /// buttons go; one that does not shows it as a notification of its
+    /// own, below the question.
+    pub fn settle(&self, sequence: &str, title: &str, text: &str, tag: &str, priority: u8) -> Result<()> {
+        self.publish(json!({
+            "title": title,
+            "message": text,
+            "priority": priority,
+            "tags": [tag],
+            "sequence_id": sequence,
+        }))?;
+        Ok(())
+    }
+
     /// Sends a question with Allow and Deny buttons and returns a handle to
     /// wait for the answer on. The question stays open for `open_for`.
-    pub fn ask(&self, title: &str, text: &str, open_for: Duration) -> Result<RemoteQuestion> {
+    /// `sequence` names the notification, so that [`Ntfy::settle`] can
+    /// replace it afterwards.
+    pub fn ask(&self, title: &str, text: &str, open_for: Duration, sequence: &str) -> Result<RemoteQuestion> {
         let code = random_hex(16)?;
         let reply_url = join_url(&self.server, &self.reply_topic);
         let button = |label: &str, word: &str| {
@@ -190,16 +510,23 @@ impl Ntfy {
             "message": text,
             "priority": 4,
             "tags": ["warning"],
+            "sequence_id": sequence,
             "actions": [button("Allow", "allow"), button("Deny", "deny")],
         }))?;
         // Replies are read from just before the question was accepted, by the
         // server's own clock, so one that arrives before the listener
         // connects is not missed.
-        let since = sent
-            .get("time")
-            .and_then(Value::as_i64)
-            .map_or_else(|| "1m".to_string(), |time| (time - 2).max(0).to_string());
+        let accepted = sent.get("time").and_then(Value::as_i64);
+        let since = accepted.map_or_else(|| "1m".to_string(), |time| (time - 2).max(0).to_string());
         let url = format!("{reply_url}/json?since={since}");
+        // And only replies the server took in while the question stood
+        // count, with a little room for its clock's whole seconds.
+        let window = accepted.map(|time| Window {
+            from: (time - 2).max(0),
+            until: time
+                .saturating_add(i64::try_from(open_for.as_secs()).unwrap_or(i64::MAX))
+                .saturating_add(2),
+        });
 
         // One long-lived connection delivers replies as they are posted. A
         // thread reads it and hands the lines over; if the connection drops,
@@ -215,7 +542,7 @@ impl Ntfy {
             closed: closed.clone(),
         };
         std::thread::spawn(move || listener.run(&lines));
-        Ok(RemoteQuestion { code, receiver, closed })
+        Ok(RemoteQuestion { code, window, receiver, closed, answered: false })
     }
 }
 
@@ -256,18 +583,32 @@ impl Listener {
 }
 
 /// A question that is waiting for an answer from the user's phone.
+///
+/// It is answered once. The code in its buttons is random, made for this
+/// question and known to nothing else; the first reply that carries it
+/// within the question's time settles it, and from then on the question
+/// hears nothing: a second tap, a replayed reply and a late one all go
+/// nowhere.
 pub struct RemoteQuestion {
     code: String,
+    window: Option<Window>,
     receiver: mpsc::Receiver<String>,
     closed: Arc<AtomicBool>,
+    answered: bool,
 }
 
 impl RemoteQuestion {
-    /// Returns the answer if one has arrived. `None` while there is none. A
-    /// lost connection can only delay an approval, never grant one.
-    pub fn poll(&mut self) -> Option<bool> {
+    /// Returns the answer if one has arrived. `None` while there is none,
+    /// and for good once one was returned. A lost connection can only
+    /// delay an approval, never grant one.
+    pub fn poll(&mut self) -> Option<PhoneAnswer> {
+        if self.answered {
+            return None;
+        }
         while let Ok(line) = self.receiver.try_recv() {
-            if let Some(answer) = find_answer(&line, &self.code) {
+            if let Some(answer) = find_reply(&line, &self.code, self.window) {
+                self.answered = true;
+                self.closed.store(true, Ordering::Relaxed);
                 return Some(answer);
             }
         }
@@ -400,9 +741,18 @@ impl AuditLog {
     /// Records that a task was started from outside this Mac's own terminal
     /// or app: `origin` says how (`mcp`), `client` who says they asked. The
     /// client's name is whatever it reported about itself and is not checked.
-    pub fn task_started(&self, task_id: &str, task: &str, origin: &str, client: &Value) -> Result<()> {
+    /// `remote` is where the request came from, where that is known.
+    pub fn task_started(
+        &self,
+        task_id: &str,
+        task: &str,
+        origin: &str,
+        client: &Value,
+        remote: Option<&Value>,
+    ) -> Result<()> {
         self.append_only(&json!({
             "event": "task_started",
+            "remote": remote,
             "task_id": task_id,
             "at": now_rfc3339(),
             "task": task,
@@ -420,7 +770,7 @@ impl AuditLog {
     fn requested(
         &self,
         id: &str,
-        task: &str,
+        (task, origin): (&str, &Origin),
         step: &Step,
         reason: Reason,
         channels: &[&str],
@@ -431,6 +781,8 @@ impl AuditLog {
             "id": id,
             "at": now_rfc3339(),
             "task": task,
+            // How the task was started: app, schedule, terminal or agent.
+            "origin": origin.name(),
             // What the prompt on the screen showed.
             "action": step.describe_for_approval(crate::ui::PROMPT_TEXT_CHARS),
             "reason": reason.to_string(),
@@ -440,13 +792,16 @@ impl AuditLog {
         }))
     }
 
-    /// Records how a prompt was settled.
-    fn settled(&self, id: &str, resolution: &Resolution, waited: Duration) -> Result<()> {
-        self.append_only(&json!({
+    /// Records how a prompt was settled: over which channel, and what is
+    /// known of who answered. Returns the head of the log's chain with
+    /// that entry in it.
+    fn settled(&self, id: &str, resolution: &Resolution, waited: Duration) -> Result<Option<Head>> {
+        self.append(&json!({
             "event": resolution.outcome,
             "id": id,
             "at": now_rfc3339(),
             "answered_on": resolution.channel,
+            "answered_by": resolution.by,
             "waited_ms": u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
         }))
     }
@@ -553,8 +908,11 @@ pub struct AuditEntry {
     /// `approved`, `declined`, `timed_out`, `not_delivered`, or `unsettled`
     /// if the log holds no outcome for it.
     pub outcome: String,
-    /// `screen` or `phone`, if somebody answered.
+    /// `screen`, `phone` or `agent`, if somebody answered.
     pub answered_on: Option<String>,
+    /// What is known of who answered, in a few words: the phone's name
+    /// and the ntfy message, or the agent's name and address.
+    pub answered_by: Option<String>,
     /// How long the prompt was open, in milliseconds.
     pub waited_ms: Option<u64>,
     /// Where the prompt was shown.
@@ -586,6 +944,7 @@ pub fn read_audit_log(text: &str) -> Vec<AuditEntry> {
                     requested_at: field("at"),
                     outcome: "unsettled".into(),
                     answered_on: None,
+                    answered_by: None,
                     waited_ms: None,
                     asked_on,
                     action: field("action"),
@@ -596,18 +955,40 @@ pub fn read_audit_log(text: &str) -> Vec<AuditEntry> {
         } else if let Some((_, entry)) = entries.iter_mut().rev().find(|(known, _)| *known == id) {
             entry.outcome = event;
             entry.answered_on = record.get("answered_on").and_then(Value::as_str).map(str::to_string);
+            entry.answered_by = record.get("answered_by").and_then(who_in_words);
             entry.waited_ms = record.get("waited_ms").and_then(Value::as_u64);
         }
     }
     entries.into_iter().map(|(_, entry)| entry).collect()
 }
 
+/// What the log holds about who answered, in a few words. `None` where
+/// it holds nothing.
+fn who_in_words(by: &Value) -> Option<String> {
+    let text = |key: &str| by.get(key).and_then(Value::as_str).filter(|text| !text.is_empty());
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(device) = text("device") {
+        parts.push(device.to_string());
+    }
+    if let Some(client) = text("client") {
+        parts.push(client.to_string());
+    }
+    if let Some(remote) = text("remote") {
+        parts.push(format!("from {remote}"));
+    }
+    if let Some(message) = text("ntfy_message") {
+        parts.push(format!("ntfy message {message}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
 /// One line of `clawdive approval log`.
 pub fn audit_line(entry: &AuditEntry) -> String {
     let channel = entry.answered_on.as_deref().unwrap_or("-");
     let waited = entry.waited_ms.map_or_else(|| "-".to_string(), |ms| format!("{:.1}s", ms as f64 / 1000.0));
+    let by = entry.answered_by.as_deref().map(|by| format!("  [{by}]")).unwrap_or_default();
     format!(
-        "{}  {:<13} {:<6} {:>7}  {}  ({})",
+        "{}  {:<13} {:<6} {:>7}  {}  ({}){by}",
         entry.requested_at, entry.outcome, channel, waited, entry.action, entry.reason
     )
 }
@@ -615,10 +996,16 @@ pub fn audit_line(entry: &AuditEntry) -> String {
 /// How a prompt was settled.
 struct Resolution {
     approved: bool,
-    /// `approved`, `declined`, `timed_out` or `not_delivered`.
+    /// `approved`, `declined`, `timed_out`, `not_delivered` or
+    /// `not_recorded`.
     outcome: &'static str,
     /// Where the answer came from.
     channel: Option<&'static str>,
+    /// What is known of who answered there, for the log.
+    by: Option<Value>,
+    /// Whether the question reached the phone, so that its end is to be
+    /// told there too.
+    on_phone: bool,
 }
 
 impl Resolution {
@@ -627,18 +1014,20 @@ impl Resolution {
             approved,
             outcome: if approved { "approved" } else { "declined" },
             channel: Some(channel),
+            by: None,
+            on_phone: false,
         }
     }
 
     fn unanswered(outcome: &'static str) -> Resolution {
-        Resolution { approved: false, outcome, channel: None }
+        Resolution { approved: false, outcome, channel: None, by: None, on_phone: false }
     }
 }
 
 /// Who answered a prompt first.
 enum Winner {
     Screen(bool),
-    Phone(bool),
+    Phone(PhoneAnswer),
     /// The side channel.
     Side(bool),
     /// Nobody, in time.
@@ -655,6 +1044,12 @@ pub trait SideChannel {
     fn name(&self) -> &'static str;
     /// The answer, once there is one.
     fn poll(&mut self) -> Option<bool>;
+    /// What is known of who gave the last answer, for the log: what the
+    /// answerer says it is, and where its request came from. Whatever it
+    /// says of itself is its own word.
+    fn who(&mut self) -> Option<Value> {
+        None
+    }
 }
 
 /// The interface every approval prompt goes through. It delivers the prompt
@@ -670,6 +1065,16 @@ pub struct ApprovalUi<'a> {
     audit: AuditLog,
     task: String,
     side: Option<&'a mut dyn SideChannel>,
+    /// Who started the task.
+    origin: Origin,
+    /// The name the user gave the phone that answers, for the log.
+    device: String,
+    /// The saved task that runs, if one does, and how many steps it has.
+    saved: Option<(String, usize)>,
+    /// The steps of it being done: first, last, and what they say.
+    stretch: Option<(usize, usize, String)>,
+    /// The step the run is at, and the most it may take.
+    number: Option<(u32, u32)>,
 }
 
 impl<'a> ApprovalUi<'a> {
@@ -685,7 +1090,19 @@ impl<'a> ApprovalUi<'a> {
             audit: AuditLog::anchored(audit_log_path(config)),
             task: task.to_string(),
             side: None,
+            origin: Origin::Unknown,
+            device: config.ntfy.device.trim().to_string(),
+            saved: None,
+            stretch: None,
+            number: None,
         })
+    }
+
+    /// Says who started the task. It is told with every prompt that
+    /// leaves the Mac, and kept in the log.
+    pub fn with_origin(mut self, origin: Origin) -> ApprovalUi<'a> {
+        self.origin = origin;
+        self
     }
 
     /// Lets prompts be answered through `side` as well. The first answer
@@ -702,23 +1119,37 @@ impl<'a> ApprovalUi<'a> {
     }
 
     /// Puts the prompt to the configured channels and waits for an answer.
-    /// The first answer from any of them counts.
-    fn resolve(&mut self, step: &Step, reason: Reason, logged: Option<&Head>) -> Resolution {
+    /// The first answer from any of them counts, and it counts once: the
+    /// other channels' prompts are taken down or told that it is over.
+    /// `id` names the prompt, in the log and as the notification's
+    /// sequence.
+    fn resolve(&mut self, step: &Step, reason: Reason, logged: Option<&Head>, id: &str) -> Resolution {
         let phone = self.ntfy.as_ref().filter(|_| self.ask != AskWhere::Screen);
         let mut remote = None;
         if let Some(ntfy) = phone {
-            let mut text = approval_text(step, reason, self.detail);
-            if let Some(head) = logged {
-                // The phone keeps what the Mac cannot rewrite: where the
-                // log stood when this was asked.
-                text.push_str(&format!("\n\nLog entry {}:{}", head.seq, head.short()));
-            }
-            match ntfy.ask("ClawDive: allow this action?", &text, self.timeout) {
+            let until = (chrono::Local::now()
+                + chrono::Duration::seconds(i64::try_from(self.timeout.as_secs()).unwrap_or(i64::MAX / 2)))
+            .format("%H:%M")
+            .to_string();
+            let valid = valid_for(self.timeout, Some(&until));
+            let (title, text) = notice(&Asked {
+                step,
+                reason,
+                detail: self.detail,
+                task: &self.task,
+                origin: &self.origin,
+                saved: self.saved.as_ref(),
+                stretch: self.stretch.as_ref(),
+                number: self.number,
+                valid: &valid,
+                logged,
+            });
+            match ntfy.ask(&title, &text, self.timeout, &sequence_of(id)) {
                 Ok(question) => {
                     remote = Some(question);
-                    let minutes = self.timeout.as_secs().div_ceil(60);
                     self.inner.report(&Report::Info(format!(
-                        "waiting for approval on your phone (up to {minutes} min; no answer declines)"
+                        "waiting for approval on your phone (for {}; no answer declines)",
+                        valid_for(self.timeout, None)
                     )));
                 }
                 Err(error) => self.inner.report(&Report::Info(format!(
@@ -726,6 +1157,7 @@ impl<'a> ApprovalUi<'a> {
                 ))),
             }
         }
+        let on_phone = remote.is_some();
         let deadline = Instant::now() + self.timeout;
 
         let winner = {
@@ -753,14 +1185,16 @@ impl<'a> ApprovalUi<'a> {
                     }
                     None => std::thread::sleep(Duration::from_millis(100)),
                 }
+                // The time is looked at before the phone: an answer that
+                // comes in after the question ran out does not count.
+                if Instant::now() >= deadline {
+                    break Winner::Nobody;
+                }
                 if let Some(answer) = remote.as_mut().and_then(|question| question.poll()) {
                     break Winner::Phone(answer);
                 }
                 if let Some(answer) = self.side.as_mut().and_then(|side| side.poll()) {
                     break Winner::Side(answer);
-                }
-                if Instant::now() >= deadline {
-                    break Winner::Nobody;
                 }
             };
             if !matches!(winner, Winner::Screen(_)) {
@@ -770,43 +1204,45 @@ impl<'a> ApprovalUi<'a> {
             }
             winner
         };
+        // The question is closed on the phone's side whoever answered: its
+        // code is heard no more.
+        drop(remote);
 
-        // Tell the phone when the answer came from elsewhere: a stale
-        // notification is then not acted on, and the owner sees it when the
-        // agent answered in their place.
-        if let Some(ntfy) = phone.filter(|_| remote.is_some()) {
-            let outcome =
-                |answer: bool| if answer { "The action was allowed" } else { "The action was declined" };
-            match winner {
-                Winner::Screen(answer) => {
-                    let text = format!("{}.", outcome(answer));
-                    let _ = ntfy.notify("ClawDive: answered on the Mac", &text, "information_source");
-                }
-                Winner::Side(answer) => {
-                    let text = format!("{} by the agent that started the task, not by you.", outcome(answer));
-                    let _ = ntfy.notify("ClawDive: answered by the agent", &text, "warning");
-                }
-                Winner::Phone(_) | Winner::Nobody => {}
-            }
-        }
         let verdict = |answer: bool| if answer { "allowed" } else { "declined" };
-        match winner {
+        let mut resolution = match winner {
             Winner::Screen(answer) => Resolution::answered(answer, "screen"),
             Winner::Phone(answer) => {
-                self.inner.report(&Report::Info(format!("{} from your phone", verdict(answer))));
-                Resolution::answered(answer, "phone")
+                self.inner.report(&Report::Info(format!("{} from your phone", verdict(answer.approved))));
+                let mut resolution = Resolution::answered(answer.approved, "phone");
+                // All that ntfy says of the reply: its message and when the
+                // server took it in. The phone's name is the user's own.
+                resolution.by = Some(json!({
+                    "device": self.device,
+                    "ntfy_message": answer.message_id,
+                    "ntfy_time": answer.time.map(rfc3339_utc),
+                }));
+                resolution
             }
             Winner::Side(answer) => {
                 let name = self.side.as_ref().map_or("side", |side| side.name());
                 self.inner.report(&Report::Info(format!("{} by the {name}", verdict(answer))));
-                Resolution::answered(answer, name)
+                let mut resolution = Resolution::answered(answer, name);
+                resolution.by = self.side.as_mut().and_then(|side| side.who());
+                resolution
             }
             Winner::Nobody => {
                 self.inner.report(&Report::Info("no answer in time; the action is declined".into()));
                 Resolution::unanswered("timed_out")
             }
-        }
+        };
+        resolution.on_phone = on_phone;
+        resolution
     }
+}
+
+/// The name a prompt's notification goes by on the ntfy server.
+fn sequence_of(id: &str) -> String {
+    format!("clawdive-{id}")
 }
 
 impl Ui for ApprovalUi<'_> {
@@ -829,7 +1265,14 @@ impl Ui for ApprovalUi<'_> {
                 return false;
             }
         };
-        let logged = match self.audit.requested(&id, &self.task, step, reason, &channels, self.timeout) {
+        let logged = match self.audit.requested(
+            &id,
+            (&self.task, &self.origin),
+            step,
+            reason,
+            &channels,
+            self.timeout,
+        ) {
             Ok(logged) => logged,
             Err(error) => {
                 self.inner.report(&Report::Info(format!(
@@ -839,14 +1282,42 @@ impl Ui for ApprovalUi<'_> {
             }
         };
         let started = Instant::now();
-        let resolution = self.resolve(step, reason, logged.as_ref());
-        if let Err(error) = self.audit.settled(&id, &resolution, started.elapsed()) {
-            self.inner.report(&Report::Info(format!(
-                "the approval log could not be written, so the action is declined: {error:#}"
-            )));
-            return false;
+        let mut resolution = self.resolve(step, reason, logged.as_ref(), &id);
+        let settled = match self.audit.settled(&id, &resolution, started.elapsed()) {
+            Ok(settled) => settled,
+            Err(error) => {
+                self.inner.report(&Report::Info(format!(
+                    "the approval log could not be written, so the action is declined: {error:#}"
+                )));
+                resolution.approved = false;
+                resolution.outcome = "not_recorded";
+                None
+            }
+        };
+        // The phone is told how it ended, whoever answered: there the
+        // question otherwise stands for ever with its two buttons. The
+        // answer is in the log by now, and where the log stands goes along.
+        if resolution.on_phone {
+            if let Some(ntfy) = &self.ntfy {
+                let (title, text, tag, priority) =
+                    outcome_notice(&resolution, step, self.detail, self.timeout, settled.as_ref());
+                let _ = ntfy.settle(&sequence_of(&id), &title, &text, tag, priority);
+            }
         }
         resolution.approved
+    }
+
+    fn context(&mut self, context: &crate::ui::Context) {
+        match context {
+            crate::ui::Context::SavedTask { name, steps } => {
+                self.saved = Some((name.clone(), *steps));
+                self.stretch = None;
+            }
+            crate::ui::Context::SavedSteps { from, to, about } => {
+                self.stretch = Some((*from, *to, about.clone()));
+            }
+        }
+        self.inner.context(context);
     }
 
     fn ask(&mut self, question: &str) -> Option<String> {
@@ -859,6 +1330,10 @@ impl Ui for ApprovalUi<'_> {
     }
 
     fn report(&mut self, report: &Report) {
+        // Which step the run is at, for a prompt read away from the Mac.
+        if let Report::Step { number, max, .. } = report {
+            self.number = Some((*number, *max));
+        }
         self.inner.report(report);
     }
 }
@@ -969,7 +1444,7 @@ mod tests {
         let path = folder.path().join("approvals.jsonl");
         let log = AuditLog::anchored_in(Some(path.clone()), crate::secrets::tests::stand_in(folder.path()));
         for task in ["first", "second", "third"] {
-            log.task_started(task, "do the thing", "mcp", &json!({"name": "tester"})).unwrap();
+            log.task_started(task, "do the thing", "mcp", &json!({"name": "tester"}), None).unwrap();
         }
         let text = std::fs::read_to_string(&path).unwrap();
         // Still one JSON object per line, now numbered and chained.
@@ -1029,8 +1504,8 @@ mod tests {
         // by a crash, with no line break at its end.
         std::fs::write(&path, "{\"event\":\"requested\",\"id\":\"old\"}\n{\"event\":\"appro").unwrap();
         let log = AuditLog::new(Some(path.clone()));
-        log.task_started("new", "do the thing", "mcp", &json!({})).unwrap();
-        log.task_started("newer", "do the thing", "mcp", &json!({})).unwrap();
+        log.task_started("new", "do the thing", "mcp", &json!({}), None).unwrap();
+        log.task_started("newer", "do the thing", "mcp", &json!({}), None).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 4);
         let report = auditchain::verify(&text);
@@ -1090,5 +1565,166 @@ mod tests {
         let code = random_hex(16).unwrap();
         assert_eq!(code.len(), 32);
         assert!(code.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn a_question_is_answered_once() {
+        // Two replies with the question's code arrive, an allow and then a
+        // deny: a second tap, or the first one sent again by somebody who
+        // read the topic. The first settles it. After that the question
+        // hears nothing, whatever is sent.
+        let (lines, receiver) = mpsc::channel::<String>();
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut question = RemoteQuestion {
+            code: "0123abcd".into(),
+            window: None,
+            receiver,
+            closed: closed.clone(),
+            answered: false,
+        };
+        let reply =
+            |text: &str| json!({"id": "r1", "time": 50, "event": "message", "message": text}).to_string();
+        assert_eq!(question.poll(), None);
+        lines.send(reply("allow 0123abcd")).unwrap();
+        lines.send(reply("deny 0123abcd")).unwrap();
+        let first = question.poll().unwrap();
+        assert!(first.approved);
+        assert_eq!((first.message_id.as_deref(), first.time), (Some("r1"), Some(50)));
+        // The listener is told to stop, and nothing more is taken.
+        assert!(closed.load(Ordering::Relaxed));
+        assert_eq!(question.poll(), None);
+        lines.send(reply("allow 0123abcd")).unwrap();
+        assert_eq!(question.poll(), None);
+    }
+
+    #[test]
+    fn a_reply_counts_only_within_the_questions_time() {
+        let reply = |time: i64| {
+            json!({"id": "r", "time": time, "event": "message", "message": "allow c0de"}).to_string()
+        };
+        let window = Some(Window { from: 98, until: 402 });
+        for time in [98, 100, 402] {
+            assert!(find_reply(&reply(time), "c0de", window).is_some_and(|answer| answer.approved), "{time}");
+        }
+        // Before the question was put, and after it ran out.
+        for time in [0, 97, 403, 90_000] {
+            assert_eq!(find_reply(&reply(time), "c0de", window), None, "{time}");
+        }
+        // A later reply inside the span still counts when an earlier one
+        // was outside it.
+        let both = format!("{}\n{}", reply(5), reply(120));
+        assert_eq!(find_reply(&both, "c0de", window).and_then(|answer| answer.time), Some(120));
+        // Another question's code is no answer, whenever it comes.
+        assert_eq!(find_reply(&reply(120), "other", window), None);
+    }
+
+    #[test]
+    fn a_prompt_says_what_a_yes_brings_about() {
+        use clawdive_core::action::OffApp;
+        use clawdive_core::apps::Right;
+        let click =
+            step(Action::Click { at: ModelPoint { x: 1, y: 2 }, button: Button::Left, count: 1 }, None);
+        // Every reason has its own sentence, and none is empty.
+        for reason in [
+            Reason::DeclaredByModel,
+            Reason::DeleteShortcut,
+            Reason::SendShortcut,
+            Reason::SessionShortcut,
+            Reason::ShellCommand,
+            Reason::LineBreak,
+            Reason::EveryAction,
+            Reason::Command,
+            Reason::Control,
+            Reason::Site,
+            Reason::App,
+            Reason::Credential,
+            Reason::Private,
+        ] {
+            let said = consequence(&click, reason, true);
+            assert!(said.len() > 20 && said.ends_with('.'), "{reason:?}: {said}");
+        }
+        // An app or a site that is asked about is named, and how far the
+        // yes goes: for the rest of the task.
+        let mut in_notes = click.clone();
+        in_notes.off_app = Some(OffApp {
+            name: "Notes".into(),
+            id: String::new(),
+            needs: Right::Full,
+            listed: Some(Right::Read),
+        });
+        let said = consequence(&in_notes, Reason::App, true);
+        assert!(
+            said.contains("may use Notes for the rest of this task, typing and changing things included"),
+            "{said}"
+        );
+        let mut on_site = click.clone();
+        on_site.off_site = Some("example.com".into());
+        assert!(consequence(&on_site, Reason::Site, true)
+            .contains("may use example.com for the rest of this task"));
+        // With little detail, neither is named.
+        assert!(!consequence(&in_notes, Reason::App, false).contains("Notes"));
+        assert!(!consequence(&on_site, Reason::Site, false).contains("example.com"));
+    }
+
+    #[test]
+    fn the_end_of_a_question_is_told_by_who_answered() {
+        let typed = step(Action::Type { text: "hi".into() }, None);
+        let told = |resolution: &Resolution| {
+            outcome_notice(resolution, &typed, Detail::Full, Duration::from_secs(300), None)
+        };
+        let (title, text, _, priority) = told(&Resolution::answered(true, "phone"));
+        assert_eq!((title.as_str(), priority), ("Allowed from your phone", 2));
+        assert!(
+            text.starts_with("type \"hi\"\n\nThe buttons of the question do nothing any more."),
+            "{text}"
+        );
+        assert_eq!(told(&Resolution::answered(false, "screen")).0, "Declined on the Mac");
+        let (title, _, tag, priority) = told(&Resolution::answered(true, "agent"));
+        assert_eq!(title, "Allowed by the agent that started the task, not by you");
+        assert_eq!((tag, priority), ("warning", 4));
+        assert_eq!(
+            told(&Resolution::unanswered("timed_out")).0,
+            "Expired and declined: nobody answered in 5 min"
+        );
+        // Where the log stood goes along, for the phone to keep.
+        let head = Head { seq: 59, chain: "abcdef0123456789".into() };
+        let (_, text, _, _) = outcome_notice(
+            &Resolution::answered(true, "phone"),
+            &typed,
+            Detail::Full,
+            Duration::from_secs(300),
+            Some(&head),
+        );
+        assert!(text.ends_with("Log entry 59:abcdef012345"), "{text}");
+        assert_eq!(valid_for(Duration::from_secs(45), None), "45 s");
+        assert_eq!(valid_for(Duration::from_secs(300), Some("22:41")), "5 min, until 22:41");
+    }
+
+    #[test]
+    fn the_log_says_who_answered_as_far_as_it_is_known() {
+        let text = [
+            json!({"event": "requested", "id": "a", "at": "t1", "action": "press return", "reason": "r", "task": "x"}),
+            json!({"event": "approved", "id": "a", "answered_on": "phone", "waited_ms": 4200,
+                   "answered_by": {"device": "Sam's iPhone", "ntfy_message": "m9", "ntfy_time": "t2"}}),
+            json!({"event": "requested", "id": "b", "at": "t3", "action": "press return", "reason": "r", "task": "x"}),
+            json!({"event": "declined", "id": "b", "answered_on": "agent", "waited_ms": 900,
+                   "answered_by": {"client": "OpenClaw 2026.12.4", "remote": "127.0.0.1:53122"}}),
+            json!({"event": "requested", "id": "c", "at": "t4", "action": "press return", "reason": "r", "task": "x"}),
+            json!({"event": "approved", "id": "c", "answered_on": "screen", "waited_ms": 100, "answered_by": null}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let entries = read_audit_log(&text);
+        assert_eq!(entries[0].answered_by.as_deref(), Some("Sam's iPhone, ntfy message m9"));
+        assert_eq!(entries[1].answered_by.as_deref(), Some("OpenClaw 2026.12.4, from 127.0.0.1:53122"));
+        assert_eq!(entries[2].answered_by, None);
+        assert!(
+            audit_line(&entries[0]).ends_with("[Sam's iPhone, ntfy message m9]"),
+            "{}",
+            audit_line(&entries[0])
+        );
+        assert!(!audit_line(&entries[2]).contains('['));
     }
 }

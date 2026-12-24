@@ -178,6 +178,8 @@ public struct SettingsSnapshot: Equatable {
 
     public var ask = "screen"
     public var ntfyServer = "https://ntfy.sh"
+    /// The user's name for the phone that answers, for the approval log.
+    public var ntfyDevice = ""
     /// Whether the app serves other agents itself, over the Model Context
     /// Protocol, and the address it does so on.
     public var agentsInApp = false
@@ -301,6 +303,7 @@ public struct SettingsSnapshot: Equatable {
         timeoutSecs = (approval["timeout_secs"] as? NSNumber)?.intValue ?? timeoutSecs
         let ntfy = approval["ntfy"] as? JSONObject ?? [:]
         ntfyServer = text(ntfy, "server", ntfyServer)
+        ntfyDevice = text(ntfy, "device")
         ntfyTopic = text(ntfy, "topic")
 
         let privacy = section("privacy")
@@ -393,6 +396,9 @@ public struct SettingsSnapshot: Equatable {
         if typing != old.typing { set["agent.typing"] = typing }
         // The phone's details before the choice to use it, which needs them.
         if ntfyServer != old.ntfyServer { set["approval.ntfy.server"] = ntfyServer }
+        if ntfyDevice != old.ntfyDevice {
+            set["approval.ntfy.device"] = ntfyDevice.trimmingCharacters(in: .whitespaces)
+        }
         if agentsInApp != old.agentsInApp { set["mcp.in_app"] = agentsInApp }
         if agentsListen != old.agentsListen {
             set["mcp.listen"] = agentsListen.trimmingCharacters(in: .whitespaces)

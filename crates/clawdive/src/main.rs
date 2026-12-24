@@ -881,7 +881,8 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
             config.approval.ntfy.server
         )));
     }
-    let mut approvals = ApprovalUi::new(&mut ui, &config.approval, task)?;
+    let mut approvals =
+        ApprovalUi::new(&mut ui, &config.approval, task)?.with_origin(approval::Origin::Terminal);
     let ui: &mut dyn Ui = &mut approvals;
 
     let options = RunOptions { dry_run: flags.dry_run, trace_dir: flags.trace_dir.clone(), unwatched: false };
@@ -1584,24 +1585,48 @@ fn command_approval(command: &ApprovalCommand) -> Result<ExitCode> {
             check.validate()?;
             let ntfy = approval::Ntfy::new(&config.approval.ntfy)?;
             let seconds = config.approval.timeout_secs;
+            let open_for = Duration::from_secs(seconds);
+            // The test's own name on the server, so that its end can take
+            // the question's place like a real one's.
+            let sequence =
+                format!("clawdive-test-{}", approval::new_topic()?.trim_start_matches("clawdive-"));
+            let text = format!(
+                "This is a test. Tap Allow or Deny; nothing will happen on your Mac.\n\nYou can answer for \
+                 {}. Each button works once. No answer declines.",
+                approval::valid_for(open_for, None)
+            );
             let mut question = ntfy
-                .ask(
-                    "ClawDive: test prompt",
-                    "This is a test. Tap Allow or Deny; nothing will happen on your Mac.",
-                    Duration::from_secs(seconds),
-                )
+                .ask("ClawDive: test prompt", &text, open_for, &sequence)
                 .context("sending the test prompt")?;
             eprintln!("sent. Waiting up to {seconds} s for your answer…");
-            let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+            let deadline = std::time::Instant::now() + open_for;
             loop {
-                if let Some(answer) = question.poll() {
-                    println!("{}", if answer { "allowed" } else { "denied" });
-                    eprintln!("remote approval works.");
-                    return Ok(ExitCode::SUCCESS);
-                }
                 if std::time::Instant::now() >= deadline {
+                    let _ = ntfy.settle(
+                        &sequence,
+                        "Test expired: nobody answered",
+                        "The buttons of the test do nothing any more.",
+                        "hourglass",
+                        3,
+                    );
                     eprintln!("no answer in time. In a real run this would decline the action.");
                     return Ok(ExitCode::from(1));
+                }
+                if let Some(answer) = question.poll() {
+                    let word = if answer.approved { "allowed" } else { "denied" };
+                    let _ = ntfy.settle(
+                        &sequence,
+                        &format!("Test {word} from your phone"),
+                        "The buttons of the test do nothing any more.",
+                        if answer.approved { "white_check_mark" } else { "x" },
+                        2,
+                    );
+                    println!("{word}");
+                    if let Some(message) = &answer.message_id {
+                        eprintln!("the answer was ntfy message {message}.");
+                    }
+                    eprintln!("remote approval works.");
+                    return Ok(ExitCode::SUCCESS);
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }

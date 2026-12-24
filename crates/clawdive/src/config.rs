@@ -351,6 +351,11 @@ pub struct NtfyConfig {
     pub detail: Detail,
     /// Also send a notification when a task ends.
     pub notify_finished: bool,
+    /// A name for the phone that subscribes to the topic, such as "Sam's
+    /// iPhone". It is written into the approval log with every answer
+    /// that comes from there. ntfy itself says nothing about which device
+    /// answered, so this is the user's own word, not a finding.
+    pub device: String,
 }
 
 impl Default for NtfyConfig {
@@ -362,6 +367,7 @@ impl Default for NtfyConfig {
             token_env: String::new(),
             detail: Detail::Full,
             notify_finished: true,
+            device: String::new(),
         }
     }
 }
@@ -410,6 +416,9 @@ pub fn is_topic_name(name: &str) -> bool {
         && name.len() <= 64
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
+
+/// The longest an approval prompt may stand, in seconds.
+pub const MAX_APPROVAL_SECS: u64 = 3600;
 
 /// Shortest topic accepted when no access token protects it.
 pub const MIN_SECRET_TOPIC: usize = 20;
@@ -1207,6 +1216,14 @@ impl Config {
             if self.approval.timeout_secs == 0 {
                 bail!("approval.timeout_secs must be at least 1");
             }
+            // An approval is for what is on the screen now. A question
+            // that stands for hours is answered about a screen long gone.
+            if self.approval.timeout_secs > MAX_APPROVAL_SECS {
+                bail!(
+                    "approval.timeout_secs must be at most {MAX_APPROVAL_SECS} (an hour): a question is \
+                     about the screen as it is, and does not keep"
+                );
+            }
         }
         self.sites.rules()?;
         for (list, apps) in
@@ -1364,7 +1381,11 @@ label_words = []
 # only, for a Mac without a screen or when you are away from it. "both":
 # both at once, and the first answer counts.
 ask = "screen"
-# Seconds to wait for an answer from your phone. No answer declines.
+# For how many seconds a prompt can be answered, on whichever channel it was
+# put: the screen, your phone, the agent that started the task. After that it
+# is declined, the prompt on the screen is taken down, and an answer that
+# comes later counts for nothing. 1 to 3600: a prompt is about the screen as
+# it is, and does not keep. See docs/remote-approval.md for every time limit.
 timeout_secs = 300
 # Every approval prompt is recorded: when it was raised, how it was settled,
 # when, and on which channel. Leave empty for the default file
@@ -1381,6 +1402,11 @@ audit_log = ""
 # topic = ""
 # detail = "full"          # "minimal" keeps typed text out of notifications
 # notify_finished = true   # also notify when a task ends
+# device = ""              # a name for the phone that subscribes, such as
+#                          # "Sam's iPhone": written into the approval log
+#                          # with every answer from there. It is your word
+#                          # for the phone; ntfy does not say which device
+#                          # answered.
 
 # The Mac app. The command line ignores this section.
 [app]
@@ -1854,5 +1880,20 @@ mod tests {
         for bad in ["", "ctrl+alt", "c", "shift+c", "space", "fn+ctrl+c", "ctrl+alt+nosuchkey"] {
             assert!(check_shortcut(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_prompt_does_not_stand_for_longer_than_an_hour() {
+        let with = |timeout_secs: u64| {
+            let mut config: Config = toml::from_str(&Config::template(Preset::Anthropic)).unwrap();
+            config.approval.ask = AskWhere::Remote;
+            config.approval.ntfy.topic = "clawdive-0123456789abcdef0123".into();
+            config.approval.timeout_secs = timeout_secs;
+            config.validate()
+        };
+        assert!(with(1).is_ok() && with(300).is_ok() && with(MAX_APPROVAL_SECS).is_ok());
+        let refused = with(MAX_APPROVAL_SECS + 1).unwrap_err().to_string();
+        assert!(refused.contains("at most 3600"), "{refused}");
+        assert!(with(0).is_err());
     }
 }

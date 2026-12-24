@@ -136,6 +136,9 @@ struct Progress {
     /// The calling agent's answer to that prompt, until the approval layer
     /// picks it up. Only ever set where the user allowed the agent to answer.
     answer: Option<bool>,
+    /// What is known of who gave that answer: what the caller says it is,
+    /// and where its request came from.
+    answered_by: Option<Value>,
     /// A question ClawDive's model asked.
     question: Option<String>,
     asked: u32,
@@ -182,8 +185,9 @@ enum Responder {
 
 /// What reaches the server's loop.
 enum Event {
-    /// A message from a client, and where its answer goes.
-    Message { text: String, responder: Responder },
+    /// A message from a client, where its answer goes, and the address
+    /// its request came from, over HTTP.
+    Message { text: String, responder: Responder, peer: Option<String> },
     /// The client closed its end.
     Closed,
     /// The task's state changed.
@@ -366,6 +370,7 @@ impl Ui for Tracker<'_> {
             progress.waiting = Some(waiting);
             progress.waiting_since = Some(Instant::now());
             progress.answer = None;
+            progress.answered_by = None;
         }
         eprintln!(
             "clawdive: waiting for approval {}: {} ({reason})",
@@ -379,6 +384,7 @@ impl Ui for Tracker<'_> {
             progress.waiting = None;
             progress.waiting_since = None;
             progress.answer = None;
+            progress.answered_by = None;
             if approved {
                 progress.approved += 1;
             } else {
@@ -392,6 +398,10 @@ impl Ui for Tracker<'_> {
 
     fn ask(&mut self, question: &str) -> Option<String> {
         self.inner.ask(question)
+    }
+
+    fn context(&mut self, context: &crate::ui::Context) {
+        self.inner.context(context);
     }
 
     fn report(&mut self, report: &Report) {
@@ -412,6 +422,10 @@ impl SideChannel for AgentChannel {
 
     fn poll(&mut self) -> Option<bool> {
         lock(&self.progress).answer.take()
+    }
+
+    fn who(&mut self) -> Option<Value> {
+        lock(&self.progress).answered_by.take()
     }
 }
 
@@ -480,6 +494,8 @@ pub struct Conducted {
 /// What a task needs from the server that started it.
 struct Ties<'a> {
     task: &'a str,
+    /// The name the calling agent gives for itself.
+    client: &'a str,
     cancel: &'a Arc<AtomicBool>,
     progress: &'a Arc<Mutex<Progress>>,
     events: &'a mpsc::Sender<Event>,
@@ -510,7 +526,8 @@ fn conduct(
     }
     let agent_may_approve = config.mcp.agent_may_approve;
     let mut agent_channel = AgentChannel { progress: progress.clone() };
-    let mut approvals = ApprovalUi::new(&mut prompts, &config.approval, task)?;
+    let mut approvals = ApprovalUi::new(&mut prompts, &config.approval, task)?
+        .with_origin(crate::approval::Origin::Agent(ties.client.to_string()));
     if agent_may_approve {
         approvals = approvals.with_side_channel(&mut agent_channel);
     }
@@ -592,7 +609,7 @@ fn run_job(
     config: &Config,
     options: RunOptions,
     open_desktop: &OpenDesktop,
-    task: &str,
+    (task, client): (&str, &str),
     cancel: &Arc<AtomicBool>,
     progress: &Arc<Mutex<Progress>>,
     events: &mpsc::Sender<Event>,
@@ -601,7 +618,7 @@ fn run_job(
     let _guard = EndGuard { progress: progress.clone(), events: events.clone(), started };
     let run = || -> Result<Conducted> {
         let model = llm::build(&config.model)?;
-        let ties = Ties { task, cancel, progress, events };
+        let ties = Ties { task, client, cancel, progress, events };
         conduct(config, options, model.as_ref(), open_desktop()?, None, &ties)
     };
     conclude(&run(), started, progress);
@@ -613,6 +630,7 @@ fn run_job(
 /// hears of the end either way.
 pub struct HostedJob {
     task: String,
+    client: String,
     dry_run: bool,
     started: Instant,
     cancel: Arc<AtomicBool>,
@@ -651,8 +669,13 @@ impl HostedJob {
         let _guard =
             EndGuard { progress: self.progress.clone(), events: self.events.clone(), started: self.started };
         let options = RunOptions { dry_run: self.dry_run || options.dry_run, unwatched: true, ..options };
-        let ties =
-            Ties { task: &self.task, cancel: &self.cancel, progress: &self.progress, events: &self.events };
+        let ties = Ties {
+            task: &self.task,
+            client: &self.client,
+            cancel: &self.cancel,
+            progress: &self.progress,
+            events: &self.events,
+        };
         let result = conduct(config, options, model, desktop, Some(screen), &ties);
         conclude(&result, self.started, &self.progress);
         result
@@ -880,6 +903,8 @@ struct Server {
     waits: Vec<Wait>,
     /// Where answers to the message being handled go.
     current: Responder,
+    /// The address the message being handled came from, over HTTP.
+    peer: Option<String>,
     /// Over HTTP: stop a running task when no call has come for this long.
     /// A closed connection cannot be seen there as it can on standard input.
     abandon_after: Option<Duration>,
@@ -903,6 +928,7 @@ impl Server {
             job: None,
             waits: Vec::new(),
             current: Responder::Stdout,
+            peer: None,
             abandon_after: None,
             last_call: Instant::now(),
             announced: 0,
@@ -1066,7 +1092,7 @@ impl Server {
             "run_task" => self.run_task(arguments, meta),
             "task_status" => self.task_status(arguments),
             "stop_task" => self.stop_task(arguments),
-            "answer_approval" if self.config.mcp.agent_may_approve => self.answer_approval(arguments),
+            "answer_approval" if self.config.mcp.agent_may_approve => self.answer_approval(arguments, meta),
             _ => {
                 self.error(id, INVALID_PARAMS, &format!("unknown tool {name:?}"), None);
                 return;
@@ -1131,8 +1157,9 @@ impl Server {
         // says they asked. Like an approval, it does not happen off the
         // record.
         let client = meta.and_then(|meta| meta.get(META_CLIENT)).unwrap_or(&self.client);
+        let (client_name, caller) = self.caller(meta);
         let audit = AuditLog::anchored(audit_log_path(&self.config.approval));
-        if let Err(error) = audit.task_started(&id, task, "mcp", client) {
+        if let Err(error) = audit.task_started(&id, task, "mcp", client, caller.get("remote")) {
             return Err(format!(
                 "The task was not started, because it could not be written to the approval log: {error:#}"
             ));
@@ -1149,12 +1176,13 @@ impl Server {
         eprintln!("clawdive: task {} started: {task}", job.id);
         let (task, cancel, progress, events) =
             (job.task.clone(), job.cancel.clone(), job.progress.clone(), self.events.clone());
+        let client = client_name;
         match self.runner.clone() {
             Runner::Own(open_desktop) => {
                 let config = self.config.clone();
                 let options = RunOptions { dry_run, unwatched: true, ..self.options.run.clone() };
                 let spawned = std::thread::Builder::new().name("clawdive-task".into()).spawn(move || {
-                    run_job(&config, options, &open_desktop, &task, &cancel, &progress, &events);
+                    run_job(&config, options, &open_desktop, (&task, &client), &cancel, &progress, &events);
                 });
                 if let Err(error) = spawned {
                     return Err(format!("The task could not be started: {error}"));
@@ -1162,7 +1190,7 @@ impl Server {
             }
             // The app takes it from here, when it is free to.
             Runner::Hosted(dispatch) => {
-                dispatch(HostedJob { task, dry_run, started: job.started, cancel, progress, events });
+                dispatch(HostedJob { task, client, dry_run, started: job.started, cancel, progress, events });
             }
         }
         self.job = Some(job);
@@ -1188,7 +1216,28 @@ impl Server {
 
     /// Takes the calling agent's answer to the open prompt. Reached only
     /// where the user set `[mcp] agent_may_approve`.
-    fn answer_approval(&mut self, arguments: &Value) -> std::result::Result<(Duration, bool), String> {
+    /// What is known of whoever sent the message being handled: the name
+    /// and version it gives for itself, which nothing here checks, and
+    /// the address its request came from, or that it was launched on
+    /// this Mac and speaks over standard input.
+    fn caller(&self, meta: Option<&Value>) -> (String, Value) {
+        let client = meta.and_then(|meta| meta.get(META_CLIENT)).unwrap_or(&self.client);
+        let text = |key: &str| client.get(key).and_then(Value::as_str).unwrap_or_default().trim();
+        let name = [text("name"), text("version")]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let remote = self.peer.clone().unwrap_or_else(|| "standard input, on this Mac".to_string());
+        (name.clone(), json!({"client": name, "remote": remote}))
+    }
+
+    fn answer_approval(
+        &mut self,
+        arguments: &Value,
+        meta: Option<&Value>,
+    ) -> std::result::Result<(Duration, bool), String> {
+        let (_, caller) = self.caller(meta);
         let wait = wait_from(arguments, self.options.wait_secs)?;
         let Some(allow) = arguments.get("allow").and_then(Value::as_bool) else {
             return Err("`allow` must be true or false.".into());
@@ -1212,6 +1261,7 @@ impl Server {
             return Err("That approval has already been answered.".into());
         }
         progress.answer = Some(allow);
+        progress.answered_by = Some(caller);
         eprintln!(
             "clawdive: the calling agent answered the prompt: {}",
             if allow { "allow" } else { "decline" }
@@ -1454,7 +1504,10 @@ impl Server {
                 },
             };
             match event {
-                Some(Event::Message { text, responder }) => self.handle_message(&text, responder),
+                Some(Event::Message { text, responder, peer }) => {
+                    self.peer = peer;
+                    self.handle_message(&text, responder);
+                }
                 Some(Event::Closed) => break,
                 Some(Event::Job) | None => {}
             }
@@ -1488,7 +1541,7 @@ pub fn serve(
     std::thread::Builder::new().name("clawdive-mcp-input".into()).spawn(move || {
         for line in input.lines() {
             let Ok(text) = line else { break };
-            if lines.send(Event::Message { text, responder: Responder::Stdout }).is_err() {
+            if lines.send(Event::Message { text, responder: Responder::Stdout, peer: None }).is_err() {
                 return;
             }
         }
@@ -1723,7 +1776,10 @@ fn answer_http(request: &mut tiny_http::Request, token: &str, events: &mpsc::Sen
     }
 
     let (responder, answer) = mpsc::channel();
-    if events.send(Event::Message { text, responder: Responder::Http(responder) }).is_err() {
+    // Where the request came from, for the log: with the server on this
+    // Mac only, a port of this Mac; with allow_lan, another machine.
+    let peer = request.remote_addr().map(ToString::to_string);
+    if events.send(Event::Message { text, responder: Responder::Http(responder), peer }).is_err() {
         return HttpAnswer::Empty(503);
     }
     match answer.recv_timeout(Duration::from_secs(MAX_WAIT_SECS + 60)) {

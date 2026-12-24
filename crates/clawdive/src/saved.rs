@@ -101,6 +101,11 @@ pub struct Segment {
     /// A line for the user before the stretch begins, if there is
     /// something to say.
     pub announce: Option<String>,
+    /// The first and the last of the task's steps in this stretch,
+    /// counted from 1.
+    pub steps: (usize, usize),
+    /// What those steps say.
+    pub about: String,
 }
 
 /// A name as it is compared: lower case, with runs of blanks as one.
@@ -235,6 +240,12 @@ impl SavedTask {
                 text: self.text_for(from + 1, to + 1),
                 confirm: if ask { Some(ConfirmMode::Always) } else { between },
                 announce,
+                steps: (from + 1, to + 1),
+                about: self.steps[from..=to]
+                    .iter()
+                    .map(|step| step.text.trim())
+                    .collect::<Vec<_>>()
+                    .join("; "),
             });
             from = to + 1;
         }
