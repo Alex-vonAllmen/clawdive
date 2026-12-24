@@ -34,7 +34,9 @@
 
 **The phone is told how a question ended.** Whoever answered, and when nobody did, a second notification says so. It carries the question's sequence id, so ntfy's Android and web apps put it in the question's place and the buttons go. ntfy's iPhone app does not update notifications: there it arrives below the question, whose buttons do nothing any more.
 
-**An answer counts once and in time, and the time has a ceiling.** The first reply with a question's code settles it and the question hears nothing after. A reply counts only if the ntfy server took it in while the question stood, by the server's own clock, which keeps out one that was delivered late or replayed. `timeout_secs` is now 3600 at most. All time limits are in `docs/remote-approval.md`.
+**An app that does not come to the front fails the action.** `open_app` used to wait 4 seconds and report success either way, so keys sent next could land in the app that was still in front. It now asks the app forward a second time, waits up to 10 seconds more, and fails with the name of the app that is in front, which ends the call and has the model look again.
+
+**An answer counts once and in time, and the time has a ceiling.** The first reply with a question's code settles it and the question hears nothing after. A reply counts only if the ntfy server took it in while the question stood, by the server's own clock, which keeps out one that was delivered late or replayed. `timeout_secs` is now 3600 at most, and 120 where a config file does not set it (it was 300); a file that names 300 keeps it. All time limits are in `docs/remote-approval.md`.
 
 **The log says who answered, as far as that can be known.** Each answer is logged with `answered_by`: for the phone, the id and time ntfy gave the reply and a name you give the phone (`device`, also in Settings); for an agent, the name it gives for itself and the address its request came from. A task started by another agent is logged with the same. ntfy tells a subscriber nothing about the device that replied, so the phone's name is your word, and the docs say so. Each prompt's line also says how its task was started.
 

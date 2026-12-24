@@ -402,7 +402,7 @@ impl Default for ApprovalConfig {
     fn default() -> Self {
         ApprovalConfig {
             ask: AskWhere::Screen,
-            timeout_secs: 300,
+            timeout_secs: 120,
             ntfy: NtfyConfig::default(),
             audit_log: String::new(),
         }
@@ -1386,7 +1386,7 @@ ask = "screen"
 # is declined, the prompt on the screen is taken down, and an answer that
 # comes later counts for nothing. 1 to 3600: a prompt is about the screen as
 # it is, and does not keep. See docs/remote-approval.md for every time limit.
-timeout_secs = 300
+timeout_secs = 120
 # Every approval prompt is recorded: when it was raised, how it was settled,
 # when, and on which channel. Leave empty for the default file
 # (~/Library/Logs/ClawDive/approvals.jsonl on macOS), give a path, or "off".

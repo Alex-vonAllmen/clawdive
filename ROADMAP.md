@@ -134,7 +134,7 @@ Three real models used it as intended in a test against the live OpenRouter serv
 
 - The effect on time and cost for a real task has not been measured. The Notes task that took ten calls should now take two or three.
 - Each action in a sequence is followed by the wait for the screen to settle (item 2). Whether that is enough between two actions on a real Mac is untested.
-- `open_app` now waits until the app is in front before the next action runs. That wait has not run on a real Mac.
+- `open_app` waits until the app is in front before the next action runs. Its first run on a real Mac, from the command-line server on a Mac mini on 24 December 2026, showed a fault: Chrome had not come to the front after the 4 seconds allowed, the action was reported as done all the same, and the keys that followed in the same call were aimed at Terminal (the gate asked, and named Terminal). Since then an app that is not in front is asked once more and given 10 more seconds, and one that still is not there fails the action, which ends the call and has the model look at the screen. Why Chrome stayed behind is not known: a slow start, or macOS not handing over the focus. The fix has not run on a real Mac.
 
 ### 2. Screen-settle detection
 

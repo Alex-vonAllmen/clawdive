@@ -190,7 +190,7 @@ public struct SettingsSnapshot: Equatable {
     /// Whether a frame is drawn around the screen while a task has it.
     public var screenFrame = true
     public var ntfyTopic = ""
-    public var timeoutSecs = 300
+    public var timeoutSecs = 120
 
     public var redact = true
     public var patterns: [String] = []

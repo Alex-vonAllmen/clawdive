@@ -340,7 +340,7 @@ It may arrive right after a `capture` or a `read_text`, before any `perform`. A 
 
 When the user has set up approval on their phone as well, the engine asks there at the same time and takes the first answer. If the phone answers first, the engine sends a `cancel` event for this request.
 
-A prompt that nobody answers within `[approval] timeout_secs` (five minutes unless changed) is declined: the engine sends `cancel` for the request and records it as timed out.
+A prompt that nobody answers within `[approval] timeout_secs` (two minutes unless changed) is declined: the engine sends `cancel` for the request and records it as timed out.
 
 The engine records every prompt and its outcome in the approval log (see the README). The host does not need to. If the log cannot be written, the engine declines the action without sending `confirm`.
 

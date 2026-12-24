@@ -286,12 +286,23 @@ public final class InputDriver {
                 app.bundleURL?.deletingPathExtension().lastPathComponent.lowercased() == wanted
             }?.processIdentifier
         }
-        let deadline = Date().addingTimeInterval(4)
+        // A launch can take longer than a switch, and macOS does not always
+        // hand the focus to an app that something else opened. After the
+        // first wait the app is asked once more and given the time a launch
+        // takes. One that still is not in front is an error: the next keys
+        // would go to whatever is there instead.
+        let again = Date().addingTimeInterval(4)
+        let deadline = Date().addingTimeInterval(14)
         let fallback = Date().addingTimeInterval(1.5)
+        var askedAgain = false
         while Date() < deadline {
             let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
             if let target = target() {
                 if front == target { return }
+                if !askedAgain, Date() > again {
+                    askedAgain = true
+                    _ = NSRunningApplication(processIdentifier: target)?.activate(options: [])
+                }
             } else if front != before || Date() > fallback {
                 // The app could not be matched by name: settle for a change
                 // of the front app, or a short wait.
@@ -299,5 +310,10 @@ public final class InputDriver {
             }
             pause(0.08)
         }
+        let there = NSWorkspace.shared.frontmostApplication?.localizedName ?? "another app"
+        throw InputError.failed(
+            "\"\(name)\" was opened but had not come to the front after 14 s; \(there) is in front, "
+                + "and keys sent now would go there. Look at the screen before going on."
+        )
     }
 }

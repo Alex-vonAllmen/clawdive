@@ -432,8 +432,12 @@ pub struct MacDesktop {
 /// The locale for `pbcopy` and `pbpaste`. Without a UTF-8 locale they treat
 /// text as Mac Roman and mangle everything outside ASCII.
 const PASTEBOARD_LOCALE: &str = "en_US.UTF-8";
-/// Longest wait for a launched app to come to the front.
+/// Longest wait for an opened app to come to the front before it is asked
+/// again.
 const APP_FRONT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Longest wait after asking again. An app that was not running has to
+/// start first, which takes a browser with many tabs several seconds.
+const APP_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to leave the text on the clipboard after ⌘V before putting the
 /// old contents back. The app reads the clipboard when it handles the key,
 /// which can lag behind the key event.
@@ -678,9 +682,25 @@ impl MacDesktop {
         (output.status.success() && super::is_bundle_id(&id)).then_some(id)
     }
 
+    /// Whether the app with this identifier comes to the front within
+    /// `wait`.
+    fn in_front_within(&mut self, id: &str, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            if self.frontmost().as_deref() == Some(id) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(80));
+        }
+    }
+
     /// Opens an app and waits until it is in front, so that keystrokes sent
     /// straight afterwards reach it. `open` returns as soon as the launch is
-    /// under way, which is too early.
+    /// under way, which is too early. An app that does not come to the front
+    /// is an error: the next keys would go to whatever is there instead.
     fn open_app(&mut self, app: &str) -> Result<()> {
         // `--` is not accepted by `open`; the action parser has already
         // rejected names that start with a dash.
@@ -692,9 +712,23 @@ impl MacDesktop {
         }
         match target {
             Some(target) => {
-                let deadline = Instant::now() + APP_FRONT_TIMEOUT;
-                while Instant::now() < deadline && self.frontmost().as_deref() != Some(target.as_str()) {
-                    sleep(Duration::from_millis(80));
+                if !self.in_front_within(&target, APP_FRONT_TIMEOUT) {
+                    // A launch can take longer than that, and macOS does
+                    // not always hand the focus to an app that something
+                    // in the background opened. Ask once more, by
+                    // identifier, and allow the time a launch takes.
+                    self.activate(&target);
+                    if !self.in_front_within(&target, APP_LAUNCH_TIMEOUT) {
+                        let front = self.frontmost();
+                        bail!(
+                            "{}",
+                            super::not_in_front(
+                                app,
+                                front.as_deref(),
+                                APP_FRONT_TIMEOUT + APP_LAUNCH_TIMEOUT
+                            )
+                        );
+                    }
                 }
             }
             // The app's identifier could not be looked up: allow a moment.

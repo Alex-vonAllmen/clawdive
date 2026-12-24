@@ -19,7 +19,7 @@ Task: "Weekly report", a saved task of 4 steps, started by its schedule, with no
 It is at step 3: Send the mail to the team
 Step 7 of at most 40 in this run.
 
-You can answer for 5 min, until 08:19. Each button works once. No answer declines.
+You can answer for 2 min, until 08:16. Each button works once. No answer declines.
 Log entry 58:9f2c41d0a3b1
 ```
 
@@ -39,7 +39,7 @@ With `detail = "minimal"` under `[approval.ntfy]`, nothing of the action or the 
 
 ## After the answer
 
-When a question is settled, however it was, a second notification says so: "Allowed from your phone", "Declined on the Mac", "Allowed by the agent that started the task, not by you", or "Expired and declined: nobody answered in 5 min". It names the action, and carries the log entry of the answer.
+When a question is settled, however it was, a second notification says so: "Allowed from your phone", "Declined on the Mac", "Allowed by the agent that started the task, not by you", or "Expired and declined: nobody answered in 2 min". It names the action, and carries the log entry of the answer.
 
 ntfy can put such a notification in the place of the one it belongs to. Its Android app and its web app do. **Its iPhone app does not** (ntfy's documentation lists updating notifications for Android and the web only): there the outcome arrives as a notification of its own, and the question stays in the list with its two buttons. They do nothing any more.
 
@@ -59,7 +59,7 @@ What this does not protect against: whoever can read your topic can answer in yo
 
 | What | How long | Where it is set |
 |---|---|---|
-| A prompt can be answered, on every channel at once | 300 s; 1 to 3600 | `timeout_secs` under `[approval]`, or Settings, Approval |
+| A prompt can be answered, on every channel at once | 120 s; 1 to 3600 | `timeout_secs` under `[approval]`, or Settings, Approval |
 | Slack around that span for a reply's stamp on the ntfy server | 2 s before, 2 s after | fixed |
 | Listening again after the connection to ntfy drops | every 10 s, until the prompt ends | fixed |
 | ntfy keeps a message, the question included | 12 hours on the public server | the ntfy server's own setting |

@@ -15,6 +15,7 @@ use clawdive_core::control::Control;
 use clawdive_core::geometry::{fit_image, map_point, CoordSpace, ScreenPoint, Size};
 use clawdive_core::policy::Approved;
 use std::io::Cursor;
+use std::time::Duration;
 
 /// A raw capture straight from the platform.
 pub struct RawCapture {
@@ -393,6 +394,22 @@ pub(crate) fn is_bundle_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+/// What the model is told when an app was opened and did not come to the
+/// front. `front` is the identifier of the app that is there instead.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn not_in_front(app: &str, front: Option<&str>, waited: Duration) -> String {
+    let there = match front {
+        Some(front) => format!("{front} is"),
+        None => "another app may be".to_string(),
+    };
+    format!(
+        "{app} was opened but had not come to the front after {} s; {there} in front, and keys sent now \
+         would go there. Look at the screen before going on. If {app} is still starting, wait; if its \
+         window is behind another, bring it forward with a click on it or on its icon in the Dock.",
+        waited.as_secs()
+    )
+}
+
 /// Extracts the identifier from `lsappinfo` output.
 ///
 /// The first line is `"CFBundleIdentifier"="com.apple.Safari"`. Some macOS
@@ -439,6 +456,15 @@ pub fn native(_typing: Typing) -> Result<Box<dyn Desktop>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_that_stayed_behind_is_named_with_what_is_in_front() {
+        let said = not_in_front("Google Chrome", Some("com.apple.Terminal"), Duration::from_secs(14));
+        assert!(said.starts_with("Google Chrome was opened but had not come to the front after 14 s"));
+        assert!(said.contains("com.apple.Terminal is in front, and keys sent now would go there"));
+        let unknown = not_in_front("Notes", None, Duration::from_secs(14));
+        assert!(unknown.contains("another app may be in front"));
+    }
 
     #[test]
     fn bundle_ids() {
