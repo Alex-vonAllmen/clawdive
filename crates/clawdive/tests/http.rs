@@ -2255,6 +2255,125 @@ fn a_question_reads_well_on_a_phone_and_does_not_arrive_with_the_last_answer() {
     );
 }
 
+/// An interface with nobody behind it to answer a question, as the MCP
+/// server's is: it counts the questions that were handed on to it.
+struct NobodyHere {
+    asked: usize,
+}
+
+impl Ui for NobodyHere {
+    fn confirm(&mut self, _: &Step, _: Reason) -> bool {
+        false
+    }
+
+    fn ask(&mut self, _: &str) -> Option<String> {
+        self.asked += 1;
+        None
+    }
+
+    fn has_someone_to_ask(&self) -> bool {
+        false
+    }
+
+    fn report(&mut self, _: &Report) {}
+}
+
+/// Puts one question of the model's through `ApprovalUi` over a stand-in
+/// phone. Returns the answer, why the task was stopped if it was, how often
+/// the question went on to the interface below, and what was published.
+fn question_over(
+    phone: Phone,
+    ask: AskWhere,
+    timeout_secs: u64,
+    someone_at_the_mac: bool,
+) -> (Option<String>, Option<String>, usize, Vec<Value>) {
+    let ntfy = FakeNtfy::start(phone);
+    let config = ntfy.config(ask, timeout_secs);
+    let fast = || {
+        Ntfy::new(&config.ntfy)
+            .unwrap()
+            .with_reconnect_delay(Duration::from_millis(20))
+            .with_question_gap(Duration::ZERO)
+    };
+    let origin = clawdive::approval::Origin::Agent("OpenClaw".into());
+    let (answer, stopped, handed_on) = if someone_at_the_mac {
+        let mut screen = ScreenUi::new(Screen::Blocking(true));
+        let mut ui =
+            ApprovalUi::new(&mut screen, &config, "mail Sam").unwrap().with_ntfy(fast()).with_origin(origin);
+        let answer = ui.ask("Please click Allow in the dialog, then tell me.");
+        (answer, ui.stopped(), 0)
+    } else {
+        let mut nobody = NobodyHere { asked: 0 };
+        let (answer, stopped) = {
+            let mut ui = ApprovalUi::new(&mut nobody, &config, "mail Sam")
+                .unwrap()
+                .with_ntfy(fast())
+                .with_origin(origin);
+            let answer = ui.ask("Please click Allow in the dialog, then tell me.");
+            let stopped = ui.stopped();
+            // Asked once more, the reason is gone: it ends one task.
+            assert_eq!(ui.stopped(), None);
+            (answer, stopped)
+        };
+        (answer, stopped, nobody.asked)
+    };
+    (answer, stopped, handed_on, ntfy.published())
+}
+
+#[test]
+fn a_question_of_the_models_is_answered_on_the_phone_with_a_button() {
+    // Done: the task goes on, and the model is told how little was said.
+    let (answer, stopped, handed_on, published) = question_over(Phone::Allow, AskWhere::Both, 20, false);
+    assert_eq!(answer.as_deref(), Some(clawdive::approval::QUESTION_DONE));
+    assert_eq!((stopped, handed_on), (None, 0));
+    assert_eq!(published[0]["title"], "ClawDive has a question");
+    let labels: Vec<&str> =
+        published[0]["actions"].as_array().unwrap().iter().map(|a| a["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, vec!["Done, carry on", "Stop"]);
+    let text = published[0]["message"].as_str().unwrap();
+    assert!(
+        text.starts_with("Please click Allow in the dialog, then tell me.\n\nDone, carry on: "),
+        "{text}"
+    );
+    assert!(text.contains("\nStop: the task ends."), "{text}");
+    assert!(
+        text.contains("the question goes back to the agent that started the task, and the task ends."),
+        "{text}"
+    );
+    assert!(text.contains("\n\nTask: mail Sam\nIt was handed over by another agent"), "{text}");
+    // How it ended follows under the same name, without buttons.
+    assert_eq!(published[1]["title"], "Answered from your phone: done, carry on");
+    assert_eq!(published[1]["sequence_id"], published[0]["sequence_id"]);
+    assert!(published[1].get("actions").is_none(), "{}", published[1]);
+
+    // Stop: no answer for the model, and the run is told to end.
+    let (answer, stopped, handed_on, published) = question_over(Phone::Deny, AskWhere::Both, 20, false);
+    assert_eq!(answer, None);
+    assert_eq!(stopped.as_deref(), Some("stopped by the user on their phone"));
+    assert_eq!(handed_on, 0);
+    assert_eq!(published[1]["title"], "Stopped from your phone");
+
+    // Nobody answers: the question goes on to where it went before.
+    let (answer, stopped, handed_on, published) = question_over(Phone::Silent, AskWhere::Both, 1, false);
+    assert_eq!((answer, stopped, handed_on), (None, None, 1));
+    assert_eq!(published[1]["title"], "Expired: nobody answered in 1 s");
+    assert!(published[1]["message"].as_str().unwrap().contains("goes back to the agent"), "{}", published[1]);
+}
+
+#[test]
+fn a_question_gets_buttons_only_where_nobody_at_the_mac_is_asked_too() {
+    // Asked at the Mac and on the phone: the phone is told, and the answer
+    // is typed at the Mac.
+    let (_, _, _, published) = question_over(Phone::Allow, AskWhere::Both, 20, true);
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert!(published[0].get("actions").is_none(), "{}", published[0]);
+    // The phone alone: buttons, whoever might be at the Mac.
+    let (answer, _, _, published) = question_over(Phone::Allow, AskWhere::Remote, 20, true);
+    assert_eq!(answer.as_deref(), Some(clawdive::approval::QUESTION_DONE));
+    assert_eq!(published[0]["actions"].as_array().unwrap().len(), 2);
+    assert!(published[0]["message"].as_str().unwrap().contains("the question is asked at the Mac."));
+}
+
 #[test]
 fn each_question_gets_its_own_code() {
     let ntfy = FakeNtfy::start(Phone::Allow);
@@ -4130,6 +4249,52 @@ fn mcp_approval_config(
     )
     .unwrap();
     path.to_str().unwrap().to_string()
+}
+
+#[test]
+fn mcp_puts_a_question_to_the_owners_phone_before_it_goes_back_to_the_caller() {
+    let script = || {
+        vec![
+            (
+                200,
+                openai_batch(
+                    json!([{"action": "ask", "question": "Click Allow in the dialog, then tell me."}]),
+                ),
+            ),
+            (200, openai_batch(json!([{"action": "done", "summary": "Sent."}]))),
+        ]
+    };
+    let directory = tempfile::tempdir().unwrap();
+
+    // The owner presses "Done, carry on": the task goes on to its end, and
+    // the model is told what was pressed.
+    let (model, seen) = serve(script());
+    let ntfy = FakeNtfy::start(Phone::Allow);
+    let config = mcp_approval_config(directory.path(), &model, &ntfy, false);
+    let mut client = McpClient::connected(&model, &["--config", &config], &[]);
+    let mut result = client.call("run_task", json!({"task": "mail Sam", "wait_secs": 30}));
+    while result["structuredContent"]["state"] == "running" {
+        result = client.call("task_status", json!({"wait_secs": 30}));
+    }
+    assert_eq!(result["structuredContent"]["state"], "done", "{result}");
+    assert_eq!(result["structuredContent"]["summary"], "Sent.");
+    let requests: Vec<Seen> = seen.try_iter().collect();
+    let told = requests.last().unwrap().body.to_string();
+    assert!(told.contains("The user answered: Done, carry on."), "{told}");
+    drop(client);
+
+    // Nobody answers yet: the caller is told at once that a question is
+    // with the owner, and in what words.
+    let (model, _seen) = serve(script());
+    let ntfy = FakeNtfy::start(Phone::Silent);
+    let config = mcp_approval_config(directory.path(), &model, &ntfy, false);
+    let mut client = McpClient::connected(&model, &["--config", &config], &[]);
+    let waiting = client.call("run_task", json!({"task": "mail Sam", "wait_secs": 30}));
+    let content = &waiting["structuredContent"];
+    assert_eq!(content["state"], "running", "{waiting}");
+    assert_eq!(content["waiting_for_answer"]["question"], "Click Allow in the dialog, then tell me.");
+    let text = waiting["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("IT IS WAITING FOR AN ANSWER") && text.contains("you cannot answer it yourself"));
 }
 
 #[test]

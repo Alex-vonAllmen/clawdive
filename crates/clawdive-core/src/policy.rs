@@ -167,12 +167,15 @@ pub fn classify(step: &Step) -> Risk {
 
 /// How risky a click is, from the two facts that decide it: whether the
 /// model declared it consequential, and whether the desktop says the
-/// control under the pointer is consequential. Either is enough.
+/// control under the pointer is consequential. Either is enough. Where
+/// both hold, the reason given is the control: what the desktop found
+/// under the pointer says more to the person asked than that the model
+/// flagged its own click.
 pub fn click_risk(declared: bool, on_consequential_control: bool) -> Risk {
-    if declared {
-        Risk::Consequential(Reason::DeclaredByModel)
-    } else if on_consequential_control {
+    if on_consequential_control {
         Risk::Consequential(Reason::Control)
+    } else if declared {
+        Risk::Consequential(Reason::DeclaredByModel)
     } else {
         Risk::Routine
     }
@@ -642,9 +645,14 @@ mod tests {
             Risk::Consequential(Reason::Control)
         );
         assert_eq!(classify_in(&step(click(), false), Facts::click(false)), Risk::Routine);
-        // The model's own declaration is reported first.
+        // Where the model flagged the click as well, the control is the
+        // reason given: it is what the desktop found there.
         assert_eq!(
             classify_in(&step(click(), true), Facts::click(true)),
+            Risk::Consequential(Reason::Control)
+        );
+        assert_eq!(
+            classify_in(&step(click(), true), Facts::click(false)),
             Risk::Consequential(Reason::DeclaredByModel)
         );
         // The fact is about clicks and the keys that press a control, not

@@ -1770,7 +1770,9 @@ fn the_model_s_own_flag_and_the_label_do_not_ask_twice() {
     let mut desktop = desktop_with_controls();
     let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
     run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
-    assert_eq!(ui.confirmations, vec![("click at (690, 445)".to_string(), Reason::DeclaredByModel)]);
+    // One question, and its reason is the button the desktop found: that
+    // says more to the person asked than that the model flagged its click.
+    assert_eq!(ui.confirmations, vec![("click at (690, 445)".to_string(), Reason::Control)]);
     assert_eq!(ui.prompts, vec!["click at (690, 445), on the button \"Send\"".to_string()]);
 }
 

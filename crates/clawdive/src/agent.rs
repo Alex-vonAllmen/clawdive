@@ -2592,6 +2592,11 @@ impl<'a> Agent<'a> {
                         let answer = self.ui.ask(question).filter(|answer| !answer.trim().is_empty());
                         self.consulted = true;
                         self.timings.user += asked.elapsed();
+                        // Asked on their phone, the user can end the task
+                        // in place of answering.
+                        if let Some(reason) = self.ui.stopped() {
+                            return Stage::Finished(Outcome::Stopped { reason, steps: steps_before });
+                        }
                         results.push(ActionResult::ok(match answer {
                             Some(answer) => format!("The user answered: {answer}"),
                             None => "The user did not answer.".to_string(),
@@ -3203,6 +3208,11 @@ impl<'a> Agent<'a> {
                         let answer = self.ui.ask(question).filter(|answer| !answer.trim().is_empty());
                         self.consulted = true;
                         self.timings.user += asked.elapsed();
+                        // Asked on their phone, the user can end the task
+                        // in place of answering.
+                        if let Some(reason) = self.ui.stopped() {
+                            return Outcome::Stopped { reason, steps: steps_before };
+                        }
                         if let Some(id) = front {
                             self.desktop.activate(&id);
                         }

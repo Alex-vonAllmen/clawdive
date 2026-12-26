@@ -94,6 +94,18 @@ pub trait Ui {
     fn context(&mut self, _context: &Context) {}
     /// Asks the user a question. `None` means no answer.
     fn ask(&mut self, question: &str) -> Option<String>;
+    /// Whether a question put through this interface reaches someone who
+    /// can answer it where they are: a person at the Mac or a terminal.
+    /// `false` where it can only be handed back to a program.
+    fn has_someone_to_ask(&self) -> bool {
+        true
+    }
+    /// Why the user ended the task through this interface, if they did
+    /// since this was last asked: with a button on their phone, say. The
+    /// run stops on it.
+    fn stopped(&mut self) -> Option<String> {
+        None
+    }
     /// Shows progress.
     fn report(&mut self, report: &Report);
     /// Starts asking whether an action may run, without waiting for the

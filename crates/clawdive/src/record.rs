@@ -465,6 +465,14 @@ impl Ui for Recorder<'_> {
         answer
     }
 
+    fn has_someone_to_ask(&self) -> bool {
+        self.inner.has_someone_to_ask()
+    }
+
+    fn stopped(&mut self) -> Option<String> {
+        self.inner.stopped()
+    }
+
     fn report(&mut self, report: &Report) {
         self.record.report(report);
         self.inner.report(report);

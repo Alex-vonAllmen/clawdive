@@ -304,6 +304,59 @@ pub fn notice(asked: &Asked<'_>) -> (String, String) {
     (title, text)
 }
 
+/// The words on the two buttons under a question of the model's: the task
+/// goes on, or it ends.
+pub const QUESTION_BUTTONS: (&str, &str) = ("Done, carry on", "Stop");
+
+/// What the model is told when the user pressed the first of them. It has
+/// to know how little was said: a button, not an answer in words.
+pub const QUESTION_DONE: &str =
+    "Done, carry on. (Answered with a button on their phone, away from the Mac. Nothing more was said: \
+     if the question needed more than a yes, look at the screen for the rest.)";
+
+/// A question of the model's, as it is put on a phone.
+pub struct AskedQuestion<'a> {
+    pub question: &'a str,
+    pub task: &'a str,
+    pub origin: &'a Origin,
+    pub number: Option<(u32, u32)>,
+    /// How long it stands, in words: [`valid_for`].
+    pub valid: &'a str,
+    /// Whether an unanswered question goes back to a program that started
+    /// the task, and ends it, and is not asked at the Mac.
+    pub handed_back: bool,
+}
+
+/// The text of the notification that puts a question of the model's to the
+/// user: the question, what each button does, what happens without an
+/// answer, and which task it is.
+pub fn question_notice(asked: &AskedQuestion<'_>) -> String {
+    let mut text = clip(asked.question, 1000);
+    text.push_str(&format!(
+        "\n\n{}: the task goes on, and the model is told only that you pressed this.\n{}: the task ends.",
+        QUESTION_BUTTONS.0, QUESTION_BUTTONS.1
+    ));
+    text.push_str(&format!(
+        "\nNo answer in {}: {}",
+        asked.valid,
+        if asked.handed_back {
+            "the question goes back to the agent that started the task, and the task ends."
+        } else {
+            "the question is asked at the Mac."
+        }
+    ));
+    text.push_str(&format!("\n\nTask: {}", clip(asked.task, 200)));
+    let origin = asked.origin.words();
+    if !origin.is_empty() {
+        text.push_str(&format!("\nIt was {origin}."));
+    }
+    if let Some((number, most)) = asked.number {
+        text.push_str(&format!("\nStep {number} of at most {most} in this run."));
+    }
+    text.push_str("\nEach button works once.");
+    text
+}
+
 /// How long a question stands, in words: "5 min" or "45 s", and until
 /// when by the clock where that is given.
 pub fn valid_for(open_for: Duration, until: Option<&str>) -> String {
@@ -525,6 +578,20 @@ impl Ntfy {
     /// `sequence` names the notification, so that [`Ntfy::settle`] can
     /// replace it afterwards.
     pub fn ask(&self, title: &str, text: &str, open_for: Duration, sequence: &str) -> Result<RemoteQuestion> {
+        self.ask_with(title, text, open_for, sequence, ("Allow", "Deny"), "warning")
+    }
+
+    /// As [`Ntfy::ask`], with other words on the two buttons: `labels.0`
+    /// is the yes, `labels.1` the no.
+    pub fn ask_with(
+        &self,
+        title: &str,
+        text: &str,
+        open_for: Duration,
+        sequence: &str,
+        labels: (&str, &str),
+        tag: &str,
+    ) -> Result<RemoteQuestion> {
         let code = random_hex(16)?;
         let reply_url = join_url(&self.server, &self.reply_topic);
         let button = |label: &str, word: &str| {
@@ -546,9 +613,9 @@ impl Ntfy {
             "title": title,
             "message": text,
             "priority": 4,
-            "tags": ["warning"],
+            "tags": [tag],
             "sequence_id": sequence,
-            "actions": [button("Allow", "allow"), button("Deny", "deny")],
+            "actions": [button(labels.0, "allow"), button(labels.1, "deny")],
         }))?;
         // Replies are read from just before the question was accepted, by the
         // server's own clock, so one that arrives before the listener
@@ -1112,6 +1179,8 @@ pub struct ApprovalUi<'a> {
     stretch: Option<(usize, usize, String)>,
     /// The step the run is at, and the most it may take.
     number: Option<(u32, u32)>,
+    /// Set when the user ended the task with a button on the phone.
+    stopped: Option<String>,
 }
 
 impl<'a> ApprovalUi<'a> {
@@ -1132,6 +1201,7 @@ impl<'a> ApprovalUi<'a> {
             saved: None,
             stretch: None,
             number: None,
+            stopped: None,
         })
     }
 
@@ -1358,12 +1428,128 @@ impl Ui for ApprovalUi<'_> {
     }
 
     fn ask(&mut self, question: &str) -> Option<String> {
-        if let Some(ntfy) = &self.ntfy {
-            // ntfy buttons cannot carry a typed answer, so the question can
-            // only be announced; it is answered at the Mac or not at all.
-            let _ = ntfy.notify("ClawDive has a question", question, "question");
+        let Some(ntfy) = self.ntfy.as_ref().filter(|_| self.ask != AskWhere::Screen) else {
+            return self.inner.ask(question);
+        };
+        // With little detail asked for, the question's words stay on the
+        // Mac, and buttons under a question nobody can read would be worse
+        // than none.
+        if self.detail == Detail::Minimal {
+            let _ = ntfy.notify("ClawDive has a question", "Open the Mac to read it.", "question");
+            return self.inner.ask(question);
         }
-        self.inner.ask(question)
+        // Where somebody at the Mac is asked as well, the phone is only
+        // told: a typed answer cannot come from a button, and the two
+        // cannot be put side by side yet.
+        if self.ask == AskWhere::Both && self.inner.has_someone_to_ask() {
+            let _ = ntfy.notify("ClawDive has a question", question, "question");
+            return self.inner.ask(question);
+        }
+
+        // Nobody at the Mac is asked: the phone gets the question with two
+        // answers that need no typing, and the task waits for one of them
+        // as long as it waits for an approval.
+        let until = (chrono::Local::now()
+            + chrono::Duration::seconds(i64::try_from(self.timeout.as_secs()).unwrap_or(i64::MAX / 2)))
+        .format("%H:%M")
+        .to_string();
+        let handed_back = !self.inner.has_someone_to_ask();
+        let text = question_notice(&AskedQuestion {
+            question,
+            task: &self.task,
+            origin: &self.origin,
+            number: self.number,
+            valid: &valid_for(self.timeout, Some(&until)),
+            handed_back,
+        });
+        let sequence = format!(
+            "clawdive-q-{}",
+            random_hex(6).unwrap_or_else(|_| chrono::Utc::now().timestamp().to_string())
+        );
+        let asked = ntfy.ask_with(
+            "ClawDive has a question",
+            &text,
+            self.timeout,
+            &sequence,
+            QUESTION_BUTTONS,
+            "question",
+        );
+        let mut remote = match asked {
+            Ok(remote) => remote,
+            Err(error) => {
+                self.inner
+                    .report(&Report::Info(format!("could not send the question to your phone: {error:#}")));
+                return self.inner.ask(question);
+            }
+        };
+        self.inner.report(&Report::Info(format!(
+            "waiting for an answer to a question on your phone (for {})",
+            valid_for(self.timeout, None)
+        )));
+        let deadline = Instant::now() + self.timeout;
+        let answer = loop {
+            std::thread::sleep(Duration::from_millis(200));
+            // The time is looked at before the phone, as for an approval.
+            if Instant::now() >= deadline {
+                break None;
+            }
+            if let Some(answer) = remote.poll() {
+                break Some(answer.approved);
+            }
+        };
+        drop(remote);
+
+        let shown = clip(question, 200);
+        let spent = "The buttons of the question do nothing any more.";
+        match answer {
+            Some(true) => {
+                self.inner.report(&Report::Info("answered on your phone: done, carry on".into()));
+                let _ = ntfy.settle(
+                    &sequence,
+                    "Answered from your phone: done, carry on",
+                    &format!("{shown}\n\n{spent}"),
+                    "white_check_mark",
+                    2,
+                );
+                Some(QUESTION_DONE.to_string())
+            }
+            Some(false) => {
+                self.inner.report(&Report::Info("stopped from your phone".into()));
+                let _ = ntfy.settle(
+                    &sequence,
+                    "Stopped from your phone",
+                    &format!("{shown}\n\n{spent} The task ends."),
+                    "octagonal_sign",
+                    2,
+                );
+                self.stopped = Some("stopped by the user on their phone".into());
+                None
+            }
+            None => {
+                self.inner.report(&Report::Info("no answer to the question in time".into()));
+                let next = if handed_back {
+                    "The question goes back to the agent that started the task, and the task ends."
+                } else {
+                    "The question is asked at the Mac."
+                };
+                let _ = ntfy.settle(
+                    &sequence,
+                    &format!("Expired: nobody answered in {}", valid_for(self.timeout, None)),
+                    &format!("{shown}\n\n{spent} {next}"),
+                    "hourglass",
+                    3,
+                );
+                self.inner.ask(question)
+            }
+        }
+    }
+
+    fn has_someone_to_ask(&self) -> bool {
+        self.inner.has_someone_to_ask()
+    }
+
+    fn stopped(&mut self) -> Option<String> {
+        self.stopped.take().or_else(|| self.inner.stopped())
     }
 
     fn report(&mut self, report: &Report) {

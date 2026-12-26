@@ -55,6 +55,26 @@ An answer from the phone itself does not ring a second time. One given in your p
 
 What this does not protect against: whoever can read your topic can answer in your place while a question stands. The topic is a password. An ntfy server with accounts and an access token (`token_env`) narrows who can.
 
+## When the model asks you something
+
+A model that cannot go on by itself asks: which of two people is meant, or to do something at the Mac that it must not do, such as answering a permission dialog of macOS. Buttons on a phone cannot carry a typed answer, so what the phone offers depends on who else is asked.
+
+| Who is asked | What the phone gets |
+|---|---|
+| `ask = "both"`, and you are at the Mac or a terminal | The question, as a notice. You answer at the Mac, in words |
+| `ask = "remote"`, or a task another agent started | The question with two buttons, and the task waits for them |
+
+The two buttons:
+
+- **Done, carry on.** The task goes on. The model is told that you pressed this on your phone and said nothing more, so that it does not read an answer into it.
+- **Stop.** The task ends, as stopped by you on your phone.
+
+The wait is the one for approvals (`timeout_secs`), and each button works once, by the same rules as below. With no answer in time, the question goes where it went before: to the agent that started the task, which ends the task so that it can be started again with the answer in it, or to the Mac. While the question stands, an agent that started the task is told that it is with you, and in what words.
+
+With `detail = "minimal"` the question's words stay on the Mac. The phone is told that there is one, and gets no buttons.
+
+A stop sent by the agent meanwhile takes effect when the question ends, not before.
+
 ## Every time limit
 
 | What | How long | Where it is set |
