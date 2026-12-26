@@ -617,6 +617,11 @@ mod tests {
         let whole = "\"Google Chrome\" ASN:0x0-0x5f05f: \n    bundleID=\"com.google.Chrome\"\n    \
                      pid = 4711 type=\"Foreground\" flavor=3 Version=\"131\"\n    parentASN=\"x\"";
         assert_eq!(pid_in_info(whole), Some(4711));
+        // What a real Mac answered when asked for the process alone.
+        let alone = "[ NULL ]  [ NULL ]  \n    bundleID=[ NULL ] \n    bundle path=[ NULL ] \n    \
+                     executable path=[ NULL ] \n    pid = 64468 !cgsConnection !signalled type=[ NULL ]";
+        assert_eq!(parse_pid(alone), None);
+        assert_eq!(pid_in_info(alone), Some(64468));
         assert_eq!(pid_in_info("  pid=12 type=\"UIElement\""), Some(12));
         assert_eq!(pid_in_info("bundleID=\"com.rapid = 5\"\nnothing"), None);
         assert_eq!(pid_in_info(""), None);

@@ -139,7 +139,10 @@ fn front_pid() -> Option<i32> {
     // The list is asked for the number alone, then for everything it has
     // on the app, and if neither holds a number the window in front is
     // asked whose it is.
-    super::parse_pid(&only).or_else(|| super::pid_in_info(&whole)).or_else(front_window_pid)
+    super::parse_pid(&only)
+        .or_else(|| super::pid_in_info(&only))
+        .or_else(|| super::pid_in_info(&whole))
+        .or_else(front_window_pid)
 }
 
 /// What the system's list of running apps says of the app in front: its
@@ -158,7 +161,11 @@ fn front_as_listed() -> (String, String, String) {
         return (asn, String::new(), String::new());
     }
     let only = run(&["info", "-only", "pid", &asn]);
-    let whole = if super::parse_pid(&only).is_some() { String::new() } else { run(&["info", &asn]) };
+    // Asked for the process alone, the list answers with a form that has
+    // it among empty fields. Everything it has is asked for only where
+    // that holds no number.
+    let found = super::parse_pid(&only).or_else(|| super::pid_in_info(&only)).is_some();
+    let whole = if found { String::new() } else { run(&["info", &asn]) };
     (asn, only, whole)
 }
 
@@ -338,16 +345,12 @@ fn ax_password_field_focused() -> Option<bool> {
 
 /// The element that has the keyboard's focus, anywhere on the screen.
 fn ax_focused() -> Option<CFType> {
-    // SAFETY: no arguments; the result is checked before use and owned.
-    let system = unsafe { AXUIElementCreateSystemWide() };
-    if system.is_null() {
-        return None;
-    }
-    // SAFETY: a non-null result of a Create function, owned by the caller.
-    let system = unsafe { CFType::wrap_under_create_rule(system) };
-    // SAFETY: `system` is a live accessibility element.
-    unsafe { AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
-    ax_attribute(&system, "AXFocusedUIElement")
+    // The whole screen is asked first. On a real Mac that question has
+    // been seen to run out of time and to come back without a value while
+    // the app in front answered at once, so the app is asked next.
+    ax_system()
+        .and_then(|system| ax_attribute(&system, "AXFocusedUIElement"))
+        .or_else(|| ax_attribute(&front_pid().and_then(ax_app_of)?, "AXFocusedUIElement"))
 }
 
 /// What the keyboard would press: the focused element, and the default
@@ -489,11 +492,24 @@ fn ax_control(element: &CFType) -> Control {
 /// The accessibility element at a screen position, or the error macOS
 /// gave.
 fn ax_hit(at: ScreenPoint) -> std::result::Result<CFType, i32> {
-    let system = ax_system().ok_or(AX_FAILURE)?;
+    let of_the_screen = ax_system().ok_or(AX_FAILURE).and_then(|system| ax_hit_in(&system, at));
+    if of_the_screen.is_ok() {
+        return of_the_screen;
+    }
+    // As in `ax_focused`: where the whole screen gives no answer, the app
+    // in front is asked what it has at that place.
+    match front_pid().and_then(ax_app_of) {
+        Some(app) => ax_hit_in(&app, at).or(of_the_screen),
+        None => of_the_screen,
+    }
+}
+
+/// What `root`, the whole screen or one app, has at a screen position.
+fn ax_hit_in(root: &CFType, at: ScreenPoint) -> std::result::Result<CFType, i32> {
     let mut found: CFTypeRef = std::ptr::null();
-    // SAFETY: `system` is live, and `found` a valid place for the result.
+    // SAFETY: `root` is live, and `found` a valid place for the result.
     let status = unsafe {
-        AXUIElementCopyElementAtPosition(system.as_CFTypeRef(), at.x as f32, at.y as f32, &mut found)
+        AXUIElementCopyElementAtPosition(root.as_CFTypeRef(), at.x as f32, at.y as f32, &mut found)
     };
     if status != AX_SUCCESS {
         return Err(status);
@@ -641,6 +657,15 @@ pub fn look(wait: Duration, say: &mut dyn FnMut(String)) {
     };
     let at = ScreenPoint { x, y };
     say(format!("pointer at ({x}, {y})"));
+    let line = |found: std::result::Result<CFType, i32>| match found {
+        Ok(element) => ax_line(&element),
+        Err(code) => ax_error(code),
+    };
+    say(format!(
+        "  asked of the whole screen: {}",
+        line(ax_system().ok_or(AX_FAILURE).and_then(|system| ax_hit_in(&system, at)))
+    ));
+    say(format!("  asked of the app: {}", line(ax_hit_in(&app, at))));
     for attempt in 1..=3 {
         let started = Instant::now();
         match ax_hit(at) {

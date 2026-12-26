@@ -72,7 +72,10 @@ public enum ControlInspector {
     private static func lookUp(atX x: Int, y: Int) -> ControlInfo? {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, timeout)
-        guard var element = hit(in: system, x: x, y: y) else { return nil }
+        // The whole screen is asked first. On a real Mac that question has
+        // been seen to run out of time while the app in front answered at
+        // once, so the app is asked next.
+        guard var element = hit(in: system, x: x, y: y) ?? hitInFrontApp(x: x, y: y) else { return nil }
 
         // One of this app's own windows, such as the progress overlay, can
         // sit over the point. It is not what a click is meant for: look
@@ -97,13 +100,7 @@ public enum ControlInspector {
     /// Whether the keyboard's focus is in a password field, with the
     /// focused element's role. `nil` when nothing answers.
     public static func focusedField() -> (secure: Bool, role: String)? {
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, timeout)
-        guard let value = attribute(system, kAXFocusedUIElementAttribute),
-              CFGetTypeID(value) == AXUIElementGetTypeID()
-        else { return nil }
-        // The type was checked on the line above.
-        let element = value as! AXUIElement
+        guard let element = focusedElement() else { return nil }
         guard let role = text(element, kAXRoleAttribute) else { return nil }
         let subrole = text(element, kAXSubroleAttribute) ?? ""
         return (isPasswordField(role: role, subrole: subrole), role)
@@ -114,13 +111,7 @@ public enum ControlInspector {
     /// the focus is. Either can be missing. Read only, like the rest.
     public static func keyTargets() -> (focused: ControlInfo?, defaultButton: ControlInfo?) {
         if AccessibilityWake.frontApp() { Thread.sleep(forTimeInterval: AccessibilityWake.pause) }
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, timeout)
-        guard let value = attribute(system, kAXFocusedUIElementAttribute),
-              CFGetTypeID(value) == AXUIElementGetTypeID()
-        else { return (nil, nil) }
-        // The type was checked on the line above.
-        let element = value as! AXUIElement
+        guard let element = focusedElement() else { return (nil, nil) }
         var defaultButton: ControlInfo?
         if let window = attribute(element, kAXWindowAttribute), CFGetTypeID(window) == AXUIElementGetTypeID(),
            let button = attribute(window as! AXUIElement, kAXDefaultButtonAttribute),
@@ -146,6 +137,34 @@ public enum ControlInspector {
     static func withLabel(_ control: ControlInfo, from inside: [ControlInfo]) -> ControlInfo {
         guard control.label.isEmpty, let found = inside.first(where: { !$0.label.isEmpty }) else { return control }
         return ControlInfo(role: control.role, label: found.label)
+    }
+
+    /// The element that has the keyboard's focus: as the whole screen
+    /// says, or else as the app in front says. See `lookUp` for why both.
+    private static func focusedElement() -> AXUIElement? {
+        func focus(of root: AXUIElement) -> AXUIElement? {
+            AXUIElementSetMessagingTimeout(root, timeout)
+            guard let value = attribute(root, kAXFocusedUIElementAttribute),
+                  CFGetTypeID(value) == AXUIElementGetTypeID()
+            else { return nil }
+            // The type was checked on the line above.
+            return (value as! AXUIElement)
+        }
+        if let element = focus(of: AXUIElementCreateSystemWide()) { return element }
+        guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              front != ProcessInfo.processInfo.processIdentifier
+        else { return nil }
+        return focus(of: AXUIElementCreateApplication(front))
+    }
+
+    /// What the app in front has at a position, if it is not this app.
+    private static func hitInFrontApp(x: Int, y: Int) -> AXUIElement? {
+        guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              front != ProcessInfo.processInfo.processIdentifier
+        else { return nil }
+        let app = AXUIElementCreateApplication(front)
+        AXUIElementSetMessagingTimeout(app, timeout)
+        return hit(in: app, x: x, y: y)
     }
 
     private static func hit(in root: AXUIElement, x: Int, y: Int) -> AXUIElement? {
