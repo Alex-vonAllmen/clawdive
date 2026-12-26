@@ -132,13 +132,64 @@ fn ax_system() -> Option<CFType> {
 /// The process of the app in front, as the system's own list of running
 /// apps has it.
 fn front_pid() -> Option<i32> {
-    let front = Command::new("/usr/bin/lsappinfo").arg("front").output().ok()?;
-    let asn = String::from_utf8_lossy(&front.stdout).trim().to_string();
+    let (asn, only, whole) = front_as_listed();
     if asn.is_empty() {
-        return None;
+        return front_window_pid();
     }
-    let info = Command::new("/usr/bin/lsappinfo").args(["info", "-only", "pid", &asn]).output().ok()?;
-    super::parse_pid(&String::from_utf8_lossy(&info.stdout))
+    // The list is asked for the number alone, then for everything it has
+    // on the app, and if neither holds a number the window in front is
+    // asked whose it is.
+    super::parse_pid(&only).or_else(|| super::pid_in_info(&whole)).or_else(front_window_pid)
+}
+
+/// What the system's list of running apps says of the app in front: its
+/// name there, the answer to a question for its process alone, and
+/// everything the list has on it.
+fn front_as_listed() -> (String, String, String) {
+    let run = |arguments: &[&str]| {
+        Command::new("/usr/bin/lsappinfo")
+            .args(arguments)
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default()
+    };
+    let asn = run(&["front"]);
+    if asn.is_empty() {
+        return (asn, String::new(), String::new());
+    }
+    let only = run(&["info", "-only", "pid", &asn]);
+    let whole = if super::parse_pid(&only).is_some() { String::new() } else { run(&["info", &asn]) };
+    (asn, only, whole)
+}
+
+/// The process that owns the frontmost ordinary window on the screen.
+fn front_window_pid() -> Option<i32> {
+    let list = copy_window_info(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID,
+    )?;
+    for item in list.iter() {
+        let entry = *item;
+        if entry.is_null() {
+            continue;
+        }
+        // SAFETY: the list holds one dictionary per window, and each stays
+        // alive for as long as `list` does.
+        let entry: CFDictionary = unsafe { CFDictionary::wrap_under_get_rule(entry as CFDictionaryRef) };
+        let number = |key: CFStringRef| -> Option<i64> {
+            let found = entry.find(key as *const c_void)?;
+            // SAFETY: a value held by a live dictionary is a live object.
+            unsafe { CFType::wrap_under_get_rule(*found) }.downcast::<CFNumber>()?.to_i64()
+        };
+        // SAFETY: the keys are constants of the CoreGraphics framework.
+        let (layer, pid) = unsafe { (number(kCGWindowLayer), number(kCGWindowOwnerPID)) };
+        // The list is in order from the front; layer 0 holds the windows
+        // of apps, above it are the menu bar, the Dock and overlays.
+        if layer == Some(0) {
+            return pid.and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 0);
+        }
+    }
+    None
 }
 
 /// The accessibility element of the app that runs as `pid`.
@@ -477,6 +528,15 @@ pub fn look(wait: Duration, say: &mut dyn FnMut(String)) {
     sleep(wait);
 
     say(format!("accessibility permitted for this program: {}", accessibility_granted()));
+    let (asn, only, whole) = front_as_listed();
+    say(format!("the system's list names the app in front: {asn:?}"));
+    say(format!("  asked for its process alone, it answers: {only:?}"));
+    if !whole.is_empty() {
+        let line =
+            whole.lines().find(|line| line.contains("pid")).unwrap_or("(no line with a process in it)");
+        say(format!("  in all it has on the app: {:?}", line.trim()));
+    }
+    say(format!("  the frontmost window belongs to process {:?}", front_window_pid()));
     let listed = front_pid();
     say(format!("in front, by the system's list: process {listed:?}"));
     let focused = ax_system().ok_or(AX_FAILURE).and_then(|system| ax_copy(&system, "AXFocusedApplication"));
@@ -488,6 +548,22 @@ pub fn look(wait: Duration, say: &mut dyn FnMut(String)) {
         say("No app in front could be reached. Nothing more can be read.".into());
         return;
     };
+    // How long the app takes to answer the simplest question, given far
+    // more time than a task gives it: slow, or not answering at all?
+    // SAFETY: `app` is a live accessibility element.
+    unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 5.0) };
+    let asked = Instant::now();
+    let role = ax_copy(&app, "AXRole");
+    say(format!(
+        "the app answers what it is in {} ms, given 5 s: {}",
+        asked.elapsed().as_millis(),
+        match &role {
+            Ok(_) => ax_line(&app),
+            Err(code) => ax_error(*code),
+        }
+    ));
+    // SAFETY: as above. Back to what a task allows.
+    unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
     let pid = ax_pid(&app);
     let id = pid.and_then(bundle_id_of_process).unwrap_or_default();
     say(format!(

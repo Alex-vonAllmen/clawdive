@@ -470,6 +470,28 @@ pub(crate) fn parse_pid(output: &str) -> Option<i32> {
     value.trim().trim_matches('"').parse::<i32>().ok().filter(|pid| *pid > 0)
 }
 
+/// The process number in everything `lsappinfo` has on an app, which
+/// holds it as `pid = 4711` among other things on a line.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn pid_in_info(output: &str) -> Option<i32> {
+    for line in output.lines() {
+        let mut words = line.split_whitespace().peekable();
+        while let Some(word) = words.next() {
+            let number = if word == "pid" && words.peek() == Some(&"=") {
+                words.next();
+                words.next()
+            } else {
+                word.strip_prefix("pid=")
+            };
+            if let Some(pid) = number.and_then(|n| n.trim_matches('"').parse::<i32>().ok()).filter(|p| *p > 0)
+            {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
 /// An accessibility error of macOS in words, with its number.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn ax_error(code: i32) -> String {
@@ -592,6 +614,12 @@ mod tests {
         for not in ["", "\"pid\"=[ NULL ]", "\"pid\"=0", "\"pid\"=-3", "nothing here"] {
             assert_eq!(parse_pid(not), None, "{not}");
         }
+        let whole = "\"Google Chrome\" ASN:0x0-0x5f05f: \n    bundleID=\"com.google.Chrome\"\n    \
+                     pid = 4711 type=\"Foreground\" flavor=3 Version=\"131\"\n    parentASN=\"x\"";
+        assert_eq!(pid_in_info(whole), Some(4711));
+        assert_eq!(pid_in_info("  pid=12 type=\"UIElement\""), Some(12));
+        assert_eq!(pid_in_info("bundleID=\"com.rapid = 5\"\nnothing"), None);
+        assert_eq!(pid_in_info(""), None);
         assert_eq!(ax_error(-25204), "the app did not answer in time (-25204)");
         assert_eq!(ax_error(-1), "another error (-1)");
     }
