@@ -36,6 +36,8 @@
 
 **An app that does not come to the front fails the action.** `open_app` used to wait 4 seconds and report success either way, so keys sent next could land in the app that was still in front. It now asks the app forward a second time, waits up to 10 seconds more, and fails with the name of the app that is in front, which ends the call and has the model look again.
 
+**A self-test that runs real tasks.** `scripts/selftest/selftest.py` hands ClawDive tasks over MCP on a Mac, answers their prompts through a stand-in for the phone that runs inside the script, and checks the results against facts: the file is in Documents, the document holds the line, a scroll is in the record. It works on a copy of the config with an engine and records of its own, declines every prompt a test does not expect, and writes a report. Five tasks to begin with.
+
 **What a click lands on is asked of the app too.** The lookup went through macOS's element for the whole screen, which on a real Mac was seen to run out of time and to come back empty while the app in front answered at once. Where it gives no answer, the app in front is now asked, for what is at a place and for what has the focus. `doctor --look` says what each of the two answered.
 
 **A question of the model's can be answered on the phone.** Where nobody at the Mac is asked, in a task another agent started or with `ask = "remote"`, the phone gets the question with two buttons, "Done, carry on" and "Stop", and the task waits for them as it waits for an approval. Before, the phone was only told, and a task from an agent ended at once. An unanswered question goes where it went before. The calling agent is told that a question is with the owner (`waiting_for_answer`).

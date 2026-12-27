@@ -27,6 +27,12 @@ jobs:
       - run: cargo test --all
       - run: cargo build --release
         if: runner.os != 'macOS'
+      # The script that runs real tasks on a Mac is run here against the
+      # engine with a stand-in desktop and a scripted model, so that a
+      # change to the engine which it depends on shows.
+      - name: The self-test runner does its work against the engine
+        run: python3 scripts/selftest/check_runner.py target/release/clawdive
+        if: runner.os != 'macOS'
       # On macOS the release build is the one a release would publish, so
       # that the script behind the downloads is run on every change.
       - run: scripts/build-release.sh

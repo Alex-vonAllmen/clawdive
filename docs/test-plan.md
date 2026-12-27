@@ -14,6 +14,10 @@ Twelve features are built and none has been run by hand. This plan goes through 
 - Stop a task that goes wrong with Escape or by moving the pointer into a screen corner.
 - Use throwaway content. Nothing here needs a real message sent, a real file deleted or a real password.
 
+## What a script can run for you
+
+`scripts/selftest/selftest.py` hands ClawDive real tasks, answers their prompts and checks the results against facts, without anyone at the Mac. It covers A2, C2, D6 and D7 and a harmless stand-in for B15 so far. See [scripts/selftest/README.md](../scripts/selftest/README.md). What a person has to see stays in the blocks below.
+
 ## Before starting (5 minutes)
 
 | # | Do | Expect |

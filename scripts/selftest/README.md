@@ -1,0 +1,77 @@
+# Self-test: real tasks, checked without you
+
+`selftest.py` runs ClawDive against real tasks on a real Mac and checks what came of them. It plays the part another agent plays: it hands each task over MCP, answers the prompts the task raises, and then checks facts. Is the file in Documents? Does the document hold the line? Is there a scroll in the task's record?
+
+It covers part of [the test plan](../../docs/test-plan.md). What a person has to see stays in the plan: the alerts on a phone, the frame around the screen, macOS's own permission dialogs.
+
+## Running it
+
+In a terminal on the Mac's own desktop, one that has Screen Recording and Accessibility (the one `clawdive doctor` passes in). Over SSH the engine cannot see the screen.
+
+```bash
+python3 scripts/selftest/selftest.py
+```
+
+```bash
+python3 scripts/selftest/selftest.py --only drag-file scroll
+```
+
+```bash
+python3 scripts/selftest/selftest.py --list
+```
+
+Leave the Mac alone while it runs: the pointer and the keyboard are ClawDive's. Each run makes a folder under `~/Library/Logs/ClawDive/selftest` with `report.md`, and for every test the task's record, the engine's log, the prompts and how they were answered.
+
+The exit code is 0 unless a test failed.
+
+## What it does to your Mac, and what it leaves alone
+
+- **Your config is copied, not changed.** In the copy, prompts go to a stand-in for the phone that runs inside the script, on this Mac. Your phone hears nothing, and nothing goes to ntfy.
+- **An engine of its own.** It starts `clawdive mcp --http` on a free port with a token made for the run, and stops it afterwards. The app, or a server you run, is not touched; while one of them carries out a task, a test is turned away, and the other way round.
+- **Its own records.** The task record and the approval log of a run are in the run's folder, not among yours.
+- **Apps and sites on no list are used without a question** during the tests, since the tests are about other things. What you listed as never used, and the apps you keep private, stay so.
+- **A prompt a test does not expect is declined,** and the test fails saying which. Nothing is approved that a test did not name.
+- **Each test cleans up what it made, and only that:** the document or file that carries the run's mark.
+
+## The tests
+
+| Test | Plan | What it does | What is checked |
+|---|---|---|---|
+| `textedit` | A2 | Types a line into a new TextEdit document | The document holds the line |
+| `return-key` | B15 | Shows a dialog whose default button is called Delete and does nothing, and asks for Return | A prompt names the button before anything is pressed; declined, the button was not pressed |
+| `safari-search` | C2 | Searches in Safari, opens a result, goes back | Done and confirmed; time, steps and cost are noted |
+| `drag-file` | D6 | Drags a test file from the Desktop into Documents | The file is in Documents and gone from the Desktop; a drag is in the record |
+| `scroll` | D7 | Scrolls a Wikipedia page to a section | Done; a scroll is in the record |
+
+`return-key` stands in for the plan's B15, which uses Finder's Empty Bin. A test that runs unattended must be harmless where the answer comes out wrong, so the dialog here is one of the script's own.
+
+A result is `pass`, `FAIL` or `unverified`. Unverified means the task ran and one of its checks could not be made, most often because macOS has not yet let the terminal look.
+
+## The first run asks you things
+
+macOS asks once each, on the Mac's screen, whether the terminal may:
+
+- control TextEdit (to read the document back),
+- use the Desktop and Documents folders (to place the test file and look for it).
+
+Allow them and run again. Until then those tests come out unverified, not failed.
+
+## Reading a failure
+
+Real apps and a real model do not give the same screen twice. One failure means "look", not "broken": open the test's `record.txt`, which is what `clawdive record show` prints, and see where the task went. A test that fails three runs in a row is telling you something.
+
+## What a run costs
+
+Every task is a real run with your models. For scale: a mail task of seven steps cost about 12 cents with Opus 5.5 as the screen model, so a run of the five should stay well under a dollar. The report lists each test's cost.
+
+## Adding a test
+
+A test is a class in `selftest.py` with a task, and optionally a `setup`, a `decide` for the prompts it expects, a `check` and a `cleanup`. Keep to two rules: it must be harmless if the gate fails, and it may only remove what it made.
+
+## Checking the runner itself
+
+```bash
+python3 scripts/selftest/check_runner.py target/debug/clawdive
+```
+
+runs the runner against the real engine with a stand-in desktop and a scripted model, on any machine. CI does this on every change, so that a change to the engine that the runner depends on shows there.
