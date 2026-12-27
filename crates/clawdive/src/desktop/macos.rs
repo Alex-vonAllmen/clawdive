@@ -169,6 +169,52 @@ fn front_as_listed() -> (String, String, String) {
     (asn, only, whole)
 }
 
+/// The windows on the screen from the front, for the look: who owns each,
+/// that owner's process, the window's layer and its size.
+fn windows_in_front(most: usize) -> Vec<(String, i32, i64, u32, u32)> {
+    let Some(list) = copy_window_info(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID,
+    ) else {
+        return Vec::new();
+    };
+    let mut windows = Vec::new();
+    for item in list.iter() {
+        let entry = *item;
+        if entry.is_null() || windows.len() >= most {
+            continue;
+        }
+        // SAFETY: the list holds one dictionary per window, and each stays
+        // alive for as long as `list` does.
+        let entry: CFDictionary = unsafe { CFDictionary::wrap_under_get_rule(entry as CFDictionaryRef) };
+        let value = |key: CFStringRef| -> Option<CFType> {
+            let found = entry.find(key as *const c_void)?;
+            // SAFETY: a value held by a live dictionary is a live object.
+            Some(unsafe { CFType::wrap_under_get_rule(*found) })
+        };
+        let number = |key: CFStringRef| value(key)?.downcast::<CFNumber>()?.to_i64();
+        // SAFETY: the keys are constants of the CoreGraphics framework.
+        let (owner, bounds, layer, pid) = unsafe {
+            (
+                value(kCGWindowOwnerName),
+                value(kCGWindowBounds),
+                number(kCGWindowLayer),
+                number(kCGWindowOwnerPID),
+            )
+        };
+        let owner = owner.and_then(|owner| owner.downcast::<CFString>()).map(|owner| owner.to_string());
+        let size = bounds
+            .and_then(|bounds| bounds.downcast::<CFDictionary>())
+            .and_then(|bounds| CGRect::from_dict_representation(&bounds))
+            .map(|rect| (rect.size.width.max(0.0) as u32, rect.size.height.max(0.0) as u32));
+        if let (Some(owner), Some((w, h))) = (owner, size) {
+            let pid = pid.and_then(|pid| i32::try_from(pid).ok()).unwrap_or(0);
+            windows.push((owner, pid, layer.unwrap_or(-1), w, h));
+        }
+    }
+    windows
+}
+
 /// The process that owns the frontmost ordinary window on the screen.
 fn front_window_pid() -> Option<i32> {
     let list = copy_window_info(
@@ -733,6 +779,36 @@ pub fn look(wait: Duration, say: &mut dyn FnMut(String)) {
             )),
             Err(code) => say(format!("  the app's {name}: {}", ax_error(code))),
         }
+    }
+    // The windows on the screen from the front, and for the owners of the
+    // first few what each says is its default button: a dialog can belong
+    // to a program that is neither the app in front nor the one with the
+    // focus.
+    say("windows on the screen, from the front:".into());
+    let windows = windows_in_front(8);
+    for (owner, owner_pid, layer, w, h) in &windows {
+        say(format!("  {owner} (process {owner_pid}), layer {layer}, {w}x{h}"));
+    }
+    let mut asked = vec![pid.unwrap_or(0)];
+    for (owner, owner_pid, _, _, _) in windows.iter().take(5) {
+        if *owner_pid <= 0 || asked.contains(owner_pid) {
+            continue;
+        }
+        asked.push(*owner_pid);
+        let Some(other) = ax_app_of(*owner_pid) else { continue };
+        let focused_window = ax_copy(&other, "AXFocusedWindow");
+        say(format!(
+            "  {owner}: its focused window: {}; that window's default button: {}; its focus: {}",
+            match &focused_window {
+                Ok(window) => ax_line(window),
+                Err(code) => ax_error(*code),
+            },
+            match &focused_window {
+                Ok(window) => line(ax_copy(window, "AXDefaultButton")),
+                Err(_) => "-".to_string(),
+            },
+            line(ax_copy(&other, "AXFocusedUIElement"))
+        ));
     }
     let targets = ax_key_targets();
     let pressed: Vec<String> = targets
