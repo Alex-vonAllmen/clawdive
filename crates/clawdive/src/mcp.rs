@@ -215,6 +215,10 @@ impl Desktop for Cancellable {
         self.inner.perform(approved, frame)
     }
 
+    fn fill(&mut self, approved: &Approved, text: &crate::credentials::Secret) -> Result<()> {
+        self.inner.fill(approved, text)
+    }
+
     fn pointer(&mut self) -> Option<(i64, i64)> {
         self.inner.pointer()
     }
@@ -229,10 +233,26 @@ impl Desktop for Cancellable {
 
     // Everything the desktop can say about the screen is passed on. A
     // method left out here would fall back to "cannot tell", and the
-    // checks that rest on it would be skipped without a word.
+    // checks that rest on it would be skipped without a word. Four were
+    // left out for a time: tasks from other agents ran without the check
+    // of what Return presses, without the address of the page in front,
+    // without the window's outline and without stored credentials. A test
+    // below now fails when this list and the trait's differ.
 
     fn control_at(&mut self, at: ScreenPoint) -> Option<Control> {
         self.inner.control_at(at)
+    }
+
+    fn key_targets(&mut self) -> clawdive_core::control::KeyTargets {
+        self.inner.key_targets()
+    }
+
+    fn window_tree(&mut self) -> Option<crate::desktop::WindowTree> {
+        self.inner.window_tree()
+    }
+
+    fn page_address(&mut self) -> Option<String> {
+        self.inner.page_address()
     }
 
     fn keep_out(&mut self, apps: &[String]) {
@@ -1992,6 +2012,55 @@ fn accept_http(listener: tiny_http::Server, token: &str, events: &mpsc::Sender<E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names of the methods between a line that opens a block and the
+    /// line that closes it, as they are written in a source file.
+    fn methods_of(source: &str, opening: &str) -> Vec<String> {
+        let start = source.find(opening).unwrap_or_else(|| panic!("{opening:?} is not in the source"));
+        let block = &source[start..];
+        let block = &block[..block.find("\n}\n").expect("the block ends")];
+        let mut names: Vec<String> = block
+            .lines()
+            .filter_map(|line| line.strip_prefix("    fn "))
+            .filter_map(|rest| rest.split(['(', '<']).next())
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_desktop_a_task_from_an_agent_gets_passes_everything_on() {
+        // The wrapper has to pass on every method of the trait. One it
+        // leaves out falls back to "cannot tell", and what rests on it is
+        // skipped without a word: for a time that was the check of what
+        // Return presses, the address of the page in front, the window's
+        // outline and stored credentials, in every task another agent
+        // started. This reads both lists from the source, so that a method
+        // added to the trait fails here until it is passed on.
+        let of_the_trait = methods_of(include_str!("desktop/mod.rs"), "pub trait Desktop {");
+        let passed_on = methods_of(include_str!("mcp.rs"), "impl Desktop for Cancellable {");
+        assert!(of_the_trait.len() >= 17, "the trait was not read: {of_the_trait:?}");
+        let missing: Vec<&String> = of_the_trait.iter().filter(|name| !passed_on.contains(name)).collect();
+        assert!(missing.is_empty(), "not passed on by the wrapper: {missing:?}");
+    }
+
+    #[test]
+    fn what_the_desktop_says_reaches_a_task_from_an_agent() {
+        use crate::desktop::mock::MockDesktop;
+        let mut inner = MockDesktop::new();
+        inner.page = Some("https://example.com/inbox".into());
+        inner.key_targets = clawdive_core::control::KeyTargets {
+            focused: None,
+            default_button: Some(Control { role: "AXButton".into(), label: "Delete".into() }),
+        };
+        let mut desktop = Cancellable { inner: Box::new(inner), cancel: Arc::new(AtomicBool::new(false)) };
+        assert_eq!(desktop.page_address().as_deref(), Some("https://example.com/inbox"));
+        let pressed = desktop.key_targets();
+        let pressed = pressed.pressed_by(clawdive_core::control::Presses::Return);
+        assert_eq!(pressed.len(), 1);
+        assert_eq!(pressed[0].label, "Delete");
+    }
 
     #[test]
     fn the_wait_is_read_leniently_and_capped() {
