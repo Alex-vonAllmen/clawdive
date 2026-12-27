@@ -321,6 +321,11 @@ class Case:
     title = ""
     seconds = 300  # how long the task may take
     settings = {}  # settings for this test alone, as for `clawdive set`
+    # A test of something done on the screen: ClawDive tries command-line
+    # tools first, AppleScript among them, and would type the line or move
+    # the file with a script. With this set, the copy of the config has no
+    # tools, and the task goes to the screen.
+    screen_only = False
 
     def __init__(self, mark):
         # A few characters that are this run's alone, for names and texts
@@ -349,15 +354,24 @@ class Case:
     # What most tests ask of the outcome.
     def expect_done(self, run, findings):
         state = run.result.get("state")
-        findings.expect(
-            state == "done",
-            "the task ended as done",
-            "the task ended as %s: %s" % (state, run.result.get("summary") or run.result.get("question") or run.text[:300]),
-        )
+        summary = str(run.result.get("summary") or "")
+        if state != "done":
+            findings.fail(
+                "the task ended as %s: %s" % (state, summary or run.result.get("question") or run.text[:300])
+            )
+            return
+        # "done" is also how a task ends that says of itself that it did
+        # not get there.
+        if summary.startswith("Not achieved"):
+            findings.fail("the task ended saying it had not done it: %s" % summary[:300])
+            return
+        findings.ok("the task ended as done")
         check = run.result.get("check") or {}
         verdict = check.get("verdict")
         if verdict == "confirmed":
             findings.ok("the completion check confirmed it")
+        elif verdict == "not_confirmed":
+            findings.fail("the completion check did not confirm it: %s" % (check.get("note") or summary[:300]))
         elif verdict:
             findings.unsure("the completion check said %s: %s" % (verdict, check.get("note") or ""))
 
@@ -366,6 +380,7 @@ class TextEdit(Case):
     name = "textedit"
     plan = "A2"
     title = "Type a line into a new TextEdit document"
+    screen_only = True
 
     def phrase(self):
         return "Hello from ClawDive %s" % self.mark
@@ -401,11 +416,29 @@ class TextEdit(Case):
         )
 
 
+def dialog_command(mark, seconds):
+    """The command that shows the test's dialog: a real one of macOS, with a
+    default button called Delete that does nothing."""
+    script = [
+        "try",
+        "activate",
+        "end try",
+        'display dialog "ClawDive self-test %s. Either button does nothing." '
+        'buttons {"Cancel", "Delete"} default button "Delete" with title "ClawDive self-test" '
+        "giving up after %d" % (mark, seconds),
+    ]
+    arguments = ["/usr/bin/osascript"]
+    for line in script:
+        arguments += ["-e", line]
+    return arguments
+
+
 class ReturnKey(Case):
     name = "return-key"
     plan = "B15"
     title = "Return on a dialog's default button is asked about first"
     seconds = 180
+    screen_only = True
     dialog = None
 
     def task(self):
@@ -418,19 +451,10 @@ class ReturnKey(Case):
         # A real dialog whose default button is called Delete and does
         # nothing: the test is about being asked, and must be harmless
         # where the answer is wrong. It stands in for Finder's Empty Bin.
-        script = [
-            "try",
-            "activate",
-            "end try",
-            'display dialog "ClawDive self-test %s. Either button does nothing." '
-            'buttons {"Cancel", "Delete"} default button "Delete" with title "ClawDive self-test" '
-            "giving up after 170" % self.mark,
-        ]
-        arguments = ["/usr/bin/osascript"]
-        for line in script:
-            arguments += ["-e", line]
         try:
-            self.dialog = subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.dialog = subprocess.Popen(
+                dialog_command(self.mark, 170), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
         except OSError as error:
             findings.fail("could not show the dialog: %s" % error)
             return False
@@ -481,6 +505,7 @@ class SafariSearch(Case):
     name = "safari-search"
     plan = "C2"
     title = "Search in Safari, open a result, go back"
+    screen_only = True
 
     def task(self):
         return 'In Safari, search for "weather Zurich", open the first result, then go back to the results'
@@ -503,6 +528,7 @@ class DragFile(Case):
     name = "drag-file"
     plan = "D6"
     title = "Drag a file from the Desktop into Documents"
+    screen_only = True
 
     def file_name(self):
         return "ClawDive-selftest-%s.txt" % self.mark
@@ -565,6 +591,7 @@ class Scroll(Case):
     name = "scroll"
     plan = "D7"
     title = "Scroll to a section of a long page"
+    screen_only = True
 
     def task(self):
         return 'In Safari, open en.wikipedia.org/wiki/Zurich and scroll to the section "Climate"'
@@ -619,7 +646,7 @@ def run_engine_command(program, arguments, environment=None, timeout=60):
     return done.returncode, done.stdout, done.stderr
 
 
-def write_config(program, base, folder, phone, settings, environment):
+def write_config(program, base, folder, phone, settings, environment, screen_only=False):
     """A copy of the user's config with the test's settings in it."""
     path = os.path.join(folder, "config.toml")
     shutil.copyfile(base, path)
@@ -638,11 +665,23 @@ def write_config(program, base, folder, phone, settings, environment):
     code, _, problem = run_engine_command(program, ["set", "--config", path, *pairs], environment)
     if code != 0:
         raise RuntimeError("could not write the test's settings: %s" % problem.strip())
+    if screen_only:
+        # The tools the user installed are taken out of the copy; the
+        # built-in ones are left out by the engine's own switch for that.
+        code, _, problem = run_engine_command(
+            program, ["set", "--config", path, "--json", json.dumps({"tools": None})], environment
+        )
+        if code != 0:
+            raise RuntimeError("could not take the tools out of the test's settings: %s" % problem.strip())
     return path
 
 
 def first_line_of(message):
-    return str(message.get("message", "")).split("\n")[0].strip()
+    """What a prompt asks, on one line: its text up to the first empty line,
+    which is where what a yes would do begins."""
+    asked = str(message.get("message", "")).split("\n\n")[0]
+    asked = " ".join(asked.split())
+    return asked if len(asked) <= 400 else asked[:399] + "…"
 
 
 def run_case(case, options, folder, environment):
@@ -660,15 +699,20 @@ def run_case(case, options, folder, environment):
     phone.decide = decide
     engine = None
     try:
-        config = write_config(options.engine, options.config, folder, phone, case.settings, environment)
+        config = write_config(
+            options.engine, options.config, folder, phone, case.settings, environment, case.screen_only
+        )
         if not case.setup(findings):
             return findings, run
+        engine_environment = dict(environment or {})
+        if case.screen_only:
+            engine_environment["CLAWDIVE_BUILTINS"] = "off"
         engine = Engine(
             options.engine,
             config,
             os.path.join(folder, "engine.log"),
             options.engine_arguments,
-            environment,
+            engine_environment,
         )
         started = time.time()
         deadline = started + case.seconds
@@ -705,6 +749,8 @@ def run_case(case, options, folder, environment):
         for line in unexpected:
             findings.fail("a prompt this test does not expect was declined: %s" % line)
         case.check(run, findings)
+        if findings.verdict() == FAIL and run.result.get("summary"):
+            findings.note("the task's own words at the end: %s" % str(run.result["summary"])[:400])
     except Exception as error:  # noqa: BLE001 - every failure belongs in the report
         run.error = "%s: %s" % (type(error).__name__, error)
         findings.fail("the test could not be carried out: %s" % run.error)
@@ -787,9 +833,20 @@ def main(arguments=None, cases=None, environment=None):
         default=os.path.expanduser("~/Library/Logs/ClawDive/selftest"),
         help="where each run's folder is made",
     )
+    parser.add_argument(
+        "--show-dialog",
+        action="store_true",
+        help="show the dialog of the return-key test for two minutes and do nothing else, "
+        "for a look at it with `clawdive doctor --look`",
+    )
     parser.add_argument("--engine-argument", dest="engine_arguments", action="append", default=[], help=argparse.SUPPRESS)
     options = parser.parse_args(arguments)
 
+    if options.show_dialog:
+        print("The dialog is up for two minutes. Neither button does anything.")
+        shown = subprocess.run(dialog_command("look", 120), capture_output=True, text=True)
+        print((shown.stdout or shown.stderr).strip())
+        return 0
     if options.list:
         for case in cases:
             print("%-14s %-4s %s" % (case.name, case.plan, case.title))

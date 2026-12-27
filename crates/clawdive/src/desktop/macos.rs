@@ -697,6 +697,55 @@ pub fn look(wait: Duration, say: &mut dyn FnMut(String)) {
         )),
         None => say("a click here would be taken as: nothing that has a name".into()),
     }
+
+    // What Return would press: the element that has the keyboard's focus,
+    // and the default button of the window it is in.
+    say("the keyboard's focus:".into());
+    say(format!(
+        "  asked of the whole screen: {}",
+        line(ax_system().ok_or(AX_FAILURE).and_then(|system| ax_copy(&system, "AXFocusedUIElement")))
+    ));
+    say(format!("  asked of the app: {}", line(ax_copy(&app, "AXFocusedUIElement"))));
+    match ax_focused() {
+        None => say("  nothing has it, as far as a task could tell".into()),
+        Some(focused) => {
+            let window = ax_copy(&focused, "AXWindow");
+            say(format!(
+                "  its window: {}",
+                match &window {
+                    Ok(window) => ax_line(window),
+                    Err(code) => ax_error(*code),
+                }
+            ));
+            if let Ok(window) = window {
+                say(format!("  that window's default button: {}", line(ax_copy(&window, "AXDefaultButton"))));
+            }
+        }
+    }
+    // The app's own windows too: a dialog can be in front without the
+    // focus being read inside it.
+    for name in ["AXFocusedWindow", "AXMainWindow"] {
+        match ax_copy(&app, name) {
+            Ok(window) => say(format!(
+                "  the app's {name}: {}, default button: {}",
+                ax_line(&window),
+                line(ax_copy(&window, "AXDefaultButton"))
+            )),
+            Err(code) => say(format!("  the app's {name}: {}", ax_error(code))),
+        }
+    }
+    let targets = ax_key_targets();
+    let pressed: Vec<String> = targets
+        .pressed_by(clawdive_core::control::Presses::Return)
+        .into_iter()
+        .map(|control| {
+            format!("{} (a word that asks: {:?})", control.describe(), control.consequential_word(&[]))
+        })
+        .collect();
+    say(format!(
+        "Return here would be taken as pressing: {}",
+        if pressed.is_empty() { "nothing that has a name".to_string() } else { pressed.join("; ") }
+    ));
 }
 
 /// The button, link or other control at a screen position, as the

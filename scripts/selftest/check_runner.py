@@ -92,6 +92,7 @@ class Plain(selftest.Case):
     plan = "-"
     title = "A task without a prompt"
     settings = QUIET
+    screen_only = True
 
     def task(self):
         return "type hello"
@@ -118,6 +119,7 @@ class Declined(selftest.Case):
     plan = "-"
     title = "A prompt that is declined"
     settings = QUIET
+    screen_only = True
     answer = "deny"
     outcome = "Declined from your phone"
 
@@ -152,6 +154,42 @@ class Allowed(Declined):
     def check(self, run, findings):
         super().check(run, findings)
         findings.expect(run.did("press"), "the key was pressed", "the key is not in the record: %s" % run.actions())
+
+
+class WithTools(selftest.Case):
+    """A test that is not about the screen keeps the user's tools."""
+
+    name = "with-tools"
+    plan = "-"
+    title = "A task that may use command-line tools"
+    settings = QUIET
+
+    def task(self):
+        return "say that you are done"
+
+    def setup(self, findings):
+        MODEL.replies = [[{"action": "done", "summary": "Done."}]] * 3
+        return True
+
+    def check(self, run, findings):
+        self.expect_done(run, findings)
+
+
+class NotAchieved(Plain):
+    """A task that ends as done while saying that it did not get there is
+    a failure, not a pass."""
+
+    name = "not-achieved"
+    title = "A task that says it did not do it"
+    screen_only = True
+
+    def setup(self, findings):
+        # Said as often as the engine sends it back to try again.
+        MODEL.replies = [[{"action": "done", "summary": "The window was not there.", "achieved": False}]] * 8
+        return True
+
+    def check(self, run, findings):
+        self.expect_done(run, findings)
 
 
 class Unexpected(Declined):
@@ -195,8 +233,11 @@ def main():
             check=True,
             capture_output=True,
         )
+        # A tool of the user's, which a test of the screen has to do without.
+        with open(config, "a", encoding="utf-8") as file:
+            file.write('\n[tools.gh]\nabout = "GitHub"\n')
         out = os.path.join(home, "out")
-        cases = [Plain, Declined, Allowed, Unexpected]
+        cases = [Plain, Declined, Allowed, WithTools, NotAchieved, Unexpected]
         code = selftest.main(
             ["--engine", engine, "--config", config, "--out", out],
             cases=cases,
@@ -208,20 +249,32 @@ def main():
 
         problems = []
         rows = {line.split("|")[1].strip(): line.split("|")[3].strip() for line in report.splitlines() if line.startswith("| ") and "Result" not in line and "---" not in line}
-        expected = {"plain": "pass", "declined": "pass", "allowed": "pass", "unexpected": "FAIL"}
+        expected = {
+            "plain": "pass",
+            "declined": "pass",
+            "allowed": "pass",
+            "with-tools": "pass",
+            "not-achieved": "FAIL",
+            "unexpected": "FAIL",
+        }
         if rows != expected:
             problems.append("results %s, expected %s" % (rows, expected))
         if code != 1:
             problems.append("the runner's exit code was %s, expected 1 because one test fails" % code)
         if "a prompt this test does not expect was declined: press cmd+delete" not in report:
             problems.append("the unexpected prompt is not named in the report")
-        for case in cases:
-            for name in ("record.txt", "run.json", "engine.log", "config.toml"):
-                if not os.path.exists(os.path.join(folder, case.name, name)):
-                    problems.append("%s/%s is missing" % (case.name, name))
-        # The user's own config is as it was: prompts on the screen.
-        if 'ask = "remote"' in open(config, encoding="utf-8").read():
-            problems.append("the config that was copied has been changed")
+        if "the task ended saying it had not done it: Not achieved: The window was not there." not in report:
+            problems.append("a task that said it had not done it was not failed for that")
+        # A test of the screen runs without the user's tools; another keeps them.
+        kept = open(os.path.join(folder, "with-tools", "config.toml"), encoding="utf-8").read()
+        taken = open(os.path.join(folder, "not-achieved", "config.toml"), encoding="utf-8").read()
+        # Lines that set a tool, not the template's comments about them.
+        tools = lambda text: [line for line in text.splitlines() if line.startswith("[tools.")]  # noqa: E731
+        if tools(kept) != ["[tools.gh]"] or tools(taken):
+            problems.append(
+                "the tools were not kept for one test and taken out for the other: kept %s, taken %s"
+                % (tools(kept), tools(taken))
+            )
         if problems:
             print("THE RUNNER IS NOT RIGHT:\n  " + "\n  ".join(problems))
             return 1

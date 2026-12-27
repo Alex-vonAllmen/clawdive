@@ -31,6 +31,7 @@ The exit code is 0 unless a test failed.
 - **Its own records.** The task record and the approval log of a run are in the run's folder, not among yours.
 - **Apps and sites on no list are used without a question** during the tests, since the tests are about other things. What you listed as never used, and the apps you keep private, stay so.
 - **A prompt a test does not expect is declined,** and the test fails saying which. Nothing is approved that a test did not name.
+- **The five tests here are about the screen, and run without command-line tools.** ClawDive tries those first, AppleScript among them, and would type the line or move the file with a script, which is a different thing to test. For these tests the copy of your config has no tools.
 - **Each test cleans up what it made, and only that:** the document or file that carries the run's mark.
 
 ## The tests
@@ -55,6 +56,14 @@ macOS asks once each, on the Mac's screen, whether the terminal may:
 - use the Desktop and Documents folders (to place the test file and look for it).
 
 Allow them and run again. Until then those tests come out unverified, not failed.
+
+## Looking at the test's dialog
+
+```bash
+python3 scripts/selftest/selftest.py --show-dialog
+```
+
+shows the dialog of `return-key` for two minutes and does nothing else. In a second terminal window, `clawdive doctor --look 8` and a click on the dialog within the eight seconds then says what ClawDive reads there: what has the keyboard's focus, which button is the window's default, and what Return would be taken as pressing.
 
 ## Reading a failure
 
