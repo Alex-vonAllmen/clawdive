@@ -462,6 +462,19 @@ pub(crate) fn not_in_front(app: &str, front: Option<&str>, waited: Duration) -> 
     )
 }
 
+/// The layer of windows from which on they are the system's own: the Dock
+/// at 20, the menu bar at 24, and what is drawn over everything. Panels
+/// and dialogs that float above apps' windows are below it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const SYSTEM_LAYER: i64 = 20;
+
+/// Whether an accessibility role is that of a window or of something that
+/// stands as one: a dialog, a sheet.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_window_role(role: &str) -> bool {
+    matches!(role, "AXWindow" | "AXSheet" | "AXDialog" | "AXSystemDialog" | "AXDrawer")
+}
+
 /// Extracts the process number from `lsappinfo` output: `"pid"=4711`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_pid(output: &str) -> Option<i32> {
@@ -627,6 +640,16 @@ mod tests {
         assert_eq!(pid_in_info(""), None);
         assert_eq!(ax_error(-25204), "the app did not answer in time (-25204)");
         assert_eq!(ax_error(-1), "another error (-1)");
+    }
+
+    #[test]
+    fn a_window_is_its_own_window() {
+        for role in ["AXWindow", "AXSheet", "AXDialog"] {
+            assert!(is_window_role(role), "{role}");
+        }
+        for role in ["AXButton", "AXTextArea", "AXGroup", ""] {
+            assert!(!is_window_role(role), "{role}");
+        }
     }
 
     #[test]

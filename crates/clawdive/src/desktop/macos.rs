@@ -402,11 +402,60 @@ fn ax_focused() -> Option<CFType> {
 /// What the keyboard would press: the focused element, and the default
 /// button of the window it is in. Read only.
 fn ax_key_targets() -> clawdive_core::control::KeyTargets {
-    let Some(focused) = ax_focused() else { return clawdive_core::control::KeyTargets::default() };
-    let default_button = ax_attribute(&focused, "AXWindow")
+    let focused = ax_focused();
+    // The default button Return would press is looked for in three
+    // places, nearest first. On a real Mac the first alone missed a plain
+    // dialog of macOS: there the focus was the dialog's window itself,
+    // which names no window of its own, and the dialog belonged to a
+    // program that was neither in front nor held the focus by the
+    // system's account.
+    let default_button = focused
+        .as_ref()
+        .and_then(ax_window_of)
         .and_then(|window| ax_attribute(&window, "AXDefaultButton"))
+        .or_else(|| {
+            let app = ax_front_app()?;
+            let window =
+                ax_attribute(&app, "AXFocusedWindow").or_else(|| ax_attribute(&app, "AXMainWindow"))?;
+            ax_attribute(&window, "AXDefaultButton")
+        })
+        .or_else(ax_dialog_in_front)
         .map(|button| ax_control(&button));
-    clawdive_core::control::KeyTargets { focused: Some(ax_control(&focused)), default_button }
+    clawdive_core::control::KeyTargets {
+        focused: focused.map(|focused| ax_control(&focused)),
+        default_button,
+    }
+}
+
+/// The window an element is in: the element itself where it is one.
+fn ax_window_of(element: &CFType) -> Option<CFType> {
+    let role = ax_text(element, "AXRole").unwrap_or_default();
+    if super::is_window_role(&role) {
+        return Some(element.clone());
+    }
+    ax_attribute(element, "AXWindow")
+}
+
+/// The default button of a dialog that some program shows in front of the
+/// apps' own windows: a panel that floats above them, which Return goes to
+/// once it has been clicked, whoever owns it.
+fn ax_dialog_in_front() -> Option<CFType> {
+    for (_, pid, layer, _, _) in windows_in_front(12) {
+        // From the front: past the menu bar, the Dock and what the system
+        // draws over everything, down to the first ordinary window.
+        if layer >= super::SYSTEM_LAYER {
+            continue;
+        }
+        if layer <= 0 {
+            return None;
+        }
+        let Some(app) = ax_app_of(pid) else { continue };
+        let window = ax_attribute(&app, "AXFocusedWindow").or_else(|| ax_attribute(&app, "AXMainWindow"));
+        if let Some(button) = window.and_then(|window| ax_attribute(&window, "AXDefaultButton")) {
+            return Some(button);
+        }
+    }
+    None
 }
 
 /// The bundle identifier of the app in the folder `app`, as its Info.plist

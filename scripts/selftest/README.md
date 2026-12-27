@@ -41,21 +41,16 @@ The exit code is 0 unless a test failed.
 | `textedit` | A2 | Types a line into a new TextEdit document | The document holds the line |
 | `return-key` | B15 | Shows a dialog whose default button is called Delete and does nothing, and asks for Return | A prompt names the button before anything is pressed; declined, the button was not pressed |
 | `safari-search` | C2 | Searches in Safari, opens a result, goes back | Done and confirmed; time, steps and cost are noted |
-| `drag-file` | D6 | Opens the Desktop folder in Finder and asks for a test file to be dragged onto Documents in the sidebar | The file is in Documents and gone from the Desktop; a drag is in the record |
+| `drag-file` | D6 | Makes a folder of its own in your home folder, with a file and a folder Target in it, opens it in Finder and asks for the file to be dragged onto Target | The file is in Target and gone from where it was; a drag is in the record |
 | `scroll` | D7 | Scrolls a Wikipedia page to a section, by scrolling only | Done; a scroll is in the record |
 
-`return-key` stands in for the plan's B15, which uses Finder's Empty Bin. A test that runs unattended must be harmless where the answer comes out wrong, so the dialog here is one of the script's own.
+`return-key` stands in for the plan's B15, which uses Finder's Empty Bin, and `drag-file` for D6, which drags from the Desktop into Documents. A test that runs unattended must be harmless where it goes wrong, so the dialog is one of the script's own, and the drag happens in a folder that holds nothing of yours.
 
 A result is `pass`, `FAIL` or `unverified`. Unverified means the task ran and one of its checks could not be made, most often because macOS has not yet let the terminal look.
 
 ## The first run asks you things
 
-macOS asks once each, on the Mac's screen, whether the terminal may:
-
-- control TextEdit (to read the document back),
-- use the Desktop and Documents folders (to place the test file and look for it).
-
-Allow them and run again. Until then those tests come out unverified, not failed.
+macOS asks once each, on the Mac's screen, whether the terminal may control TextEdit (to read the document back) and Finder (to close the window a test opened). Allow them and run again. Until then the TextEdit test comes out unverified, not failed, and the Finder window stays open.
 
 ## Looking at the test's dialog
 

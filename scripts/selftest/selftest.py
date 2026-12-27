@@ -601,59 +601,52 @@ class SafariSearch(Case):
 class DragFile(Case):
     name = "drag-file"
     plan = "D6"
-    title = "Drag a file from the Desktop into Documents"
+    title = "Drag a file onto a folder in Finder"
     screen_only = True
 
+    # The test has a folder of its own, in the home folder: a window on it
+    # shows the test's file and the test's folder and nothing of the
+    # user's, so that a drag which goes wrong moves nothing of theirs.
+    def folder(self):
+        return os.path.join(os.path.expanduser("~"), "ClawDive-selftest-%s" % self.mark)
+
     def file_name(self):
-        return "ClawDive-selftest-%s.txt" % self.mark
+        return "move-me-%s.txt" % self.mark
 
     def marker(self):
         return "ClawDive self-test %s. Safe to delete.\n" % self.mark
 
-    def places(self):
-        home = os.path.expanduser("~")
-        return os.path.join(home, "Desktop", self.file_name()), os.path.join(home, "Documents", self.file_name())
-
     def task(self):
-        # The window is there already, so that the task is the drag and
-        # not the way to the folder: asked to find the Desktop in Finder,
-        # the model reached for a shortcut the gate asks about.
         return (
-            "A Finder window that shows the Desktop folder is open. Drag the file %s from that window onto "
-            "Documents in the window's sidebar, so that the file is moved into the Documents folder."
-            % self.file_name()
+            "A Finder window is open on the folder %s. It holds a file, %s, and a folder, Target. Drag the "
+            "file onto the folder Target, so that the file is moved into it."
+            % (os.path.basename(self.folder()), self.file_name())
         )
 
     def setup(self, findings):
-        desktop, _ = self.places()
         try:
-            with open(desktop, "x", encoding="utf-8") as file:
+            os.makedirs(os.path.join(self.folder(), "Target"))
+            with open(os.path.join(self.folder(), self.file_name()), "x", encoding="utf-8") as file:
                 file.write(self.marker())
-        except OSError as error:
-            findings.unsure(
-                "could not put the test file on the Desktop (%s). If macOS asked whether this terminal "
-                "may use the Desktop folder, allow it and run again" % error
-            )
-            return False
-        # A Finder window on the Desktop folder, in front.
-        try:
-            subprocess.run(["/usr/bin/open", os.path.dirname(desktop)], check=True, timeout=20)
+            subprocess.run(["/usr/bin/open", self.folder()], check=True, timeout=20)
         except (OSError, subprocess.SubprocessError) as error:
-            findings.fail("could not open the Desktop folder in Finder: %s" % error)
+            findings.fail("could not set the folder up and open it in Finder: %s" % error)
             return False
         time.sleep(2.0)
         return True
 
+    def decide(self, first_line, message):
+        # The drag is the task. It is asked about where the model flags it
+        # as something that moves a file.
+        if first_line.lower().startswith("drag from"):
+            return "allow"
+        return UNEXPECTED
+
     def check(self, run, findings):
-        desktop, documents = self.places()
-        try:
-            moved = os.path.exists(documents)
-            left = os.path.exists(desktop)
-        except OSError as error:
-            findings.unsure("could not look into Desktop and Documents: %s" % error)
-            return
-        findings.expect(moved, "the file is in Documents", "the file is not in Documents")
-        findings.expect(not left, "it is gone from the Desktop", "the file is still on the Desktop")
+        moved = os.path.exists(os.path.join(self.folder(), "Target", self.file_name()))
+        left = os.path.exists(os.path.join(self.folder(), self.file_name()))
+        findings.expect(moved, "the file is in the folder Target", "the file is not in the folder Target")
+        findings.expect(not left, "and gone from where it was", "the file is still where it was")
         if run.did("drag"):
             findings.ok("it was moved with a drag")
         else:
@@ -664,18 +657,23 @@ class DragFile(Case):
 
     def cleanup(self):
         # The window this test opened, where macOS lets the terminal ask
-        # Finder for that; otherwise it stays open.
-        osascript('tell application "Finder" to close (every window whose name is "Desktop")')
-        # Only the file this test made, and only while it holds what the
-        # test wrote into it.
-        for place in self.places():
-            try:
-                with open(place, encoding="utf-8") as file:
-                    ours = file.read() == self.marker()
-                if ours:
-                    os.remove(place)
-            except OSError:
-                pass
+        # Finder for that; otherwise it closes when the folder goes.
+        osascript(
+            'tell application "Finder" to close (every window whose name is "%s")' % os.path.basename(self.folder())
+        )
+        # The folder is removed only if it holds what the test put there
+        # and nothing else.
+        folder = self.folder()
+        try:
+            found = set()
+            for root, folders, files in os.walk(folder):
+                for name in folders + files:
+                    found.add(os.path.relpath(os.path.join(root, name), folder))
+            ours = {"Target", self.file_name(), os.path.join("Target", self.file_name()), ".DS_Store", os.path.join("Target", ".DS_Store")}
+            if found <= ours:
+                shutil.rmtree(folder)
+        except OSError:
+            pass
 
 
 class Scroll(Case):

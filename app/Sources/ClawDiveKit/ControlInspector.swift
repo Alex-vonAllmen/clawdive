@@ -111,14 +111,84 @@ public enum ControlInspector {
     /// the focus is. Either can be missing. Read only, like the rest.
     public static func keyTargets() -> (focused: ControlInfo?, defaultButton: ControlInfo?) {
         if AccessibilityWake.frontApp() { Thread.sleep(forTimeInterval: AccessibilityWake.pause) }
-        guard let element = focusedElement() else { return (nil, nil) }
-        var defaultButton: ControlInfo?
-        if let window = attribute(element, kAXWindowAttribute), CFGetTypeID(window) == AXUIElementGetTypeID(),
-           let button = attribute(window as! AXUIElement, kAXDefaultButtonAttribute),
-           CFGetTypeID(button) == AXUIElementGetTypeID() {
-            defaultButton = labelled(button as! AXUIElement)
+        let element = focusedElement()
+        // The default button Return would press is looked for in three
+        // places, nearest first. On a real Mac the first alone missed a
+        // plain dialog of macOS: there the focus was the dialog's window
+        // itself, which names no window of its own, and the dialog
+        // belonged to a program that was not the app in front.
+        var defaultButton = element.flatMap { window(of: $0) }.flatMap { defaultButtonIn($0) }
+        if defaultButton == nil,
+           let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           front != ProcessInfo.processInfo.processIdentifier {
+            defaultButton = defaultButtonOfApp(front)
         }
-        return (labelled(element), defaultButton)
+        if defaultButton == nil {
+            defaultButton = defaultButtonOfDialogInFront()
+        }
+        return (element.map { labelled($0) }, defaultButton)
+    }
+
+    /// Roles of windows and of what stands as one.
+    static let windowRoles: Set<String> = ["AXWindow", "AXSheet", "AXDialog", "AXSystemDialog", "AXDrawer"]
+    /// The layer of windows from which on they are the system's own: the
+    /// Dock at 20, the menu bar at 24. Dialogs that float above apps'
+    /// windows are below it.
+    static let systemLayer = 20
+
+    /// The window an element is in: the element itself where it is one.
+    private static func window(of element: AXUIElement) -> AXUIElement? {
+        if let role = text(element, kAXRoleAttribute), windowRoles.contains(role) { return element }
+        guard let value = attribute(element, kAXWindowAttribute), CFGetTypeID(value) == AXUIElementGetTypeID()
+        else { return nil }
+        // The type was checked on the line above.
+        return (value as! AXUIElement)
+    }
+
+    private static func defaultButtonIn(_ window: AXUIElement) -> ControlInfo? {
+        guard let button = attribute(window, kAXDefaultButtonAttribute),
+              CFGetTypeID(button) == AXUIElementGetTypeID()
+        else { return nil }
+        // The type was checked on the line above.
+        return labelled(button as! AXUIElement)
+    }
+
+    /// The default button of the window an app says is its focused one, or
+    /// else its main one.
+    private static func defaultButtonOfApp(_ pid: pid_t) -> ControlInfo? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, timeout)
+        for name in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            if let value = attribute(app, name), CFGetTypeID(value) == AXUIElementGetTypeID(),
+               // The type was checked just before.
+               let button = defaultButtonIn(value as! AXUIElement) {
+                return button
+            }
+        }
+        return nil
+    }
+
+    /// The default button of a dialog that some program shows in front of
+    /// the apps' own windows: a panel that floats above them, which Return
+    /// goes to once it has been clicked, whoever owns it.
+    private static func defaultButtonOfDialogInFront() -> ControlInfo? {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let own = ProcessInfo.processInfo.processIdentifier
+        // From the front: past what the system draws over everything, down
+        // to the first ordinary window.
+        for window in windows {
+            let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer >= systemLayer { continue }
+            if layer <= 0 { return nil }
+            guard let pid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != own else {
+                continue
+            }
+            if let button = defaultButtonOfApp(pid) { return button }
+        }
+        return nil
     }
 
     /// An element with its label. A button or link without one of its own
