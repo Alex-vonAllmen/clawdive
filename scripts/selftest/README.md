@@ -20,7 +20,7 @@ python3 scripts/selftest/selftest.py --only drag-file scroll
 python3 scripts/selftest/selftest.py --list
 ```
 
-Leave the Mac alone while it runs: the pointer and the keyboard are ClawDive's. Each run makes a folder under `~/Library/Logs/ClawDive/selftest` with `report.md`, and for every test the task's record, the engine's log, the prompts and how they were answered.
+Leave the Mac alone while it runs: the pointer and the keyboard are ClawDive's. That includes a Screen Sharing window: while your pointer is over it, it is the Mac's pointer, and ClawDive holds back when it sees it move. Start the run, then move your pointer out of that window or disconnect. A test that was disturbed comes out unverified and says so. Each run makes a folder under `~/Library/Logs/ClawDive/selftest` with `report.md`, and for every test the task's record, the engine's log, the prompts and how they were answered.
 
 The exit code is 0 unless a test failed.
 

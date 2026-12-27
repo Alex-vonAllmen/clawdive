@@ -205,6 +205,41 @@ class Unexpected(Declined):
         pass
 
 
+def check_reading_of_a_record():
+    """The runner's reading of a record, on one as a real Mac wrote it: a
+    click that went through, then Return held back because the mouse or
+    keyboard was used meanwhile."""
+    run = selftest.Run()
+    run.events = [
+        {"event": "action", "body": {"action": "click at (700, 192)", "step": 2}},
+        {"event": "result", "body": {"ok": True, "text": "Done."}},
+        {"event": "action", "body": {"action": "press return", "step": 2}},
+        {"event": "result", "body": {"ok": False, "text": "not run: you used the Mac meanwhile"}},
+        {"event": "action", "body": {"action": "done", "step": 3}},
+    ]
+    run.record_text = "did      paused: you are using the mouse or keyboard. Going on 3 s after you stop."
+    problems = []
+    expected = [
+        ("click at (700, 192)", True, "Done."),
+        ("press return", False, "not run: you used the Mac meanwhile"),
+        ("done", None, ""),
+    ]
+    if run.performed() != expected:
+        problems.append("performed() read %s" % run.performed())
+    if not run.disturbed():
+        problems.append("a run in which the Mac was used meanwhile was not seen as disturbed")
+    quiet = selftest.Run()
+    quiet.events = run.events[:2]
+    if quiet.disturbed():
+        problems.append("a quiet run was seen as disturbed")
+    findings = selftest.Findings()
+    findings.fail("something")
+    findings.void = True
+    if findings.verdict() != selftest.UNSURE:
+        problems.append("a disturbed run counted as %s" % findings.verdict())
+    return problems
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__)
@@ -275,6 +310,7 @@ def main():
                 "the tools were not kept for one test and taken out for the other: kept %s, taken %s"
                 % (tools(kept), tools(taken))
             )
+        problems += check_reading_of_a_record()
         if problems:
             print("THE RUNNER IS NOT RIGHT:\n  " + "\n  ".join(problems))
             return 1
