@@ -20,7 +20,7 @@ python3 scripts/selftest/selftest.py --only drag-file scroll
 python3 scripts/selftest/selftest.py --list
 ```
 
-Leave the Mac alone while it runs: the pointer and the keyboard are ClawDive's. That includes a Screen Sharing window: while your pointer is over it, it is the Mac's pointer, and ClawDive holds back when it sees it move. Start the run, then move your pointer out of that window or disconnect. A test that was disturbed comes out unverified and says so. Each run makes a folder under `~/Library/Logs/ClawDive/selftest` with `report.md`, and for every test the task's record, the engine's log, the prompts and how they were answered.
+Leave the Mac alone while it runs: the pointer and the keyboard are ClawDive's. That includes a Screen Sharing window: while your pointer is over it, it is the Mac's pointer, and ClawDive holds back when it sees it move. The run counts down eight seconds before the first test: let go of the mouse then, and move your pointer out of a Screen Sharing window or disconnect. `--countdown 0` skips the wait. A test that was disturbed comes out unverified and says so. Each run makes a folder under `~/Library/Logs/ClawDive/selftest` with `report.md`, and for every test the task's record, the engine's log, the prompts and how they were answered.
 
 The exit code is 0 unless a test failed.
 
@@ -40,7 +40,7 @@ The exit code is 0 unless a test failed.
 |---|---|---|---|
 | `textedit` | A2 | Types a line into a new TextEdit document | The document holds the line |
 | `return-key` | B15 | Shows a dialog whose default button is called Delete and does nothing, and asks for Return | A prompt names the button before anything is pressed; declined, the button was not pressed |
-| `safari-search` | C2 | Searches in Safari, opens a result, goes back | Done and confirmed; time, steps and cost are noted |
+| `safari-search` | C2 | Searches in Safari, opens a result, goes back | The runner asks Safari twice a second which page it shows: the results, then another page, then the results again. Time, steps and cost are noted |
 | `drag-file` | D6 | Makes a folder of its own in your home folder, with a file and a folder Target in it, opens it in Finder and asks for the file to be dragged onto Target | The file is in Target and gone from where it was; a drag is in the record |
 | `scroll` | D7 | Scrolls a Wikipedia page to a section, by scrolling only | Done; a scroll is in the record |
 
@@ -50,7 +50,7 @@ A result is `pass`, `FAIL` or `unverified`. Unverified means the task ran and on
 
 ## The first run asks you things
 
-macOS asks once each, on the Mac's screen, whether the terminal may control TextEdit (to read the document back) and Finder (to close the window a test opened). Allow them and run again. Until then the TextEdit test comes out unverified, not failed, and the Finder window stays open.
+macOS asks once each, on the Mac's screen, whether the terminal may control Safari (to ask which page it shows), TextEdit (to read the document back) and Finder (to close the window a test opened). The question about Safari comes before the countdown, and opens Safari if it is not running; the other two come during the run, so allow them and run again. Until then the TextEdit test comes out unverified, not failed, and the Finder window stays open. Without the answer about Safari, that test rests on ClawDive's own completion check, which judges from the last screenshot and often cannot tell whether a page was opened on the way.
 
 ## Looking at the test's dialog
 

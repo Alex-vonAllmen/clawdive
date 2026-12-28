@@ -93,6 +93,15 @@ class Plain(selftest.Case):
     title = "A task without a prompt"
     settings = QUIET
     screen_only = True
+    watch_every = 0.05
+    asked_first = False
+    looked = 0
+
+    def before_all(self):
+        Plain.asked_first = True
+
+    def look(self):
+        Plain.looked += 1
 
     def task(self):
         return "type hello"
@@ -240,6 +249,68 @@ def check_reading_of_a_record():
     return problems
 
 
+def check_reading_of_a_trail():
+    """The runner's reading of what a browser showed while a task ran."""
+    words = ("weather", "zurich")
+    results = "https://www.google.com/search?client=safari&q=weather+Zurich&ie=UTF-8"
+    other = "https://www.meteoswiss.admin.ch/local-forecasts/zurich/8001.html"
+    cases = [
+        ([], 0),
+        (["favorites://", other], 0),
+        ([results], 1),
+        ([results, "favorites://", results], 1),
+        ([results, other], 2),
+        ([results, other, results], 3),
+        ([results, other, "https://www.meteoswiss.admin.ch/"], 2),
+        ([other, results], 1),
+        (["https://duckduckgo.com/?q=Weather%20Zurich&ia=web", other, "https://duckduckgo.com/?q=Weather%20Zurich&ia=web"], 3),
+    ]
+    problems = []
+    for addresses, expected in cases:
+        stage, _ = selftest.there_and_back(addresses, words)
+        if stage != expected:
+            problems.append("the trail %s was read as stage %d, expected %d" % (addresses, stage, expected))
+    if selftest.is_search_for(other, words):
+        problems.append("a page about the weather in Zurich was taken for a search engine's results")
+
+    # The Safari test on what it saw: results left open by an earlier run do
+    # not count, and where the completion check cannot tell, the trail decides.
+    def judged(before, after, verdict="unclear"):
+        case = selftest.SafariSearch("mark")
+        case.may_look = False  # no Safari here: only what is put in below
+        case.addresses = list(before)
+        case.decide('type "weather Zurich", then press Return', "")
+        case.addresses += after
+        case.looks = len(before) + len(after)
+        run = selftest.Run()
+        run.result = {"state": "done", "summary": "Done.", "check": {"verdict": verdict, "note": "cannot tell"}}
+        findings = selftest.Findings()
+        case.check(run, findings)
+        return findings.verdict()
+
+    for before, after, verdict, expected in [
+        ([results], [results, other, results], "unclear", selftest.PASS),
+        ([results, other], [results], "confirmed", selftest.FAIL),
+        ([], [results, other], "confirmed", selftest.FAIL),
+        ([], [results, other, results], "not_confirmed", selftest.FAIL),
+    ]:
+        got = judged(before, after, verdict)
+        if got != expected:
+            problems.append(
+                "Safari showing %s then %s, with the check saying %s, counted as %s, expected %s"
+                % (before, after, verdict, got, expected)
+            )
+    unseen = selftest.SafariSearch("mark")
+    unseen.may_look = False
+    run = selftest.Run()
+    run.result = {"state": "done", "summary": "Done.", "check": {"verdict": "unclear", "note": ""}}
+    findings = selftest.Findings()
+    unseen.check(run, findings)
+    if findings.verdict() != selftest.UNSURE:
+        problems.append("a Safari test that could not watch and whose check was unclear counted as %s" % findings.verdict())
+    return problems
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__)
@@ -274,7 +345,7 @@ def main():
         out = os.path.join(home, "out")
         cases = [Plain, Declined, Allowed, WithTools, NotAchieved, Unexpected]
         code = selftest.main(
-            ["--engine", engine, "--config", config, "--out", out],
+            ["--engine", engine, "--config", config, "--out", out, "--countdown", "0"],
             cases=cases,
             environment=environment,
         )
@@ -311,6 +382,12 @@ def main():
                 % (tools(kept), tools(taken))
             )
         problems += check_reading_of_a_record()
+        problems += check_reading_of_a_trail()
+        if not Plain.asked_first or Plain.looked < 1:
+            problems.append(
+                "a test was not asked before the run (%s) or not given a look while its task ran (%d looks)"
+                % (Plain.asked_first, Plain.looked)
+            )
         if problems:
             print("THE RUNNER IS NOT RIGHT:\n  " + "\n  ".join(problems))
             return 1

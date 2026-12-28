@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # ---------------------------------------------------------------------------
@@ -359,11 +360,23 @@ class Case:
     # the file with a script. With this set, the copy of the config has no
     # tools, and the task goes to the screen.
     screen_only = False
+    # Seconds between two calls of `look` while the task runs; 0 for none.
+    watch_every = 0
 
     def __init__(self, mark):
         # A few characters that are this run's alone, for names and texts
         # that must not be mistaken for anything of the user's.
         self.mark = mark
+
+    def before_all(self):
+        """Called once before any test runs, while the person who started
+        the run is still at the Mac: the place for whatever makes macOS ask
+        them something. Returns a line to print, or None."""
+        return None
+
+    def look(self):
+        """Called every `watch_every` seconds while the task runs, from a
+        thread of its own: a test's own eyes on what happens meanwhile."""
 
     def task(self):
         raise NotImplementedError
@@ -385,7 +398,10 @@ class Case:
         pass
 
     # What most tests ask of the outcome.
-    def expect_done(self, run, findings):
+    def expect_done(self, run, findings, seen_for_itself=False):
+        """`seen_for_itself` is for a test that has watched the task do its
+        work: the completion check judges from the last screenshot, and
+        where it cannot tell, what the test saw decides."""
         state = run.result.get("state")
         summary = str(run.result.get("summary") or "")
         if state != "done":
@@ -405,6 +421,8 @@ class Case:
             findings.ok("the completion check confirmed it")
         elif verdict == "not_confirmed":
             findings.fail("the completion check did not confirm it: %s" % (check.get("note") or summary[:300]))
+        elif verdict and seen_for_itself:
+            findings.note("the completion check said %s: %s" % (verdict, check.get("note") or ""))
         elif verdict:
             findings.unsure("the completion check said %s: %s" % (verdict, check.get("note") or ""))
 
@@ -574,23 +592,132 @@ class ReturnKey(Case):
                 self.dialog.kill()
 
 
+def is_search_for(address, words):
+    """Whether this address is a search engine's page of results for these
+    words: one of its query's values holds them all."""
+    try:
+        query = urllib.parse.urlsplit(address).query
+    except ValueError:
+        return False
+    for _, value in urllib.parse.parse_qsl(query):
+        value = value.lower()
+        if all(word in value for word in words):
+            return True
+    return False
+
+
+def there_and_back(addresses, words):
+    """Reads the addresses a browser showed, in order. Returns how far the
+    way from the results to another page and back was gone, and that other
+    page: 0 no results were shown, 1 the results and nothing else, 2 another
+    page after them, 3 the results again after that."""
+    stage, other = 0, None
+    for address in addresses:
+        if not address.startswith(("http://", "https://")):
+            continue
+        results = is_search_for(address, words)
+        if stage == 0 and results:
+            stage = 1
+        elif stage == 1 and not results:
+            stage, other = 2, address
+        elif stage == 2 and results:
+            stage = 3
+    return stage, other
+
+
+def host_of(address):
+    try:
+        return urllib.parse.urlsplit(address).hostname or address
+    except ValueError:
+        return address
+
+
+SAFARI_ADDRESS = (
+    'tell application "Safari"',
+    "if (count of documents) > 0 then return URL of front document",
+    'return ""',
+    "end tell",
+)
+
+
 class SafariSearch(Case):
     name = "safari-search"
     plan = "C2"
     title = "Search in Safari, open a result, go back"
     screen_only = True
+    watch_every = 0.5
+    words = ("weather", "zurich")
+
+    def __init__(self, mark):
+        Case.__init__(self, mark)
+        self.addresses = []  # what Safari's front page was, look by look
+        self.looks = 0
+        self.since = 0  # where in `addresses` the search began
+        self.may_look = None  # None: macOS has not said
 
     def task(self):
         return 'In Safari, search for "weather Zurich", open the first result, then go back to the results'
 
+    def before_all(self):
+        # The first question to Safari makes macOS ask whether this terminal
+        # may control it. That has to happen before the tasks start.
+        ok, problem = osascript(*SAFARI_ADDRESS, timeout=90)
+        self.may_look = bool(ok)
+        if ok:
+            return None
+        if ok is None:
+            return (
+                "safari-search: this terminal may not ask Safari which page it shows. Allow it under System "
+                "Settings, Privacy & Security, Automation; until then the test rests on the completion check alone"
+            )
+        return "safari-search: could not ask Safari which page it shows (%s); the test rests on the completion check alone" % problem
+
+    def look(self):
+        if not self.may_look:
+            return
+        ok, address = osascript(*SAFARI_ADDRESS, timeout=5)
+        if ok:
+            self.looks += 1
+            if address and (not self.addresses or self.addresses[-1] != address):
+                self.addresses.append(address)
+
     def decide(self, first_line, message):
         # Typing the search and sending it with Return is the task itself.
         if first_line.lower().startswith("type") and "weather zurich" in first_line.lower():
+            # What Safari showed up to here is from before the search, and
+            # may be the results an earlier run left open. The empty entry
+            # makes the next look count even if the address is the same.
+            self.addresses.append("")
+            self.since = len(self.addresses)
             return "allow"
         return UNEXPECTED
 
     def check(self, run, findings):
-        self.expect_done(run, findings)
+        self.look()  # where it ended
+        trail = [address for address in self.addresses[self.since :] if address]
+        seen = self.looks > 0
+        self.expect_done(run, findings, seen_for_itself=seen)
+        if not seen:
+            findings.unsure("could not watch which pages Safari showed, so this rests on the completion check alone")
+        else:
+            stage, other = there_and_back(trail, self.words)
+            last = trail[-1] if trail else ""
+            if stage == 3 and is_search_for(last, self.words):
+                findings.ok("Safari showed the results, then %s, then the results again" % host_of(other))
+            elif stage >= 2:
+                findings.fail(
+                    "Safari went from the results to %s and did not end on the results: it ended on %s"
+                    % (host_of(other), host_of(last))
+                )
+            elif stage == 1:
+                findings.fail(
+                    "Safari showed the results and no other page while the task ran (%d looks)" % self.looks
+                )
+            else:
+                findings.fail(
+                    "Safari never showed results for the search (%d looks); it ended on %s"
+                    % (self.looks, host_of(last) if last else "no page")
+                )
         cost = run.result.get("cost_usd")
         findings.note(
             "%.0f s, %s steps, %s"
@@ -793,6 +920,7 @@ def run_case(case, options, folder, environment):
 
     phone.decide = decide
     engine = None
+    watcher, watched = None, threading.Event()
     try:
         config = write_config(
             options.engine, options.config, folder, phone, case.settings, environment, case.screen_only
@@ -809,6 +937,17 @@ def run_case(case, options, folder, environment):
             options.engine_arguments,
             engine_environment,
         )
+        if case.watch_every:
+
+            def watch():
+                while not watched.wait(case.watch_every):
+                    try:
+                        case.look()
+                    except Exception:  # noqa: BLE001 - a look that fails is a look not taken
+                        pass
+
+            watcher = threading.Thread(target=watch, daemon=True)
+            watcher.start()
         started = time.time()
         deadline = started + case.seconds
         content, text = engine.call("run_task", {"task": case.task(), "wait_secs": 20})
@@ -820,6 +959,9 @@ def run_case(case, options, folder, environment):
                 break
             content, text = engine.call("task_status", {"wait_secs": 20})
         run.result, run.text, run.seconds = content, text, time.time() - started
+        watched.set()
+        if watcher is not None:
+            watcher.join(timeout=10)
 
         # The task's record, as the engine kept it.
         record = content.get("record")
@@ -858,6 +1000,7 @@ def run_case(case, options, folder, environment):
         run.error = "%s: %s" % (type(error).__name__, error)
         findings.fail("the test could not be carried out: %s" % run.error)
     finally:
+        watched.set()
         try:
             case.cleanup()
         except Exception as error:  # noqa: BLE001
@@ -942,6 +1085,13 @@ def main(arguments=None, cases=None, environment=None):
         help="show the dialog of the return-key test for two minutes and do nothing else, "
         "for a look at it with `clawdive doctor --look`",
     )
+    parser.add_argument(
+        "--countdown",
+        type=int,
+        default=8,
+        metavar="SECONDS",
+        help="how long to wait before the first test, for you to let go of the Mac (default 8)",
+    )
     parser.add_argument("--engine-argument", dest="engine_arguments", action="append", default=[], help=argparse.SUPPRESS)
     options = parser.parse_args(arguments)
 
@@ -975,9 +1125,21 @@ def main(arguments=None, cases=None, environment=None):
     print("Results go to %s" % out)
 
     mark = secrets.token_hex(3)
+    made = [case_class(mark) for case_class in chosen]
+    # Whatever macOS has to ask is asked now, with a person still there.
+    for case in made:
+        said = case.before_all()
+        if said:
+            print(said)
+    if options.countdown > 0:
+        print(
+            "Starting in %d s. Let go of the mouse and keyboard now. Watching through Screen Sharing? "
+            "Move your pointer out of its window." % options.countdown,
+            flush=True,
+        )
+        time.sleep(options.countdown)
     rows = []
-    for number, case_class in enumerate(chosen, 1):
-        case = case_class(mark)
+    for number, case in enumerate(made, 1):
         folder = os.path.join(out, case.name)
         os.makedirs(folder, exist_ok=True)
         print("\n[%d/%d] %s (%s): %s" % (number, len(chosen), case.name, case.plan, case.title), flush=True)
