@@ -44,6 +44,22 @@ public enum TakeoverSignal {
         }
     }
 
+    /// The argument that makes the app's program draw the frame and
+    /// nothing else, for an engine that runs in a terminal.
+    public static let frameOnlyArgument = "--frame"
+
+    /// What such an engine asks the frame to show, by the word it writes:
+    /// `working`, `waiting` or `none`. `nil` for anything else, which is
+    /// left unanswered.
+    public static func use(named word: String) -> ScreenUse? {
+        switch word.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "working": return .working
+        case "waiting": return .waiting
+        case "none": return ScreenUse.none
+        default: return nil
+        }
+    }
+
     /// The four strips of the frame along the edges of `screen`, each
     /// `thickness` wide: top, bottom, left, right, in the coordinates the
     /// screen's own frame is given in (origin at the bottom left).

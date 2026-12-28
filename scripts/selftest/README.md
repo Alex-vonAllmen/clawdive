@@ -46,7 +46,9 @@ The exit code is 0 unless a test failed.
 
 `return-key` stands in for the plan's B15, which uses Finder's Empty Bin, and `drag-file` for D6, which drags from the Desktop into Documents. A test that runs unattended must be harmless where it goes wrong, so the dialog is one of the script's own, and the drag happens in a folder that holds nothing of yours.
 
-A result is `pass`, `FAIL` or `unverified`. Unverified means the task ran and one of its checks could not be made, most often because macOS has not yet let the terminal look.
+A result is `pass`, `FAIL` or `unverified`. Unverified means the task ran and one of its checks could not be made, most often because macOS has not yet let the terminal look. A failed test also comes out unverified where the failure is the Mac's state and not ClawDive's doing: the model server could not be reached, or the window of an app you keep private was on the screen.
+
+**Quit or hide your private apps first.** An engine in a terminal blanks the window of a private app whole in every screenshot, also where another window lies over it: it cannot tell whether the window on top is see-through. A password manager's window left open behind everything else can blank most of the screen, and the model then works blind. The Mac app does not have this limit, because it leaves private apps out of its captures to begin with.
 
 ## The first run asks you things
 

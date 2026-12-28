@@ -1,5 +1,6 @@
 //! The desktop: taking screenshots and performing approved actions.
 
+pub mod frame;
 pub mod keymap;
 pub mod lock;
 #[cfg(target_os = "macos")]
@@ -562,14 +563,15 @@ pub fn native(typing: Typing) -> Result<Box<dyn Desktop>> {
 /// dropped, so that a second task started meanwhile is turned away.
 /// `holder` says in a few words who this task is from.
 #[cfg(target_os = "macos")]
-pub fn native_for_task(typing: Typing, holder: &str) -> Result<Box<dyn Desktop>> {
+pub fn native_for_task(typing: Typing, holder: &str, frame: bool) -> Result<Box<dyn Desktop>> {
     let lock = lock::DesktopLock::acquire_default(holder)?;
-    Ok(Box::new(macos::MacDesktop::new(typing)?.holding(lock)))
+    let frame = frame::ScreenFrame::for_this_engine(frame);
+    Ok(Box::new(macos::MacDesktop::new(typing)?.holding(lock).framed(frame)))
 }
 
 /// The desktop for a task on this platform.
 #[cfg(not(target_os = "macos"))]
-pub fn native_for_task(typing: Typing, _holder: &str) -> Result<Box<dyn Desktop>> {
+pub fn native_for_task(typing: Typing, _holder: &str, _frame: bool) -> Result<Box<dyn Desktop>> {
     native(typing)
 }
 

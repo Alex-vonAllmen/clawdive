@@ -777,11 +777,11 @@ fn open_desktop(typing: Typing) -> Result<Box<dyn Desktop>> {
 
 /// The desktop for a task. It holds the screen until the task is over, so
 /// that a task started meanwhile from somewhere else is turned away.
-fn open_task_desktop(typing: Typing, holder: &str) -> Result<Box<dyn Desktop>> {
+fn open_task_desktop(typing: Typing, holder: &str, frame: bool) -> Result<Box<dyn Desktop>> {
     if use_mock_desktop() {
         return mock_desktop();
     }
-    desktop::native_for_task(typing, holder)
+    desktop::native_for_task(typing, holder, frame)
 }
 
 /// Checks the macOS permissions a run needs and explains how to grant them.
@@ -841,7 +841,8 @@ fn print_outcome(outcome: &Outcome) {
 
 fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> Result<Outcome> {
     let model = llm::build(&config.model)?;
-    let mut desktop = open_task_desktop(config.agent.typing, "a task from the command line")?;
+    let mut desktop =
+        open_task_desktop(config.agent.typing, "a task from the command line", config.app.screen_frame)?;
     let mut ui = TerminalUi { verbose: flags.verbose, dialogs: config.agent.confirm_ui == ConfirmUi::Dialog };
 
     ui.report(&Report::Info(format!("model: {}", model.describe())));
@@ -1055,12 +1056,18 @@ fn command_mcp(
         );
     }
     let typing = config.agent.typing;
+    let frame = config.app.screen_frame;
+    if frame && !use_mock_desktop() && !desktop::frame::ScreenFrame::for_this_engine(true).available() {
+        eprintln!(
+            "clawdive mcp: no frame is drawn around the screen while a task works: that takes the engine              inside ClawDive.app, which this one is not."
+        );
+    }
     let needs_input = !dry_run;
     let open: clawdive::mcp::OpenDesktop = std::sync::Arc::new(move || {
         // Checked per task, so that a missing permission comes back to the
         // caller as that task's error, with the way to grant it.
         check_permissions(needs_input)?;
-        open_task_desktop(typing, "a task from another agent")
+        open_task_desktop(typing, "a task from another agent", frame)
     });
     let options =
         clawdive::mcp::Options { run: RunOptions { dry_run, trace_dir, unwatched: true }, wait_secs };

@@ -153,7 +153,7 @@ The menu shows the address while the app is serving. If the address is taken, fo
 
 Not served this way: `confirm = "never"`, as everywhere, and an app older than this feature.
 
-Limits: built and tested against a stand-in for the app. The app's part has not run on a real Mac.
+**The frame around the screen.** A task through the app shows the orange frame for as long as it has the screen, like a task of your own. A server in a terminal shows it too when `clawdive` is the engine inside ClawDive.app, which it is if your `clawdive` command is a link into the app; it then starts the app's program beside it to draw the frame. An engine installed by itself with `cargo install` has nothing to draw with, and says so when the server starts. In a terminal the frame pulses from the first look at the screen until the task ends; it does not go dim while a prompt is open, as it does in the app.
 
 ## One task at a time
 

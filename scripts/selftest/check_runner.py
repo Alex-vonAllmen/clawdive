@@ -241,6 +241,17 @@ def check_reading_of_a_record():
     quiet.events = run.events[:2]
     if quiet.disturbed():
         problems.append("a quiet run was seen as disturbed")
+    blind = selftest.Run()
+    blind.record_text = (
+        "16:32:33.827  did      kept on this Mac, blanked in the screenshot: the windows of Passwords\n"
+        "16:32:49.934  model  anthropic:claude-opus-5-5 answered in 16106 ms"
+    )
+    if blind.blanked() != "Passwords" or quiet.blanked():
+        problems.append("blanked() read %r and %r" % (blind.blanked(), quiet.blanked()))
+    cut_off = selftest.Run()
+    cut_off.result = {"state": "failed", "summary": "could not reach the model server: https://example: No route to host"}
+    if not cut_off.offline() or quiet.offline():
+        problems.append("a task that could not reach its model was not read as that")
     findings = selftest.Findings()
     findings.fail("something")
     findings.void = True

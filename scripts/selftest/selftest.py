@@ -317,6 +317,18 @@ class Run:
             for _, _, text in self.performed()
         )
 
+    def blanked(self):
+        """The private apps whose windows were blanked in the screenshots,
+        as the record names them: "Passwords", "1Password, Signal". Empty
+        if none were."""
+        found = re.search(r"blanked in the screenshot: the windows of ([^;\n]+)", self.record_text)
+        return found.group(1).strip() if found else ""
+
+    def offline(self):
+        """Whether the task ended because the model could not be reached."""
+        words = "%s %s" % (self.result.get("summary") or "", self.text)
+        return "could not reach the model server" in words
+
     def did(self, word):
         """Whether an action that begins with this word is in the record:
         "scroll", "drag", "type"."""
@@ -994,8 +1006,24 @@ def run_case(case, options, folder, environment):
                 "with nobody at the Mac: a viewer connected through Screen Sharing counts, since "
                 "their pointer is the Mac's"
             )
-        if findings.verdict() == FAIL and run.result.get("summary"):
+        failed = findings.verdict() == FAIL
+        if failed and run.result.get("summary"):
             findings.note("the task's own words at the end: %s" % str(run.result["summary"])[:400])
+        # A failure that is the Mac's state and not ClawDive's doing counts
+        # for nothing either way. A test that passed all the same, passed.
+        if failed and run.offline():
+            findings.void = True
+            findings.unsure(
+                "this Mac could not reach the model server, so the task had no model to work with. "
+                "Check the network and run it again"
+            )
+        elif failed and run.blanked():
+            findings.void = True
+            findings.unsure(
+                "the windows of %s were blanked in the screenshots, as your privacy settings ask. An engine "
+                "in a terminal blanks such a window whole, also where another window lies over it, so the "
+                "model may have worked blind. Quit or hide %s and run it again" % (run.blanked(), run.blanked())
+            )
     except Exception as error:  # noqa: BLE001 - every failure belongs in the report
         run.error = "%s: %s" % (type(error).__name__, error)
         findings.fail("the test could not be carried out: %s" % run.error)

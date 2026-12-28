@@ -1345,6 +1345,16 @@ final class InstalledAppsTests: XCTestCase {
 }
 
 final class TakeoverSignalTests: XCTestCase {
+    func testAnEngineInATerminalAsksForTheFrameByWord() {
+        XCTAssertEqual(TakeoverSignal.use(named: "working"), .working)
+        XCTAssertEqual(TakeoverSignal.use(named: "waiting\n"), .waiting)
+        // The frame taken down, which is an answer, not the lack of one.
+        XCTAssertEqual(TakeoverSignal.use(named: "none"), .some(ScreenUse.none))
+        XCTAssertNil(TakeoverSignal.use(named: "Working"))
+        XCTAssertNil(TakeoverSignal.use(named: ""))
+        XCTAssertEqual(TakeoverSignal.frameOnlyArgument, "--frame")
+    }
+
     func testTheFrameComesWithTheScreenNotWithTheTask() {
         var use = ScreenUse.none
         let after = { (type: String, extra: JSONObject) -> ScreenUse in

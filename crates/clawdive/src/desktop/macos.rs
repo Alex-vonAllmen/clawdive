@@ -1028,6 +1028,8 @@ pub struct MacDesktop {
     woken: HashSet<i32>,
     /// The screen, held for the task this desktop was opened for.
     _lock: Option<super::lock::DesktopLock>,
+    /// The frame around the screen while a task has it.
+    frame: super::frame::ScreenFrame,
 }
 
 /// The locale for `pbcopy` and `pbpaste`. Without a UTF-8 locale they treat
@@ -1083,7 +1085,15 @@ impl MacDesktop {
             app_ids: HashMap::new(),
             woken: HashSet::new(),
             _lock: None,
+            frame: super::frame::ScreenFrame::off(),
         })
+    }
+
+    /// Shows `frame` around the screen from the first time this desktop is
+    /// looked at or acted on until it is dropped.
+    pub fn framed(mut self, frame: super::frame::ScreenFrame) -> MacDesktop {
+        self.frame = frame;
+        self
     }
 
     /// Keeps `lock` for as long as this desktop lives.
@@ -1351,6 +1361,7 @@ fn point(at: ScreenPoint) -> CGPoint {
 
 impl Desktop for MacDesktop {
     fn capture(&mut self) -> Result<RawCapture> {
+        self.frame.working();
         // The app in front is asked to describe its windows as soon as it
         // is seen, so that it has done so by the time something is clicked.
         ax_wake(&mut self.woken);
@@ -1375,6 +1386,7 @@ impl Desktop for MacDesktop {
     }
 
     fn perform(&mut self, approved: &Approved, frame: &Frame) -> Result<()> {
+        self.frame.working();
         match approved.action() {
             Action::Click { at, button, count } => Self::click(point(frame.to_screen(*at)), *button, *count),
             Action::Move { at } => Self::move_to(point(frame.to_screen(*at))),
@@ -1418,6 +1430,7 @@ impl Desktop for MacDesktop {
     }
 
     fn fill(&mut self, approved: &Approved, text: &crate::credentials::Secret) -> Result<()> {
+        self.frame.working();
         if !matches!(approved.action(), Action::Fill { .. }) {
             return Err(anyhow!("not a fill"));
         }

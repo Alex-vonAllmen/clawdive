@@ -131,3 +131,31 @@ final class TakeoverFrame: NSObject {
         }
     }
 }
+
+/// The frame and nothing else, for an engine that runs in a terminal and
+/// has no window of its own to draw with.
+///
+/// The engine starts this program with `--frame` and writes what the frame
+/// is to show on its standard input, a word a line. When the input closes,
+/// because the task is over or the engine is gone, the frame goes and the
+/// program ends: a frame must not outlive what it stands for.
+enum FrameOnly {
+    static func run() -> Never {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        let frame = TakeoverFrame()
+        let reader = Thread {
+            while let line = readLine() {
+                guard let use = TakeoverSignal.use(named: line) else { continue }
+                DispatchQueue.main.async { frame.show(use) }
+            }
+            DispatchQueue.main.async {
+                frame.show(.none)
+                exit(0)
+            }
+        }
+        reader.start()
+        application.run()
+        exit(0)
+    }
+}
