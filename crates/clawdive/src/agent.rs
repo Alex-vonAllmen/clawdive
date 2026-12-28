@@ -190,6 +190,8 @@ pub struct Agent<'a> {
     /// What the user was last told was kept back, so that the same line is
     /// not repeated with every screenshot.
     told: Option<String>,
+    /// The user was told that private windows leave little to see.
+    told_blind: bool,
     /// A fine print of the screenshot the model is looking at, and of the
     /// one before it: together they say whether a step changed anything.
     seen: Option<Print>,
@@ -592,6 +594,7 @@ impl<'a> Agent<'a> {
             guard,
             guarded: Guarded::default(),
             told: None,
+            told_blind: false,
             seen: None,
             seen_before: None,
             idle_steps: 0,
@@ -1406,6 +1409,12 @@ impl<'a> Agent<'a> {
             )));
         }
         self.told = kept;
+        if !self.told_blind {
+            if let Some(warning) = guarded.blind_warning(screen) {
+                self.told_blind = true;
+                self.ui.report(&Report::Info(warning));
+            }
+        }
         self.guarded = guarded;
         if let Some(dir) = &self.options.trace_dir {
             let _ = std::fs::create_dir_all(dir);

@@ -1006,6 +1006,11 @@ def run_case(case, options, folder, environment):
                 "with nobody at the Mac: a viewer connected through Screen Sharing counts, since "
                 "their pointer is the Mac's"
             )
+        if findings.verdict() == UNSURE and not findings.void and run.blanked():
+            findings.note(
+                "the windows of %s were blanked in the screenshots, which may be why something could not "
+                "be seen. Quit or hide %s and run it again" % (run.blanked(), run.blanked())
+            )
         failed = findings.verdict() == FAIL
         if failed and run.result.get("summary"):
             findings.note("the task's own words at the end: %s" % str(run.result["summary"])[:400])

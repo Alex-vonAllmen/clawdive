@@ -53,7 +53,15 @@ pub struct Guarded {
     /// How many lines of text outside any app's window the privacy check
     /// kept back: a notification, a name on the desktop. Part of `blank`.
     pub withheld: usize,
+    /// A private window is blanked also where another app's window lies
+    /// over it, because the desktop does not vouch that the one on top
+    /// hides it.
+    pub under_others: bool,
 }
+
+/// The share of the screen in private windows from which on the model is
+/// taken to work nearly blind, and the user is told.
+const MOSTLY_BLANK: f64 = 0.6;
 
 /// The parts of `area` that `cover` leaves visible: up to four rectangles.
 fn uncovered(area: Area, cover: Area) -> Vec<Area> {
@@ -146,8 +154,13 @@ impl ScreenGuard {
             let Some(on_screen) = window.area.within(whole) else { continue };
             let mut visible = vec![on_screen];
             for front in &windows[..index] {
-                if front.covers && !self.is_private(&front.app, &front.id) {
+                if self.is_private(&front.app, &front.id) {
+                    continue;
+                }
+                if front.covers {
                     visible = visible.into_iter().flat_map(|piece| uncovered(piece, front.area)).collect();
+                } else if front.ordinary && front.area.within(on_screen).is_some() {
+                    into.under_others = true;
                 }
             }
             for piece in visible {
@@ -191,6 +204,48 @@ impl Guarded {
             }
         }
         apps
+    }
+
+    /// How much of the screen the windows of private apps take up, from 0
+    /// to 1. Counted on a grid of points, so that windows that overlap are
+    /// not counted twice.
+    pub fn private_share(&self, screen: Size) -> f64 {
+        const GRID: u32 = 24;
+        if self.private.is_empty() || screen.w == 0 || screen.h == 0 {
+            return 0.0;
+        }
+        let mut inside = 0u32;
+        for row in 0..GRID {
+            for column in 0..GRID {
+                let point = ScreenPoint {
+                    x: ((2 * u64::from(column) + 1) * u64::from(screen.w) / u64::from(2 * GRID)) as u32,
+                    y: ((2 * u64::from(row) + 1) * u64::from(screen.h) / u64::from(2 * GRID)) as u32,
+                };
+                if self.private_at(point).is_some() {
+                    inside += 1;
+                }
+            }
+        }
+        f64::from(inside) / f64::from(GRID * GRID)
+    }
+
+    /// What the user is told when private windows leave the model little
+    /// to see, with what to do about it. `None` while most of the screen
+    /// is left.
+    pub fn blind_warning(&self, screen: Size) -> Option<String> {
+        if self.private_share(screen) < MOSTLY_BLANK {
+            return None;
+        }
+        let apps = self.apps().join(", ");
+        let mut text = format!(
+            "the windows of {apps} take up most of the screen, and all of that is blanked: little is left              for the model to see. Hide or quit {apps} for this task."
+        );
+        if self.under_others {
+            text.push_str(
+                " A window lying over them does not help here: an engine run from a terminal blanks a                  private app's window whole, because it cannot tell whether the window on top is                  see-through. The Mac app leaves private apps out of its screenshots and sees past them.",
+            );
+        }
+        Some(text)
     }
 
     /// The private app that owns the screen at `point`, if one does.
@@ -324,6 +379,49 @@ mod tests {
         let windows = [window("Overlay", 0, 0, 1000, 800, false), window("Signal", 100, 100, 300, 200, true)];
         guard.windows(&windows, SCREEN, &mut guarded);
         assert_eq!(guarded.blank, vec![area(100, 100, 300, 200)]);
+    }
+
+    #[test]
+    fn private_windows_over_most_of_the_screen_are_called_out() {
+        let guard = guard(&["Passwords"]);
+        // As an engine in a terminal sees it: TextEdit lies over the
+        // password manager's large window, and nothing vouches that it
+        // hides it.
+        let mut guarded = Guarded::default();
+        let windows =
+            [window("TextEdit", 200, 100, 500, 400, false), window("Passwords", 0, 30, 1000, 770, true)];
+        guard.windows(&windows, SCREEN, &mut guarded);
+        assert!(guarded.under_others);
+        assert!(guarded.private_share(SCREEN) > 0.9);
+        let warning = guarded.blind_warning(SCREEN).unwrap();
+        assert!(warning.contains("the windows of Passwords take up most of the screen"), "{warning}");
+        assert!(warning.contains("A window lying over them does not help here"), "{warning}");
+
+        // As the app sees it: the window on top is vouched for, and what
+        // is left of the private one is a frame around it.
+        let mut guarded = Guarded::default();
+        let windows =
+            [window("TextEdit", 0, 30, 1000, 700, true), window("Passwords", 0, 30, 1000, 770, true)];
+        guard.windows(&windows, SCREEN, &mut guarded);
+        assert!(!guarded.under_others);
+        assert!(guarded.private_share(SCREEN) < 0.2);
+        assert_eq!(guarded.blind_warning(SCREEN), None);
+
+        // In front of everything and large: said, without the part about
+        // windows on top, since there are none.
+        let mut guarded = Guarded::default();
+        guard.windows(&[window("Passwords", 0, 30, 1000, 770, true)], SCREEN, &mut guarded);
+        let warning = guarded.blind_warning(SCREEN).unwrap();
+        assert!(!warning.contains("lying over them"), "{warning}");
+
+        // A small private window is no reason to say anything, and two
+        // that overlap are not counted twice.
+        let mut guarded = Guarded::default();
+        let windows = [window("Passwords", 0, 0, 500, 400, true), window("Passwords", 0, 0, 500, 400, true)];
+        guard.windows(&windows, SCREEN, &mut guarded);
+        assert!((guarded.private_share(SCREEN) - 0.25).abs() < 0.03, "{}", guarded.private_share(SCREEN));
+        assert_eq!(guarded.blind_warning(SCREEN), None);
+        assert_eq!(Guarded::default().private_share(SCREEN), 0.0);
     }
 
     #[test]
