@@ -338,6 +338,12 @@ pub trait Desktop {
         false
     }
 
+    /// The task is about to drive apps by a way that does not pass through
+    /// this desktop: a script it runs itself. A desktop that shows that the
+    /// screen is taken, shows it from here on. Looking at the screen and
+    /// acting on it through the desktop need no such word.
+    fn in_use(&mut self) {}
+
     /// The same question as [`Desktop::stop_requested`], in a form that can
     /// be put while this desktop is not at hand: by a request that waits
     /// for the model, several calls below the task. `None` where a stop

@@ -669,7 +669,7 @@ Three tools are built in and on unless you switch them off under `[builtins]`:
 |---|---|---|
 | `fetch` | Reads a public web page or file and returns it as text | Only about a site that is not on your list of sites, once per task |
 | `download` | Saves a web address as a file in your Downloads folder, as Markdown if you like | Yes, unless `download_asks = false` |
-| `applescript` | Runs an AppleScript or JavaScript for Automation | Asked about, except a script that stays within apps you listed for everything, loads only sites that are free, and holds nothing that sends, deletes, pays or runs something else |
+| `applescript` | Runs an AppleScript or JavaScript for Automation | Asked about, except a script that stays within apps you listed for everything or said yes to earlier in the same task, loads only sites that are free, and holds nothing that sends, deletes, pays or runs something else |
 
 The rules for commands are stricter than for the screen:
 

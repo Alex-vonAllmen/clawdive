@@ -1461,6 +1461,10 @@ impl Desktop for MacDesktop {
         ax_page_address()
     }
 
+    fn in_use(&mut self) {
+        self.frame.working();
+    }
+
     fn windows(&mut self) -> Option<Vec<Window>> {
         window_list(&mut self.app_ids)
     }

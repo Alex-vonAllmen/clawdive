@@ -1622,6 +1622,7 @@ fn each_action_of_a_batch_waits_for_the_screen_and_only_the_last_look_is_kept() 
             Event::Perform { .. } => 'P',
             Event::Activate(_) => 'a',
             Event::Fill { .. } => 'f',
+            Event::InUse => 'u',
         })
         .collect();
     assert_eq!(order, "cPccPccPcc");
@@ -4790,6 +4791,75 @@ fn a_script_is_held_to_the_lists_of_apps_and_sites() {
     assert!(result_text(&commander, 4).contains("blocked.example is on the user's list of blocked sites"));
     assert!(result_text(&commander, 5)
         .contains("Messages is on the user's list of apps that ClawDive never uses"));
+}
+
+#[test]
+fn a_yes_to_an_app_covers_the_scripts_that_follow_in_it() {
+    // As it went on a Mac: asked to type a word in TextEdit, the model made
+    // the document with one script and read it back with two more. All
+    // three were asked about, the first for the app and the others because
+    // a script was a script, though the first prompt had said that the yes
+    // holds for the rest of the task.
+    let mut config = config();
+    config.apps.unlisted = Unlisted::Ask;
+    let script = |text: &str| call(run_command(&["applescript", text]));
+    let commander = ScriptedModel::new(vec![
+        script("tell application \"TextEdit\"\nactivate\nmake new document with properties {text:\"hello\"}\nend tell"),
+        script("tell application \"TextEdit\" to get text of front document"),
+        script("tell application \"TextEdit\" to get {name, text} of documents"),
+        // What sends, deletes or quits is asked about in any app.
+        script("tell application \"TextEdit\" to delete front document"),
+        // Another app has not been said yes to.
+        script("tell application \"Notes\" to get name of notes"),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut tools = ToolBox::default()
+        .with_builtins(&BuiltinsConfig { applescript_anywhere: true, ..BuiltinsConfig::default() });
+    let mut ui = ScriptedUi { confirm_answers: [true, false, false].into(), ..ScriptedUi::default() };
+    let operator = ScriptedModel::new(vec![]);
+    let mut desktop = MockDesktop::new();
+    // A dry run: what is asked is the same, and nothing is run on the Mac
+    // the tests happen to run on.
+    let options = RunOptions { dry_run: true, ..RunOptions::default() };
+    Agent::new(&operator, &mut desktop, &mut ui, &config, options)
+        .with_commands(&commander, ToolMode::Native, &mut tools)
+        .run("type hello in TextEdit");
+
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::App, Reason::Command, Reason::App], "{:?}", ui.prompts);
+    assert!(ui.prompts[0].contains("make new document"), "{:?}", ui.prompts);
+    assert!(ui.prompts[0].ends_with("(in TextEdit, which is not on your list of apps)"), "{:?}", ui.prompts);
+    assert!(ui.prompts[1].contains("delete front document"), "{:?}", ui.prompts);
+    assert!(ui.prompts[1].contains("Note: this script contains \"delete\""), "{:?}", ui.prompts);
+    assert!(ui.prompts[2].contains("Notes"), "{:?}", ui.prompts);
+    // Nothing was run, so the screen was not said to be taken.
+    assert!(!desktop.events.contains(&Event::InUse));
+}
+
+#[test]
+fn a_script_that_runs_takes_the_screen() {
+    // A script drives apps without passing through the desktop. A desktop
+    // that shows that the screen is taken has to be told.
+    let commander = ScriptedModel::new(vec![
+        // Names no app and does nothing, wherever the tests run.
+        call(run_command(&["applescript", "return 1"])),
+        call(json!({"action": "done", "summary": "ok"})),
+    ]);
+    let mut tools = ToolBox::default()
+        .with_builtins(&BuiltinsConfig { applescript_anywhere: true, ..BuiltinsConfig::default() });
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    let operator = ScriptedModel::new(vec![]);
+    let mut desktop = MockDesktop::new();
+    Agent::new(&operator, &mut desktop, &mut ui, &config(), RunOptions::default())
+        .with_commands(&commander, ToolMode::Native, &mut tools)
+        .run("do the thing");
+    assert_eq!(ui.prompts.len(), 1, "{:?}", ui.prompts);
+    assert_eq!(
+        desktop.events.iter().filter(|event| **event == Event::InUse).count(),
+        1,
+        "{:?}",
+        desktop.events
+    );
 }
 
 #[test]

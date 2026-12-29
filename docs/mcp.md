@@ -20,6 +20,14 @@ Most other clients take an entry like this in their MCP configuration:
 {"mcpServers": {"clawdive": {"command": "/full/path/to/clawdive", "args": ["mcp"]}}}
 ```
 
+For Claude Code:
+
+```bash
+claude mcp add --transport stdio --scope user clawdive -- "$(which clawdive)" mcp
+```
+
+For the Claude desktop app, that entry goes into its config file: in the menu bar, Claude, Settings…, Developer, Edit Config, which opens `~/Library/Application Support/Claude/claude_desktop_config.json`. The path has to be the full one. Quit Claude with Cmd+Q and open it again; ClawDive is then listed among its connectors. Claude starts the engine, so it is Claude that macOS asks about Screen Recording and Accessibility the first time a task looks at the screen, and about controlling an app the first time a script does. An app started from the Dock does not see your shell's `PATH`: if ClawDive signs in to its model with `ant`, add `"env": {"PATH": "..."}` to the entry with the output of `echo $PATH`. Claude's log of the server is in `~/Library/Logs/Claude`.
+
 ## The agent runs in a container or sandbox
 
 An agent that cannot start programs on the Mac, such as OpenClaw in Docker, connects over HTTP instead. You start the server on the Mac and leave it running.

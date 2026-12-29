@@ -32,7 +32,7 @@ The engine's first line is one of:
 
 `screen_frame` is `[app] screen_frame`: whether the host is to mark the screen for as long as a task has it. The Mac app draws a glowing frame along the screen's edges from the first `capture`, `perform` or `tree` request of a task (or the first step that runs a script) until `finished`, steady and dim while a `confirm` or `ask` is open or the task is paused. A task that only runs commands shows none.
 
-An engine that runs without a host, in a terminal, asks for the frame itself: if it is the engine inside `ClawDive.app`, it starts the app's program beside it with `--frame` at the first look at the screen or action on it, writes `working` on that program's standard input, and closes the input when the task is over. The program draws the frame and nothing else, and ends when its input closes. An engine installed by itself draws none, and `clawdive mcp` says so when it starts.
+An engine that runs without a host, in a terminal, asks for the frame itself: if it is the engine inside `ClawDive.app`, it starts the app's program beside it with `--frame` at the first look at the screen or action on it, or the first script it runs, writes `working` on that program's standard input, and closes the input when the task is over. The program draws the frame and nothing else, and ends when its input closes. An engine installed by itself draws none, and `clawdive mcp` says so when it starts.
 
 The message also carries `voice_shortcut`, in the same form or `null`, for a task that is spoken instead of typed, and `voice`, which says how speech becomes text:
 

@@ -24,6 +24,8 @@ pub enum Event {
     },
     /// An application was brought to the front.
     Activate(String),
+    /// The task said it was about to drive apps with a script.
+    InUse,
     /// A part of a stored credential was typed. What was typed is not
     /// kept, only how long it was.
     Fill {
@@ -236,6 +238,10 @@ pub fn png_with(width: u32, height: u32, block: Option<Block>) -> Vec<u8> {
 impl Desktop for MockDesktop {
     fn stop_requested(&mut self) -> bool {
         self.stop.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn in_use(&mut self) {
+        self.events.push(Event::InUse);
     }
 
     fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {

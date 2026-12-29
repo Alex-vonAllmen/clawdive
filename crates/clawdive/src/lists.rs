@@ -271,6 +271,15 @@ impl Lists {
         self.apps.standing(app, id) == apps::Standing::Allowed(Right::Full)
     }
 
+    /// Whether the user said yes, in this task, to everything in this app:
+    /// to an action that changes something there. The prompt they answered
+    /// said that the yes holds for the rest of the task.
+    pub fn allowed_in_this_task(&self, app: &str) -> bool {
+        let plain = apps::plain(app);
+        self.apps_yes.iter().any(|(answered, right)| *answered == plain && *right == Right::Full)
+            && !self.apps_no.iter().any(|(answered, _)| *answered == plain)
+    }
+
     /// Records the user's answer about a site, for the rest of the task.
     pub fn answered_site(&mut self, site: &str, yes: bool) {
         let list = if yes { &mut self.sites_yes } else { &mut self.sites_no };

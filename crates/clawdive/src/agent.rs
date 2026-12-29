@@ -1651,7 +1651,10 @@ impl<'a> Agent<'a> {
     /// apps the user listed for everything, loads only sites that are
     /// free, and holds nothing that sends, deletes, pays or runs something
     /// else, is not asked about: the user has said that ClawDive may do
-    /// everything there. Any other script is asked about, and where it
+    /// everything there. An app the user said yes to earlier in this task
+    /// counts the same: that prompt said the yes holds for the rest of the
+    /// task, and without this every further script in the app, a line that
+    /// reads back what the last one wrote, was asked about again. Any other script is asked about, and where it
     /// names an app that is listed for looking only or not at all, the
     /// question says so.
     fn script_ruling(&mut self, args: &[String]) -> std::result::Result<ScriptPass, String> {
@@ -1682,7 +1685,10 @@ impl<'a> Agent<'a> {
                 Ruling::Ask(asked) => pass.app = pass.app.or(Some(asked)),
                 // Used unasked only because apps on no list are: that
                 // is not the user's word about this app.
-                Ruling::Free => pass.free &= self.lists.listed_for_everything(app, &id),
+                Ruling::Free => {
+                    pass.free &=
+                        self.lists.listed_for_everything(app, &id) || self.lists.allowed_in_this_task(app)
+                }
             }
         }
         // A script that works with nothing but browsers the user listed
@@ -2780,6 +2786,11 @@ impl<'a> Agent<'a> {
                             let text = "Dry run: the command was not run.".to_string();
                             (text.clone(), text, false)
                         } else {
+                            // A script drives apps, though it runs here and
+                            // not through the desktop: the screen is taken.
+                            if program == "applescript" {
+                                self.desktop.in_use();
+                            }
                             match runner.run(&approved) {
                                 Ok(output) => {
                                     // What the command printed is about to

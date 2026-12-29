@@ -283,6 +283,10 @@ impl Desktop for Cancellable {
         self.cancel.load(Ordering::SeqCst) || self.inner.stop_requested()
     }
 
+    fn in_use(&mut self) {
+        self.inner.in_use();
+    }
+
     fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {
         // The caller's stop, and whatever the desktop underneath hears.
         let cancel = self.cancel.clone();
