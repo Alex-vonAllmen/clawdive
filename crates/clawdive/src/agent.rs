@@ -1409,6 +1409,7 @@ impl<'a> Agent<'a> {
             )));
         }
         self.told = kept;
+        guarded.measure(screen);
         if !self.told_blind {
             if let Some(warning) = guarded.blind_warning(screen) {
                 self.told_blind = true;

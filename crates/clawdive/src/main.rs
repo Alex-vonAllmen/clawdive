@@ -1071,7 +1071,7 @@ fn command_mcp(
     let frame = config.app.screen_frame;
     if frame && !use_mock_desktop() && !desktop::frame::ScreenFrame::for_this_engine(true).available() {
         eprintln!(
-            "clawdive mcp: no frame is drawn around the screen while a task works: that takes the engine              inside ClawDive.app, which this one is not."
+            "clawdive mcp: no frame is drawn around the screen while a task works: that takes the engine inside ClawDive.app, which this one is not."
         );
     }
     let needs_input = !dry_run;

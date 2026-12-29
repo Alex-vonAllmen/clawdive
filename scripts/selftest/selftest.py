@@ -1076,6 +1076,12 @@ def run_case(case, options, folder, environment):
                 "the windows of %s were blanked in the screenshots, which may be why something could not "
                 "be seen. Quit or hide %s and run it again" % (run.blanked(), run.blanked())
             )
+        elif findings.verdict() == PASS and "take up most of the screen" in run.record_text:
+            findings.note(
+                "the windows of %s were blanked over most of the screen, so the task got there half blind "
+                "and by a longer way. Quit or hide %s for a run that shows how it normally goes"
+                % (run.blanked(), run.blanked())
+            )
         failed = findings.verdict() == FAIL
         if failed and run.result.get("summary"):
             findings.note("the task's own words at the end: %s" % str(run.result["summary"])[:400])

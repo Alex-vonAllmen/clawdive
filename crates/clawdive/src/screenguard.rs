@@ -57,6 +57,9 @@ pub struct Guarded {
     /// over it, because the desktop does not vouch that the one on top
     /// hides it.
     pub under_others: bool,
+    /// The windows of private apps take up most of the screen: see
+    /// [`Guarded::measure`].
+    pub mostly_private: bool,
 }
 
 /// The share of the screen in private windows from which on the model is
@@ -229,6 +232,13 @@ impl Guarded {
         f64::from(inside) / f64::from(GRID * GRID)
     }
 
+    /// Works out whether private windows take up most of `screen`, for what
+    /// the model is told with the screenshot. Called once the windows are
+    /// marked.
+    pub fn measure(&mut self, screen: Size) {
+        self.mostly_private = self.private_share(screen) >= MOSTLY_BLANK;
+    }
+
     /// What the user is told when private windows leave the model little
     /// to see, with what to do about it. `None` while most of the screen
     /// is left.
@@ -238,11 +248,11 @@ impl Guarded {
         }
         let apps = self.apps().join(", ");
         let mut text = format!(
-            "the windows of {apps} take up most of the screen, and all of that is blanked: little is left              for the model to see. Hide or quit {apps} for this task."
+            "the windows of {apps} take up most of the screen, and all of that is blanked: little is left for the model to see. Hide or quit {apps} for this task."
         );
         if self.under_others {
             text.push_str(
-                " A window lying over them does not help here: an engine run from a terminal blanks a                  private app's window whole, because it cannot tell whether the window on top is                  see-through. The Mac app leaves private apps out of its screenshots and sees past them.",
+                " A window lying over them does not help here: an engine run from a terminal blanks a private app's window whole, because it cannot tell whether the window on top is see-through. The Mac app leaves private apps out of its screenshots and sees past them.",
             );
         }
         Some(text)
@@ -300,11 +310,24 @@ impl Guarded {
             parts.push("text that a privacy check on the user's Mac kept back".to_string());
         }
         (!parts.is_empty()).then(|| {
-            format!(
+            let mut note = format!(
                 "Black rectangles in this screenshot are not on the real screen. They cover {}. Do not \
                  try to uncover or guess what is under them.",
                 parts.join(", and ")
-            )
+            );
+            // A model that sees almost nothing looks for a way to see,
+            // and the ways there are rearrange the user's Mac.
+            if self.mostly_private {
+                note.push_str(&format!(
+                    " The private windows take up most of the screen, so you can see little of it. Do not \
+                     get around that by moving or resizing windows, switching desktops, opening Mission \
+                     Control or opening further windows: that rearranges the user's Mac. If you cannot do \
+                     the task without seeing, use \"ask\" to have the user hide or quit {}, and carry on \
+                     when they say they have.",
+                    apps.join(", ")
+                ));
+            }
+            note
         })
     }
 }
@@ -396,6 +419,19 @@ mod tests {
         let warning = guarded.blind_warning(SCREEN).unwrap();
         assert!(warning.contains("the windows of Passwords take up most of the screen"), "{warning}");
         assert!(warning.contains("A window lying over them does not help here"), "{warning}");
+        // Written as one sentence after another, with single spaces.
+        assert!(!warning.contains("  "), "{warning:?}");
+        // The model is told not to rearrange the Mac to see past them, and
+        // what to do instead. Without the measure it is not.
+        assert!(!guarded.note_for_model().unwrap().contains("Mission Control"));
+        guarded.measure(SCREEN);
+        let note = guarded.note_for_model().unwrap();
+        assert!(
+            note.contains("Do not get around that by moving or resizing windows, switching desktops"),
+            "{note}"
+        );
+        assert!(note.contains("use \"ask\" to have the user hide or quit Passwords"), "{note}");
+        assert!(!note.contains("  "), "{note:?}");
 
         // As the app sees it: the window on top is vouched for, and what
         // is left of the private one is a frame around it.
@@ -406,6 +442,8 @@ mod tests {
         assert!(!guarded.under_others);
         assert!(guarded.private_share(SCREEN) < 0.2);
         assert_eq!(guarded.blind_warning(SCREEN), None);
+        guarded.measure(SCREEN);
+        assert!(!guarded.note_for_model().unwrap().contains("Mission Control"));
 
         // In front of everything and large: said, without the part about
         // windows on top, since there are none.
