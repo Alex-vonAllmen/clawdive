@@ -756,6 +756,14 @@ Check that it works. This sends a test prompt and waits for your tap:
 clawdive approval test
 ```
 
+A script of your own that needs you at the Mac can send the phone a plain notice, with nothing to answer:
+
+```bash
+clawdive approval notify "The backup is waiting for the disk"
+```
+
+It is not sent where `ask` is `"screen"`.
+
 `ask` takes three values:
 
 - `"screen"`: prompts appear on the Mac only. The default.

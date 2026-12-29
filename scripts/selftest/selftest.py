@@ -336,24 +336,63 @@ class Run:
         return any(action.lower().startswith(word + " ") or action.lower() == word for action in self.actions())
 
 
-def osascript(*lines, timeout=20):
+# What an AppleScript's failure looks like where macOS would not let this
+# terminal control the app.
+NOT_ALLOWED = ("-1743", "not allowed", "not authorized")
+
+
+def osascript(*lines, timeout=20, slow_after=None, when_slow=None):
     """Runs an AppleScript. Returns (ok, output). `ok` is None where macOS
-    would not let this terminal control the app, which a person has to allow
-    once."""
+    did not let this terminal control the app: it said no, or it gave no
+    answer in `timeout` seconds, which is what a question on the Mac's
+    screen that nobody answers looks like.
+
+    An answer normally comes within a second. With `slow_after`, the script
+    is given that long first, and if it has not answered, `when_slow` is
+    called once before the rest of the wait: macOS is then most likely
+    asking a person something."""
     arguments = ["/usr/bin/osascript"]
     for line in lines:
         arguments += ["-e", line]
     try:
-        done = subprocess.run(arguments, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as error:
+        running = subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as error:
         return False, str(error)
-    output = (done.stdout or "").strip()
-    if done.returncode == 0:
+    waits = [timeout]
+    if slow_after is not None and slow_after < timeout:
+        waits = [slow_after, timeout - slow_after]
+    out = problem = ""
+    for number, wait in enumerate(waits):
+        try:
+            out, problem = running.communicate(timeout=wait)
+            break
+        except subprocess.TimeoutExpired:
+            if number + 1 < len(waits):
+                if when_slow is not None:
+                    when_slow()
+                continue
+            running.kill()
+            running.communicate()
+            return None, "no answer in %d seconds" % timeout
+    output = (out or "").strip()
+    if running.returncode == 0:
         return True, output
-    problem = (done.stderr or "").strip()
-    if "-1743" in problem or "not allowed" in problem.lower() or "not authorized" in problem.lower():
+    problem = (problem or "").strip()
+    if any(word in problem.lower() for word in NOT_ALLOWED):
         return None, problem
     return False, problem
+
+
+def tell_phone(engine, config, text, environment=None):
+    """Sends the user's own phone a plain notice, through their own
+    settings, which this script does not read. It is the one thing of a run
+    that reaches the phone, and only where a person is needed at the Mac.
+    Returns whether it was sent; where the phone is not set up or not
+    used, it is not."""
+    code, _, _ = run_engine_command(
+        engine, ["approval", "notify", text, "--title", "ClawDive self-test", "--config", config], environment
+    )
+    return code == 0
 
 
 # ---------------------------------------------------------------------------
@@ -380,10 +419,11 @@ class Case:
         # that must not be mistaken for anything of the user's.
         self.mark = mark
 
-    def before_all(self):
+    def before_all(self, tell):
         """Called once before any test runs, while the person who started
         the run is still at the Mac: the place for whatever makes macOS ask
-        them something. Returns a line to print, or None."""
+        them something. `tell(text)` sends their phone a notice, for when
+        they turn out not to be there. Returns a line to print, or None."""
         return None
 
     def look(self):
@@ -647,6 +687,9 @@ def host_of(address):
 # How long the first question to Safari may take: a person has to read
 # macOS's own question and answer it.
 SAFARI_FIRST_WAIT = 90
+# Safari answers within a second, or a few if it has to start first. Later
+# than this, a question is taken to be on the screen.
+SAFARI_SLOW = 10
 
 SAFARI_ADDRESS = (
     'tell application "Safari"',
@@ -674,32 +717,35 @@ class SafariSearch(Case):
     def task(self):
         return 'In Safari, search for "weather Zurich", open the first result, then go back to the results'
 
-    def before_all(self):
+    def before_all(self, tell):
         # The first question to Safari makes macOS ask whether this terminal
         # may control it. That has to happen before the tasks start, and the
         # person has to know what the run is waiting for.
-        print(
-            "Asking Safari which page it shows. If macOS now asks whether this terminal may control "
-            "Safari, allow it: the run waits up to %d s for that." % SAFARI_FIRST_WAIT,
-            flush=True,
+        def nobody_answered():
+            print(
+                "No answer from Safari yet. macOS is most likely asking, on this Mac's screen, whether this "
+                "terminal may control Safari: allow it. Waiting up to %d s." % SAFARI_FIRST_WAIT,
+                flush=True,
+            )
+            sent = tell(
+                "The self-test is waiting for you at the Mac. macOS is most likely asking on its screen "
+                "whether the terminal may control Safari: allow it within %d seconds, or the Safari test "
+                "runs without it." % (SAFARI_FIRST_WAIT - SAFARI_SLOW)
+            )
+            if sent:
+                print("Your phone was told.", flush=True)
+
+        ok, problem = osascript(
+            *SAFARI_ADDRESS, timeout=SAFARI_FIRST_WAIT, slow_after=SAFARI_SLOW, when_slow=nobody_answered
         )
-        ok, problem = osascript(*SAFARI_ADDRESS, timeout=SAFARI_FIRST_WAIT)
         self.may_look = bool(ok)
         if ok:
             return None
         rest = "Until then the test rests on ClawDive's own completion check, which often cannot tell."
         if ok is None:
             return (
-                "safari-search: this terminal may not ask Safari which page it shows. Allow it under System "
-                "Settings, Privacy & Security, Automation, in this terminal's row. " + rest
-            )
-        if "timed out" in problem:
-            return (
-                "safari-search: Safari gave no answer in %d s. Most likely macOS is asking, on the Mac's "
-                "screen, whether this terminal may control Safari, and nobody answered: answer it, or allow "
-                "it under System Settings, Privacy & Security, Automation, in this terminal's row. "
-                % SAFARI_FIRST_WAIT
-                + rest
+                "safari-search: this terminal may not ask Safari which page it shows (%s). Allow it under "
+                "System Settings, Privacy & Security, Automation, in this terminal's row. " % problem + rest
             )
         return "safari-search: could not ask Safari which page it shows (%s). %s" % (problem, rest)
 
@@ -1179,8 +1225,11 @@ def main(arguments=None, cases=None, environment=None):
     mark = secrets.token_hex(3)
     made = [case_class(mark) for case_class in chosen]
     # Whatever macOS has to ask is asked now, with a person still there.
+    def tell(text):
+        return tell_phone(options.engine, options.config, text, environment)
+
     for case in made:
-        said = case.before_all()
+        said = case.before_all(tell)
         if said:
             print(said)
     if options.countdown > 0:

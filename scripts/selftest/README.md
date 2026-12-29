@@ -26,7 +26,7 @@ The exit code is 0 unless a test failed.
 
 ## What it does to your Mac, and what it leaves alone
 
-- **Your config is copied, not changed.** In the copy, prompts go to a stand-in for the phone that runs inside the script, on this Mac. Your phone hears nothing, and nothing goes to ntfy.
+- **Your config is copied, not changed.** In the copy, prompts go to a stand-in for the phone that runs inside the script, on this Mac. Your phone hears nothing of the tasks. The one exception is a notice that the run is waiting for you at the Mac, described below.
 - **An engine of its own.** It starts `clawdive mcp --http` on a free port with a token made for the run, and stops it afterwards. The app, or a server you run, is not touched; while one of them carries out a task, a test is turned away, and the other way round.
 - **Its own records.** The task record and the approval log of a run are in the run's folder, not among yours.
 - **Apps and sites on no list are used without a question** during the tests, since the tests are about other things. What you listed as never used, and the apps you keep private, stay so.
@@ -52,7 +52,7 @@ A result is `pass`, `FAIL` or `unverified`. Unverified means the task ran and on
 
 ## The first run asks you things
 
-macOS asks once each, on the Mac's screen, whether the terminal may control Safari (to ask which page it shows), TextEdit (to read the document back) and Finder (to close the window a test opened). The question about Safari comes before the countdown, and opens Safari if it is not running; the other two come during the run, so allow them and run again. Until then the TextEdit test comes out unverified, not failed, and the Finder window stays open. Without the answer about Safari, that test rests on ClawDive's own completion check, which judges from the last screenshot and often cannot tell whether a page was opened on the way.
+macOS asks once each, on the Mac's screen, whether the terminal may control Safari (to ask which page it shows), TextEdit (to read the document back) and Finder (to close the window a test opened). The question about Safari comes before the countdown, and opens Safari if it is not running. It is macOS's own dialog, on the Mac's screen, and ClawDive cannot pass it to your phone or answer it. If Safari has not answered after ten seconds, the run says so and, where your settings send prompts to your phone, sends it one notice that it is waiting for you at the Mac, through `clawdive approval notify`. It then waits up to 90 seconds in all. The other two questions come during the run, so allow them and run again. Until then the TextEdit test comes out unverified, not failed, and the Finder window stays open. Without the answer about Safari, that test rests on ClawDive's own completion check, which judges from the last screenshot and often cannot tell whether a page was opened on the way.
 
 ## Looking at the test's dialog
 

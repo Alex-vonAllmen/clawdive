@@ -95,10 +95,14 @@ class Plain(selftest.Case):
     screen_only = True
     watch_every = 0.05
     asked_first = False
+    told = None
     looked = 0
 
-    def before_all(self):
+    def before_all(self, tell):
         Plain.asked_first = True
+        # The stand-in config has no phone: nothing is sent, and that is
+        # said, not raised.
+        Plain.told = tell("nobody is there")
 
     def look(self):
         Plain.looked += 1
@@ -260,6 +264,37 @@ def check_reading_of_a_record():
     return problems
 
 
+def check_waiting_for_an_answer():
+    """A script that answers late: the person is told once, and the answer
+    still counts. One that never answers reads as not allowed."""
+    problems = []
+    real = selftest.subprocess.Popen
+
+    def standing_in(seconds):
+        def popen(arguments, **options):
+            return real([sys.executable, "-c", "import time; time.sleep(%s); print('late')" % seconds], **options)
+
+        return popen
+
+    told = []
+    try:
+        selftest.subprocess.Popen = standing_in(0.6)
+        answer = selftest.osascript("x", timeout=5, slow_after=0.2, when_slow=lambda: told.append(1))
+        if answer != (True, "late") or told != [1]:
+            problems.append("a late answer came back as %r, with %d notice(s)" % (answer, len(told)))
+        told.clear()
+        answer = selftest.osascript("x", timeout=5, slow_after=2, when_slow=lambda: told.append(1))
+        if answer != (True, "late") or told:
+            problems.append("an answer in time came back as %r, with %d notice(s)" % (answer, len(told)))
+        selftest.subprocess.Popen = standing_in(30)
+        answer = selftest.osascript("x", timeout=0.6, slow_after=0.2, when_slow=lambda: told.append(1))
+        if answer[0] is not None or told != [1]:
+            problems.append("no answer at all came back as %r, with %d notice(s)" % (answer, len(told)))
+    finally:
+        selftest.subprocess.Popen = real
+    return problems
+
+
 def check_reading_of_a_trail():
     """The runner's reading of what a browser showed while a task ran."""
     words = ("weather", "zurich")
@@ -394,6 +429,9 @@ def main():
             )
         problems += check_reading_of_a_record()
         problems += check_reading_of_a_trail()
+        if Plain.told is not False:
+            problems.append("a notice to a phone that is not set up came back as %r, expected False" % Plain.told)
+        problems += check_waiting_for_an_answer()
         if not Plain.asked_first or Plain.looked < 1:
             problems.append(
                 "a test was not asked before the run (%s) or not given a look while its task ran (%d looks)"

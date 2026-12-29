@@ -594,6 +594,18 @@ enum ApprovalCommand {
         #[command(flatten)]
         settings: Settings,
     },
+    /// Send your phone a plain notice with nothing to answer, for a script
+    /// that needs you at the Mac. Does nothing, and says so, where prompts
+    /// are set to appear on the screen only.
+    Notify {
+        /// What the notice says.
+        text: String,
+        /// Its title.
+        #[arg(long, default_value = "ClawDive")]
+        title: String,
+        #[command(flatten)]
+        settings: Settings,
+    },
     /// Check that the record of approval prompts has not been changed:
     /// that every entry follows on the one before it, and that the record
     /// ends where the Keychain says it does.
@@ -1586,6 +1598,25 @@ fn command_approval(command: &ApprovalCommand) -> Result<ExitCode> {
             for entry in entries.iter().skip(entries.len().saturating_sub(*last)) {
                 println!("{}", approval::audit_line(entry));
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        ApprovalCommand::Notify { text, title, settings } => {
+            let config = settings.resolve()?;
+            // A phone that is not asked about actions is not told about
+            // anything else either: the user chose the screen.
+            if config.approval.ask == AskWhere::Screen {
+                eprintln!("not sent: [approval] ask is \"screen\", so the phone is not used.");
+                return Ok(ExitCode::from(1));
+            }
+            if config.approval.ntfy.topic.trim().is_empty() {
+                eprintln!("not sent: no topic is set under [approval.ntfy].");
+                return Ok(ExitCode::from(1));
+            }
+            let text: String = text.chars().take(1500).collect();
+            approval::Ntfy::new(&config.approval.ntfy)?
+                .notify(title, &text, "bell")
+                .context("sending the notice")?;
+            eprintln!("sent.");
             Ok(ExitCode::SUCCESS)
         }
         ApprovalCommand::Test { settings } => {
