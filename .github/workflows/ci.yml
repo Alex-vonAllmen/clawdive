@@ -33,6 +33,11 @@ jobs:
       - name: The self-test runner does its work against the engine
         run: python3 scripts/selftest/check_runner.py target/release/clawdive
         if: runner.os != 'macOS'
+      # A release takes its notes from CHANGELOG.md. A version without a
+      # section there would be published without any.
+      - name: The changelog has notes for the version in Cargo.toml
+        run: scripts/release-notes.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" > /dev/null
+        if: runner.os != 'macOS'
       # On macOS the release build is the one a release would publish, so
       # that the script behind the downloads is run on every change.
       - run: scripts/build-release.sh

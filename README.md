@@ -1066,7 +1066,7 @@ The tests run on Linux and macOS against a scripted model, a recording mock desk
 
 ### Releases
 
-`scripts/build-release.sh` builds what a release offers: the command-line program for both kinds of Mac in one file, the app where the tree has it, and their checksums. CI runs it on macOS for every change. Pushing a tag that matches the version in `Cargo.toml`, such as `v0.2.0`, makes the Release workflow build the files and publish them as a GitHub release. Started by hand, the workflow builds the same files and keeps them with the run, publishing nothing.
+`scripts/build-release.sh` builds what a release offers: the command-line program for both kinds of Mac in one file, the app where the tree has it, and their checksums. CI runs it on macOS for every change. Pushing a tag that matches the version in `Cargo.toml`, such as `v0.2.0`, makes the Release workflow build the files and publish them as a GitHub release, with that version's section of `CHANGELOG.md` as its notes (`scripts/release-notes.sh 0.2.0` prints them). Started by hand, the workflow builds the same files and keeps them with the run, publishing nothing.
 
 ## Licence
 

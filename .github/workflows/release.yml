@@ -41,6 +41,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      # For the changelog, which holds the release's notes.
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: clawdive-macos
@@ -49,7 +51,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The notes are the version's section of CHANGELOG.md. CI checks
+          # on every change that there is one; should it be missing all
+          # the same, the release goes out with GitHub's own list.
+          if scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > release-notes.md; then
+            notes=(--notes-file release-notes.md)
+          else
+            notes=(--generate-notes)
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "ClawDive ${GITHUB_REF_NAME#v}" \
-            --generate-notes
+            "${notes[@]}"
