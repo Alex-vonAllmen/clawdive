@@ -40,7 +40,14 @@ public enum RecordedKey: Equatable {
 /// The pictures leave out this app's own windows and those of the apps
 /// the user keeps private, as every capture does. Anything else that was
 /// on the screen is in them.
-public final class TaskRecorder {
+///
+/// It is used from two threads and says so with `@unchecked Sendable`,
+/// which the compiler cannot check; the rule it stands for is this. The
+/// main thread starts and stops it and owns the event monitor and the
+/// timer. Everything a recording changes as it runs, the file, the counts
+/// and the flags, is touched on the recorder's own queue only. What
+/// `start` sets before the timer runs is only read afterwards.
+public final class TaskRecorder: @unchecked Sendable {
     /// The folder the recording is written to.
     public let folder: URL
     /// The longest a recording runs before it stops by itself.
@@ -60,6 +67,9 @@ public final class TaskRecorder {
     private var timer: DispatchSourceTimer?
     private var monitor: Any?
     private var capturing = false
+    /// The recording has reached its longest length and takes no more
+    /// pictures. On the recorder's queue.
+    private var atLimit = false
     private var onLimit: (() -> Void)?
 
     public init(folder: URL, privateApps: [String]) {
@@ -187,10 +197,12 @@ public final class TaskRecorder {
 
     /// Takes one picture. On the recorder's queue.
     private func tick() {
+        guard !atLimit else { return }
         let t = now
         if t > Self.longest {
-            timer?.cancel()
-            timer = nil
+            // The timer is the main thread's to cancel, which it does when
+            // the caller stops the recording on this call.
+            atLimit = true
             let onLimit = self.onLimit
             DispatchQueue.main.async { onLimit?() }
             return

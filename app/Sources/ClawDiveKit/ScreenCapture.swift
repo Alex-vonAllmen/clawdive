@@ -1,8 +1,9 @@
 import AppKit
 import ScreenCaptureKit
 
-/// A screenshot of the main display.
-public struct Capture {
+/// A screenshot of the main display. Bytes and two numbers: it can be
+/// handed from one thread to another as it is.
+public struct Capture: Sendable {
     /// The image as JPEG.
     public let jpeg: Data
     /// The display's size in points, the unit input events use.
