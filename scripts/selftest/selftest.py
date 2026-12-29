@@ -644,6 +644,10 @@ def host_of(address):
         return address
 
 
+# How long the first question to Safari may take: a person has to read
+# macOS's own question and answer it.
+SAFARI_FIRST_WAIT = 90
+
 SAFARI_ADDRESS = (
     'tell application "Safari"',
     "if (count of documents) > 0 then return URL of front document",
@@ -672,17 +676,32 @@ class SafariSearch(Case):
 
     def before_all(self):
         # The first question to Safari makes macOS ask whether this terminal
-        # may control it. That has to happen before the tasks start.
-        ok, problem = osascript(*SAFARI_ADDRESS, timeout=90)
+        # may control it. That has to happen before the tasks start, and the
+        # person has to know what the run is waiting for.
+        print(
+            "Asking Safari which page it shows. If macOS now asks whether this terminal may control "
+            "Safari, allow it: the run waits up to %d s for that." % SAFARI_FIRST_WAIT,
+            flush=True,
+        )
+        ok, problem = osascript(*SAFARI_ADDRESS, timeout=SAFARI_FIRST_WAIT)
         self.may_look = bool(ok)
         if ok:
             return None
+        rest = "Until then the test rests on ClawDive's own completion check, which often cannot tell."
         if ok is None:
             return (
                 "safari-search: this terminal may not ask Safari which page it shows. Allow it under System "
-                "Settings, Privacy & Security, Automation; until then the test rests on the completion check alone"
+                "Settings, Privacy & Security, Automation, in this terminal's row. " + rest
             )
-        return "safari-search: could not ask Safari which page it shows (%s); the test rests on the completion check alone" % problem
+        if "timed out" in problem:
+            return (
+                "safari-search: Safari gave no answer in %d s. Most likely macOS is asking, on the Mac's "
+                "screen, whether this terminal may control Safari, and nobody answered: answer it, or allow "
+                "it under System Settings, Privacy & Security, Automation, in this terminal's row. "
+                % SAFARI_FIRST_WAIT
+                + rest
+            )
+        return "safari-search: could not ask Safari which page it shows (%s). %s" % (problem, rest)
 
     def look(self):
         if not self.may_look:
