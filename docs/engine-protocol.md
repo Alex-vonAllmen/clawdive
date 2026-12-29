@@ -64,7 +64,7 @@ Starts a task. One task runs at a time; a `run` sent while another is running is
 
 ### `stop`
 
-Asks the running task to stop. The engine checks before each model call and before each action, so an action already sent to the host completes, and a model call in progress finishes first. The task then ends with a `finished` event whose `outcome` is `stopped`. To stop at once, end the engine process.
+Asks the running task to stop. The engine checks before each model call and before each action, and ten times a second while it waits for a model: an action already sent to the host completes, and a model call in progress is given up on. The task then ends with a `finished` event whose `outcome` is `stopped`, within a moment of the `stop` also where the model server has gone quiet.
 
 ```json
 {"type": "stop"}

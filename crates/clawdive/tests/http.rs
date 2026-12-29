@@ -5314,3 +5314,153 @@ fn a_release_is_downloaded_checked_and_unpacked() {
     assert!(error.contains("does not match the release's checksum"), "{error}");
     assert!(!work.path().join(update::APP_FILE).exists());
 }
+
+// ---------------------------------------------------------------------------
+// Stopping while the model is waited for
+// ---------------------------------------------------------------------------
+
+/// A model server that takes every request and never answers it, as a
+/// network that has gone away looks from here. Says on the channel that a
+/// request arrived.
+fn stall() -> (String, mpsc::Receiver<()>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("binding a local port");
+    let address = format!("http://{}", server.server_addr().to_ip().expect("an IP address"));
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        // Requests are held, not dropped: dropping one would answer it.
+        let mut held = Vec::new();
+        while let Ok(Some(request)) = server.recv_timeout(Duration::from_secs(60)) {
+            if request.url().starts_with("/api/ps") {
+                let _ = request.respond(tiny_http::Response::from_string("{}").with_status_code(404));
+                continue;
+            }
+            held.push(request);
+            if sender.send(()).is_err() {
+                return;
+            }
+        }
+    });
+    (address, receiver)
+}
+
+#[test]
+fn a_request_is_given_up_on_the_moment_the_task_is_told_to_stop() {
+    use clawdive::llm::interrupt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (address, arrived) = stall();
+    let config = ModelConfig { base_url: address, model: "m".into(), ..Preset::Ollama.model_config() };
+    // The request itself would wait half a minute, and be sent four times.
+    let client = JsonClient::new(Duration::from_secs(30)).unwrap().with_backoff(Duration::from_millis(5));
+    let model = OpenAiModel::new(config).unwrap().with_client(client);
+    let turns = user("hi");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let watch = stop.clone();
+    let held = interrupt::hold(Some(Box::new(move || watch.load(Ordering::SeqCst))));
+    let pressed = stop.clone();
+    thread::spawn(move || {
+        // Once the request is on its way.
+        let _ = arrived.recv_timeout(Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(200));
+        pressed.store(true, Ordering::SeqCst);
+    });
+    let began = std::time::Instant::now();
+    let error = model.complete(&Request { system: "s", turns: &turns, tools: &[] }).unwrap_err();
+    assert!(matches!(error, LlmError::Interrupted), "{error:?}");
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    assert_eq!(error.to_string(), "stopped while waiting for the model");
+
+    // A task that was told to stop does not start another request.
+    let began = std::time::Instant::now();
+    let error = model.complete(&Request { system: "s", turns: &turns, tools: &[] }).unwrap_err();
+    assert!(matches!(error, LlmError::Interrupted), "{error:?}");
+    assert!(began.elapsed() < Duration::from_secs(1));
+    drop(held);
+}
+
+#[test]
+fn a_request_that_ran_into_its_time_limit_is_not_sent_again() {
+    let turns = user("hi");
+    let ask = |patience: Duration| {
+        let (address, arrived) = stall();
+        let config = ModelConfig { base_url: address, model: "m".into(), ..Preset::Ollama.model_config() };
+        let client = JsonClient::new(Duration::from_millis(400))
+            .unwrap()
+            .with_backoff(Duration::from_millis(5))
+            .with_patience(patience);
+        let model = OpenAiModel::new(config).unwrap().with_client(client);
+        let error = model.complete(&Request { system: "s", turns: &turns, tools: &[] }).unwrap_err();
+        assert!(matches!(error, LlmError::Transport(_)), "{error:?}");
+        arrived.try_iter().count()
+    };
+    // It waited as long as it is allowed to: once is enough.
+    assert_eq!(ask(Duration::from_millis(200)), 1);
+    // A failure that came sooner than a time limit would is tried again,
+    // as before.
+    assert_eq!(ask(Duration::from_secs(30)), 4);
+}
+
+#[test]
+fn engine_stops_at_once_when_stop_comes_while_the_model_is_waited_for() {
+    let (address, arrived) = stall();
+    let mut host = EngineHost::start(&["--base-url", &address, "--model", "fake"]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.send(json!({"type": "run", "task": "type the city"}));
+
+    let began = std::time::Instant::now();
+    let mut stopped_at = None;
+    let mut answer = cooperative(true);
+    let finished = loop {
+        assert!(began.elapsed() < Duration::from_secs(60), "the engine never finished");
+        // The user presses Stop once the model has been asked. Nothing
+        // comes from the engine while it waits, so nothing is waited for
+        // here either.
+        if stopped_at.is_none() && arrived.try_recv().is_ok() {
+            thread::sleep(Duration::from_millis(300));
+            host.send(json!({"type": "stop"}));
+            stopped_at = Some(std::time::Instant::now());
+        }
+        let Ok(message) = host.lines.recv_timeout(Duration::from_millis(100)) else { continue };
+        host.log.push(message.clone());
+        if message["type"] == "finished" {
+            break message;
+        }
+        if message.get("id").is_some() {
+            let mut reply = if message["type"] == "windows" {
+                json!({"ok": true, "windows": host.windows})
+            } else {
+                answer(&message, &mut host)
+            };
+            reply["type"] = json!("reply");
+            reply["id"] = message["id"].clone();
+            host.send(reply);
+        }
+    };
+    let stopped_at = stopped_at.expect("the model was never asked");
+    // The model's own time limit is minutes away.
+    assert!(stopped_at.elapsed() < Duration::from_secs(8), "{:?}", stopped_at.elapsed());
+    assert_eq!(finished["outcome"], "stopped", "{finished}");
+    assert_eq!(finished["text"], "stopped by the user", "{finished}");
+    assert!(host.of_type("perform").is_empty());
+}
+
+#[test]
+fn mcp_stop_task_ends_a_task_that_waits_for_the_model() {
+    let (model, arrived) = stall();
+    let mut client = McpClient::connected(&model, &[], &[]);
+    let result = client.call("run_task", json!({"task": "wait around", "wait_secs": 0}));
+    assert_eq!(result["structuredContent"]["state"], "running", "{result}");
+    arrived.recv_timeout(Duration::from_secs(30)).expect("the model was never asked");
+    thread::sleep(Duration::from_millis(300));
+
+    let began = std::time::Instant::now();
+    let stopped = client.call("stop_task", json!({}));
+    assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
+    let content = &stopped["structuredContent"];
+    assert_eq!(content["state"], "stopped", "{stopped}");
+    assert_eq!(content["summary"], "stop_task was called");
+    // And the next task can start.
+    let next = client.call("run_task", json!({"task": "again", "wait_secs": 0}));
+    assert_eq!(next["structuredContent"]["state"], "running", "{next}");
+}

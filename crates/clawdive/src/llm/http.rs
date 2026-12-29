@@ -1,14 +1,19 @@
 //! A small JSON-over-HTTP client with retries, shared by the adapters.
 
-use super::LlmError;
+use super::{interrupt, LlmError};
 use serde_json::Value;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 /// Attempts per request, including the first.
 const MAX_ATTEMPTS: u32 = 4;
 /// Longest pause between attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A request that fails after waiting this long has run into a time limit
+/// and is not sent again. Failures that are worth another try, a refused
+/// or dropped connection, a name that does not resolve, come quickly; the
+/// limit on connecting alone is 20 seconds.
+const PATIENCE: Duration = Duration::from_secs(45);
 /// Most of an error body kept for the error message.
 const MAX_ERROR_BODY: usize = 2000;
 
@@ -24,6 +29,8 @@ pub struct JsonClient {
     no_proxy: String,
     /// First retry delay. Doubles on each further attempt.
     backoff: Duration,
+    /// See [`PATIENCE`].
+    patience: Duration,
 }
 
 /// The first of the named environment variables that is set and not empty.
@@ -96,6 +103,7 @@ impl JsonClient {
             http_proxy: proxied(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]),
             no_proxy: env_first(&["NO_PROXY", "no_proxy"]).unwrap_or_default(),
             backoff: Duration::from_secs(1),
+            patience: PATIENCE,
         })
     }
 
@@ -115,11 +123,25 @@ impl JsonClient {
         self
     }
 
+    /// Makes a failed attempt count as a timeout sooner. For tests.
+    pub fn with_patience(mut self, patience: Duration) -> JsonClient {
+        self.patience = patience;
+        self
+    }
+
     /// Posts `body` as JSON and returns the parsed JSON reply.
     ///
     /// Retries on 408, 409, 429, 5xx and transport errors, honouring a
-    /// `retry-after` header given in seconds.
+    /// `retry-after` header given in seconds. A request that could not be
+    /// carried through after a long wait is not sent again: it ran into
+    /// its time limit, and the next would only do the same.
+    ///
+    /// Where the thread holds a watch (see [`super::interrupt`]), the
+    /// request is given up as soon as the watch says the task is to stop.
     pub fn post(&self, url: &str, headers: &[(String, String)], body: &Value) -> Result<Value, LlmError> {
+        let bytes = serde_json::to_vec(body)
+            .map_err(|e| LlmError::Protocol(format!("the request could not be written as JSON: {e}")))?;
+        let bytes = Arc::new(bytes);
         let mut delay = self.backoff;
         let mut attempt = 1;
         loop {
@@ -127,42 +149,128 @@ impl JsonClient {
             for (name, value) in headers {
                 request = request.set(name, value);
             }
-            let (error, retry_after) = match request.send_json(body) {
-                Ok(response) => {
-                    return response
-                        .into_json::<Value>()
-                        .map_err(|e| LlmError::Protocol(format!("reply was not JSON: {e}")));
-                }
-                Err(ureq::Error::Status(status, response)) => {
-                    let retry_after = response
-                        .header("retry-after")
-                        .and_then(|value| value.trim().parse::<u64>().ok())
-                        .map(Duration::from_secs);
-                    let mut text = response.into_string().unwrap_or_default();
-                    if text.len() > MAX_ERROR_BODY {
-                        let mut cut = MAX_ERROR_BODY;
-                        while !text.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        text.truncate(cut);
-                        text.push('…');
-                    }
-                    let retryable = matches!(status, 408 | 409 | 429) || status >= 500;
-                    let error = LlmError::Http { status, body: text };
+            let began = Instant::now();
+            let (error, retry_after) = match attempt_or_give_up(request, bytes.clone())? {
+                Attempt::Reply(reply) => return Ok(reply),
+                Attempt::Failed { error, retryable, retry_after } => {
                     if !retryable {
                         return Err(error);
                     }
                     (error, retry_after)
                 }
-                Err(ureq::Error::Transport(transport)) => (LlmError::Transport(transport.to_string()), None),
             };
-            if attempt >= MAX_ATTEMPTS {
+            let timed_out = matches!(error, LlmError::Transport(_)) && began.elapsed() >= self.patience;
+            if attempt >= MAX_ATTEMPTS || timed_out {
                 return Err(error);
             }
-            std::thread::sleep(retry_after.unwrap_or(delay).min(MAX_BACKOFF));
+            pause(retry_after.unwrap_or(delay).min(MAX_BACKOFF))?;
             delay = delay.saturating_mul(2);
             attempt += 1;
         }
+    }
+}
+
+/// How one attempt at a request ended.
+enum Attempt {
+    Reply(Value),
+    Failed { error: LlmError, retryable: bool, retry_after: Option<Duration> },
+}
+
+/// Sends one request and reads the whole reply. Everything it needs is its
+/// own, so it can run on a thread that is left behind.
+fn attempt(request: ureq::Request, body: &[u8]) -> Attempt {
+    match request.send_bytes(body) {
+        Ok(response) => match response.into_json::<Value>() {
+            Ok(reply) => Attempt::Reply(reply),
+            Err(e) => Attempt::Failed {
+                error: LlmError::Protocol(format!("reply was not JSON: {e}")),
+                retryable: false,
+                retry_after: None,
+            },
+        },
+        Err(ureq::Error::Status(status, response)) => {
+            let retry_after = response
+                .header("retry-after")
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            let mut text = response.into_string().unwrap_or_default();
+            if text.len() > MAX_ERROR_BODY {
+                let mut cut = MAX_ERROR_BODY;
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+                text.push('…');
+            }
+            Attempt::Failed {
+                error: LlmError::Http { status, body: text },
+                retryable: matches!(status, 408 | 409 | 429) || status >= 500,
+                retry_after,
+            }
+        }
+        Err(ureq::Error::Transport(transport)) => Attempt::Failed {
+            error: LlmError::Transport(transport.to_string()),
+            retryable: true,
+            retry_after: None,
+        },
+    }
+}
+
+/// How often a waiting request asks whether the task is to stop.
+const WATCH_EVERY: Duration = Duration::from_millis(100);
+
+/// One attempt, given up on if the task is told to stop meanwhile.
+///
+/// Without a watch on this thread the request is simply sent. With one, it
+/// is sent from a thread of its own, and this one waits and keeps asking.
+/// A request that is given up on is not cut off: nothing here can do that.
+/// Its thread is left to end by itself, at the latest when the request's
+/// time limit is reached, and what it brings back then is dropped.
+fn attempt_or_give_up(request: ureq::Request, body: Arc<Vec<u8>>) -> Result<Attempt, LlmError> {
+    if !interrupt::watching() {
+        return Ok(attempt(request, &body));
+    }
+    if interrupt::wanted() {
+        return Err(LlmError::Interrupted);
+    }
+    let (done, result) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("clawdive-request".into())
+        .spawn(move || {
+            let _ = done.send(attempt(request, &body));
+        })
+        .map_err(|e| LlmError::Transport(format!("could not start the request: {e}")))?;
+    loop {
+        match result.recv_timeout(WATCH_EVERY) {
+            Ok(ended) => return Ok(ended),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if interrupt::wanted() {
+                    return Err(LlmError::Interrupted);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(LlmError::Transport("the request ended without a result".into()));
+            }
+        }
+    }
+}
+
+/// Waits between two attempts, and not at all once the task is to stop.
+fn pause(wait: Duration) -> Result<(), LlmError> {
+    if !interrupt::watching() {
+        std::thread::sleep(wait);
+        return Ok(());
+    }
+    let until = Instant::now() + wait;
+    loop {
+        if interrupt::wanted() {
+            return Err(LlmError::Interrupted);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(WATCH_EVERY));
     }
 }
 

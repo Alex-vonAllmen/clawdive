@@ -238,6 +238,11 @@ impl Desktop for MockDesktop {
         self.stop.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {
+        let stop = self.stop.clone();
+        Some(Box::new(move || stop.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+
     fn capture(&mut self) -> Result<RawCapture> {
         self.events.push(Event::Capture);
         if let Some(picture) = &self.picture {

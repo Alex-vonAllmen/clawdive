@@ -5,6 +5,7 @@
 
 pub mod anthropic;
 pub mod http;
+pub mod interrupt;
 pub mod openai;
 pub mod pricing;
 
@@ -129,6 +130,8 @@ pub enum LlmError {
     Refused(String),
     /// No credentials were available.
     Auth(String),
+    /// The task was told to stop while the request waited for the model.
+    Interrupted,
 }
 
 impl fmt::Display for LlmError {
@@ -139,6 +142,7 @@ impl fmt::Display for LlmError {
             LlmError::Protocol(message) => write!(f, "unexpected reply from the model server: {message}"),
             LlmError::Refused(message) => write!(f, "the model declined the request: {message}"),
             LlmError::Auth(message) => write!(f, "{message}"),
+            LlmError::Interrupted => write!(f, "stopped while waiting for the model"),
         }
     }
 }

@@ -618,6 +618,19 @@ impl Desktop for RemoteDesktop {
         host.drain();
         host.stop_requested || host.closed
     }
+
+    fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {
+        // The host's `stop` waits in the inbox until somebody looks, and
+        // while the model is waited for nobody else does.
+        let host = self.host.clone();
+        Some(Box::new(move || {
+            // Asked from under a request, where the connection is not in
+            // use. Were it ever, the question waits for the next moment.
+            let Ok(mut host) = host.try_borrow_mut() else { return false };
+            host.drain();
+            host.stop_requested || host.closed
+        }))
+    }
 }
 
 /// A user who is reached through the host.

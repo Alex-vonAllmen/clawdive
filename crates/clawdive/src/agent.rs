@@ -2113,10 +2113,31 @@ impl<'a> Agent<'a> {
         if let Some(outcome) = self.open_record(task, false) {
             return outcome;
         }
-        let outcome = self.run_steps(task);
+        let outcome = self.stoppable(|agent| agent.run_steps(task));
         self.timings.total = started.elapsed();
         self.close_record(&outcome);
         outcome
+    }
+
+    /// Runs a task so that a stop reaches it while it waits for a model.
+    ///
+    /// For as long as `task` runs, this thread holds the desktop's stop
+    /// watch, and every request made on it, the main model's and those of
+    /// the checks beside it, is given up on the moment a stop comes in.
+    /// What the task makes of a request that was given up on differs from
+    /// place to place; whatever it makes of it, a task that was told to
+    /// stop ends as stopped, not as failed.
+    fn stoppable(&mut self, task: impl FnOnce(&mut Self) -> Outcome) -> Outcome {
+        let watching = crate::llm::interrupt::hold(self.desktop.stop_watch());
+        let outcome = task(self);
+        let told_to_stop = crate::llm::interrupt::fired();
+        drop(watching);
+        match outcome {
+            Outcome::Failed { steps, .. } if told_to_stop => {
+                Outcome::Stopped { reason: "stopped by the user".into(), steps }
+            }
+            other => other,
+        }
     }
 
     /// Shows and records what one model call used.
@@ -2181,7 +2202,7 @@ impl<'a> Agent<'a> {
             return outcome;
         }
         self.assigned = task.credentials.clone();
-        let outcome = self.run_stretches(task);
+        let outcome = self.stoppable(|agent| agent.run_stretches(task));
         self.confirm_override = None;
         self.assigned.clear();
         self.timings.total = started.elapsed();

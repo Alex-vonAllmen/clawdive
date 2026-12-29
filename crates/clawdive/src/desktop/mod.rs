@@ -337,6 +337,15 @@ pub trait Desktop {
     fn stop_requested(&mut self) -> bool {
         false
     }
+
+    /// The same question as [`Desktop::stop_requested`], in a form that can
+    /// be put while this desktop is not at hand: by a request that waits
+    /// for the model, several calls below the task. `None` where a stop
+    /// cannot come in while the task waits, as in a terminal, where the
+    /// way to stop is to end the program.
+    fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {
+        None
+    }
 }
 
 /// Downscales a capture to the configured limits and encodes it as JPEG.

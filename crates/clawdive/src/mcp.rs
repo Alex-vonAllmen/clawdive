@@ -282,6 +282,13 @@ impl Desktop for Cancellable {
     fn stop_requested(&mut self) -> bool {
         self.cancel.load(Ordering::SeqCst) || self.inner.stop_requested()
     }
+
+    fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {
+        // The caller's stop, and whatever the desktop underneath hears.
+        let cancel = self.cancel.clone();
+        let mut inner = self.inner.stop_watch();
+        Some(Box::new(move || cancel.load(Ordering::SeqCst) || inner.as_mut().is_some_and(|ask| ask())))
+    }
 }
 
 /// The interface under the approval layer: prompts go to a system dialog or
@@ -902,8 +909,8 @@ fn tools(agent_may_approve: bool) -> Value {
         {
             "name": "stop_task",
             "title": "Stop a task",
-            "description": "Stop the running task. It stops before its next action; an action already under \
-                way is not undone.",
+            "description": "Stop the running task. It stops before its next action, and at once if it is \
+                waiting for its model; an action already under way is not undone.",
             "inputSchema": {"type": "object", "properties": {"task_id": task_id}},
             "outputSchema": output,
             "annotations": {
