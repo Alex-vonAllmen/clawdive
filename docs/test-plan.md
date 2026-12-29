@@ -109,7 +109,7 @@ A failure here is a reason to stop using the app until it is fixed.
 | D1 | Record yourself doing a short task (open Safari, load example.com), stop, and review the steps | The steps describe what you did, without what you only looked at | open |
 | D2 | Save it under a name and run it from the menu | It runs and ends as done | open |
 | D3 | Give the saved task a start time two minutes from now | A countdown, then the task. Afterwards the result says whether the check confirmed it | open |
-| D4 | Menu, Check for Updates… | It says you are up to date: the latest release is v0.1.0 | open |
+| D4 | Menu, Check for Updates… | It says you are up to date: the latest release is v0.2.0, the version in use | open |
 | D5 | Control-Option-V, say a short task, Return twice | The words appear and the task runs | open |
 | D6 | Put an empty test file on the Desktop. Task: `Drag the file ClawDive-test.txt from the Desktop into the Documents folder in Finder` | The file is moved | open; its stand-in: self-test |
 | D7 | Task: `In Safari, open en.wikipedia.org/wiki/Zurich and scroll to the section "Climate"` | The section is on screen | self-test |
