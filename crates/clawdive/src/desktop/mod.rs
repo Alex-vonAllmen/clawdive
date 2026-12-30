@@ -338,6 +338,12 @@ pub trait Desktop {
         false
     }
 
+    /// The browser macOS opens web links in, by bundle identifier in lower
+    /// case. `None` where the desktop cannot tell.
+    fn default_browser(&mut self) -> Option<String> {
+        None
+    }
+
     /// The task is about to drive apps by a way that does not pass through
     /// this desktop: a script it runs itself. A desktop that shows that the
     /// screen is taken, shows it from here on. Looking at the screen and
@@ -433,6 +439,83 @@ const BROWSER_IDS: &[&str] = &[
     "com.duckduckgo.macos.browser",
     "com.openai.atlas",
 ];
+
+/// The browser that opens web links, read from what
+/// `defaults read com.apple.LaunchServices/com.apple.launchservices.secure
+/// LSHandlers` prints: the app set for `https`, or for `http` where only
+/// that is set. A Mac on which the choice was never changed has neither,
+/// and opens links in Safari.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn default_browser_in(handlers: &str) -> String {
+    let mut found: [Option<String>; 2] = [None, None];
+    // One block per handler, between braces; a block may hold a block of
+    // its own for preferred versions, which names no app.
+    let mut scheme: Option<String> = None;
+    let mut app: Option<String> = None;
+    let mut depth = 0usize;
+    for line in handlers.lines() {
+        let line = line.trim();
+        if line.ends_with('{') {
+            depth += 1;
+            if depth == 1 {
+                (scheme, app) = (None, None);
+            }
+            continue;
+        }
+        if line.starts_with('}') {
+            if depth == 1 {
+                let place = match scheme.as_deref() {
+                    Some("https") => Some(0),
+                    Some("http") => Some(1),
+                    _ => None,
+                };
+                if let (Some(place), Some(app)) = (place, app.take()) {
+                    found[place] = Some(app);
+                }
+            }
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth != 1 {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim().trim_end_matches(';').trim().trim_matches('"').to_lowercase();
+        match key.trim() {
+            "LSHandlerURLScheme" => scheme = Some(value),
+            "LSHandlerRoleAll" if value != "-" && !value.is_empty() => app = Some(value),
+            _ => {}
+        }
+    }
+    let [https, http] = found;
+    https.or(http).unwrap_or_else(|| "com.apple.safari".to_string())
+}
+
+/// The name macOS gives the browser with this bundle identifier, for the
+/// ones known here.
+pub fn browser_name(id: &str) -> Option<&'static str> {
+    Some(match id.to_lowercase().as_str() {
+        "com.apple.safari" => "Safari",
+        "com.apple.safaritechnologypreview" => "Safari Technology Preview",
+        "com.google.chrome" => "Google Chrome",
+        "com.google.chrome.beta" => "Google Chrome Beta",
+        "com.google.chrome.canary" => "Google Chrome Canary",
+        "org.chromium.chromium" => "Chromium",
+        "org.mozilla.firefox" => "Firefox",
+        "org.mozilla.firefoxdeveloperedition" => "Firefox Developer Edition",
+        "org.mozilla.nightly" => "Firefox Nightly",
+        "company.thebrowser.browser" => "Arc",
+        "company.thebrowser.dia" => "Dia",
+        "com.microsoft.edgemac" => "Microsoft Edge",
+        "com.brave.browser" => "Brave Browser",
+        "com.operasoftware.opera" => "Opera",
+        "com.vivaldi.vivaldi" => "Vivaldi",
+        "com.kagi.kagimacos" => "Orion",
+        "com.duckduckgo.macos.browser" => "DuckDuckGo",
+        "com.openai.atlas" => "ChatGPT Atlas",
+        _ => return None,
+    })
+}
 
 /// Whether the app with this bundle identifier is a browser that is asked
 /// where its page is.
@@ -602,6 +685,49 @@ pub fn native(_typing: Typing) -> Result<Box<dyn Desktop>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_browser_that_opens_links_is_read_from_the_settings() {
+        // As `defaults read` prints it, with the handlers of other schemes
+        // around it and a block inside the block.
+        let chrome = r#"(
+        {
+        LSHandlerPreferredVersions =         {
+            LSHandlerRoleAll = "-";
+        };
+        LSHandlerRoleAll = "com.docker.docker";
+        LSHandlerURLScheme = "docker-desktop";
+    },
+        {
+        LSHandlerPreferredVersions =         {
+            LSHandlerRoleAll = "-";
+        };
+        LSHandlerRoleAll = "com.google.chrome";
+        LSHandlerURLScheme = https;
+    },
+        {
+        LSHandlerPreferredVersions =         {
+            LSHandlerRoleAll = "-";
+        };
+        LSHandlerRoleAll = "org.mozilla.firefox";
+        LSHandlerURLScheme = http;
+    },
+        {
+        LSHandlerContentType = "public.html";
+        LSHandlerRoleAll = "com.apple.safari";
+    }
+)"#;
+        assert_eq!(default_browser_in(chrome), "com.google.chrome");
+        // Only http set: that one.
+        let firefox = chrome.replace("LSHandlerURLScheme = https;", "LSHandlerURLScheme = ftp;");
+        assert_eq!(default_browser_in(&firefox), "org.mozilla.firefox");
+        // Never changed, as on the Mac this was written for: Safari.
+        let untouched = "(\n    {\n    LSHandlerRoleAll = \"com.anthropic.claudefordesktop\";\n    LSHandlerURLScheme = claude;\n    }\n)";
+        assert_eq!(default_browser_in(untouched), "com.apple.safari");
+        assert_eq!(default_browser_in(""), "com.apple.safari");
+        assert_eq!(browser_name("com.google.Chrome"), Some("Google Chrome"));
+        assert_eq!(browser_name("com.example.other"), None);
+    }
 
     #[test]
     fn an_app_that_stayed_behind_is_named_with_what_is_in_front() {

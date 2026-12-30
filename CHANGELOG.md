@@ -2,7 +2,19 @@
 
 ## Not yet released
 
-Nothing since 0.2.0.
+From three long tasks on a real Mac on 30 December 2026, none of which got to its end.
+
+**A task can follow up on the one before it.** A task you start is told how your last three tasks were worded and how they ended, and what the most recent one did, step by step, so that "the previous task" or "carry on" means something. Only your own tasks of the last 12 hours that the same model took part in, never to a task another agent starts. `earlier_tasks` under `[agent]`, 0 for none. See [docs/task-record.md](docs/task-record.md).
+
+**One browser, the same every time.** A task is told which browser to use: the one in front, else one you listed for everything (the one that opens links, if it is among them), else the one this Mac opens links in. The model had picked for itself, differently from task to task. See [docs/sites-and-apps.md](docs/sites-and-apps.md).
+
+**A prompt for a click says what the click lands on.** Whatever the click is asked about for, the button or link under it is named where macOS tells it. A prompt that read only `click at (304, 871)` was the Save button of a form, and was declined by mistake.
+
+**Pasted lines are text.** Text of several lines is no longer asked about for its line breaks where it is pasted into an app that takes them as text: a query in an editor, a separator in a document. It is still asked about in a terminal and in an editor that has one, where each line is run, where the text is typed key by key, and where nothing says which app is in front.
+
+**The app switcher is not worked with keys.** cmd+tab sent by a program left the switcher standing over the screen. It is refused, and the model told to bring an app forward by name.
+
+**What was asked for, got the way it was asked.** The model is told not to hand in something made another way when the way the task names is not where it looked: a task that was to export five rules wrote five files of its own from other data, and called it done.
 
 ## 0.2.0
 

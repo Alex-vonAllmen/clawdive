@@ -274,6 +274,9 @@ pub struct AgentConfig {
     /// Have a task the model calls done checked by one more model call
     /// that sees only the task, the steps and the last screen.
     pub completion_check: CompletionCheck,
+    /// How many of the user's own earlier tasks a new one is told about,
+    /// so that it can follow up on them. 0 for none.
+    pub earlier_tasks: u32,
 }
 
 /// Which tasks get a second look when the model calls them done.
@@ -306,6 +309,7 @@ impl Default for AgentConfig {
             stale_check: true,
             outline: true,
             completion_check: CompletionCheck::Unwatched,
+            earlier_tasks: 3,
         }
     }
 }
@@ -1070,6 +1074,9 @@ impl Config {
         if self.screen.settle_max_ms > 60_000 || self.screen.settle_min_ms > self.screen.settle_max_ms {
             bail!("screen.settle_max_ms must be at most 60000 and not below screen.settle_min_ms");
         }
+        if self.agent.earlier_tasks > 10 {
+            bail!("agent.earlier_tasks must be at most 10");
+        }
         if self.agent.max_steps == 0 {
             bail!("agent.max_steps must be at least 1");
         }
@@ -1362,6 +1369,13 @@ outline = true
 # "unwatched": tasks another agent starts, and scheduled ones. "always":
 # every task. "off": none. It costs one model call per task.
 completion_check = "unwatched"
+# A task you start is told about the tasks you gave before it, so that
+# "the previous task" or "carry on" means something: how each of the last
+# few was worded and how it ended, and what the most recent one did, step by
+# step. Only your own tasks of the last 12 hours that ran with the same
+# model are told, never to a task another agent starts, and only what that
+# model was sent or wrote before. 0 tells nothing.
+earlier_tasks = 3
 # "paste" enters text through the clipboard: exact, fast and untouched by
 # autocorrect, but it replaces the clipboard for a moment (plain text is put
 # back; a copied image or file is lost). "keys" types key by key instead.

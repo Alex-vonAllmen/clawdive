@@ -121,6 +121,8 @@ pub struct MockDesktop {
     since_action: usize,
     /// Set to make the desktop report that the user asked for a stop.
     pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The browser this desktop says opens web links, by bundle identifier.
+    pub default_browser: Option<String>,
     /// The generated screenshots, built once per size and content.
     cached: Vec<(Size, Option<Block>, Vec<u8>)>,
 }
@@ -181,6 +183,7 @@ impl MockDesktop {
             // The first screenshot of a run is of a screen at rest.
             since_action: usize::MAX,
             stop: std::sync::Arc::default(),
+            default_browser: None,
             cached: Vec::new(),
         }
     }
@@ -242,6 +245,10 @@ impl Desktop for MockDesktop {
 
     fn in_use(&mut self) {
         self.events.push(Event::InUse);
+    }
+
+    fn default_browser(&mut self) -> Option<String> {
+        self.default_browser.clone()
     }
 
     fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {

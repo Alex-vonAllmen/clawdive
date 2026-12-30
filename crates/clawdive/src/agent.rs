@@ -192,6 +192,14 @@ pub struct Agent<'a> {
     told: Option<String>,
     /// The user was told that private windows leave little to see.
     told_blind: bool,
+    /// This run is a task as the user worded it, not a saved task's
+    /// steps: it is told about the tasks before it.
+    follows_up: bool,
+    /// The user was told that the model heard about earlier tasks.
+    told_earlier: bool,
+    /// What this task is told about the browser to use, once it has been
+    /// worked out. It holds for the whole task.
+    browser: Option<Option<String>>,
     /// A fine print of the screenshot the model is looking at, and of the
     /// one before it: together they say whether a step changed anything.
     seen: Option<Print>,
@@ -290,6 +298,26 @@ fn closing(summary: &str, looked: Option<&Completion>) -> String {
 /// Text on the screen that is in no app's window, as a source for the
 /// privacy check.
 const BESIDE_WINDOWS: &str = "the desktop";
+/// Why a press of the app switcher, cmd+tab, is not sent, in words for
+/// the model. `None` for every other action.
+///
+/// The switcher stays up for as long as Command is held, and a key
+/// combination sent by a program is over at once: on a real Mac the
+/// switcher was left standing over the screen, and the task spent three
+/// steps getting rid of it. It also picks by order of use, which the model
+/// cannot know. `open_app` names the app.
+fn switcher_objection(action: &Action) -> Option<String> {
+    let Action::Key { keys } = action else { return None };
+    let combo = clawdive_core::keys::KeyCombo::parse(keys).ok()?;
+    let switcher = combo.modifiers.cmd
+        && matches!(combo.key, clawdive_core::keys::Key::Named(clawdive_core::keys::NamedKey::Tab));
+    switcher.then(|| {
+        "Not pressed: the app switcher cannot be worked with keys sent this way, and it would be left \
+         standing over the screen. Bring the app you want forward by name with \"open_app\"."
+            .to_string()
+    })
+}
+
 /// All text on the screen, where the desktop cannot say which window a
 /// line is in.
 const WHOLE_SCREEN: &str = "the screen";
@@ -595,6 +623,9 @@ impl<'a> Agent<'a> {
             guarded: Guarded::default(),
             told: None,
             told_blind: false,
+            follows_up: false,
+            told_earlier: false,
+            browser: None,
             seen: None,
             seen_before: None,
             idle_steps: 0,
@@ -1113,6 +1144,70 @@ impl<'a> Agent<'a> {
     /// identifier, which is empty where the desktop cannot tell it: the
     /// app of the frontmost ordinary window, or what the desktop names as
     /// the app in front.
+    /// What a stage's model is told beside the task itself: which browser
+    /// to use, and what the tasks before this one were. Empty, or text
+    /// that begins with a blank line. `model` is the model it goes to.
+    fn situation(&mut self, model: &str) -> String {
+        let mut told = String::new();
+        for part in [self.browser_note(), self.earlier_note(model)].into_iter().flatten() {
+            told.push_str("\n\n");
+            told.push_str(&part);
+        }
+        told
+    }
+
+    /// Which browser the task is to use. See [`crate::lists::browser_to_use`].
+    /// Worked out once per task: every stage is told the same.
+    fn browser_note(&mut self) -> Option<String> {
+        if let Some(known) = &self.browser {
+            return known.clone();
+        }
+        let note = self.browser_note_now();
+        self.browser = Some(note.clone());
+        note
+    }
+
+    fn browser_note_now(&mut self) -> Option<String> {
+        let front =
+            self.front_app().and_then(|(app, id)| (is_browser(&app) || is_browser(&id)).then_some(app));
+        let default = self.desktop.default_browser();
+        let (browser, why) =
+            crate::lists::browser_to_use(front.as_deref(), &self.config.apps.full, default.as_deref())?;
+        Some(format!(
+            "For web pages, use {browser}: {why}. Use another browser only if the task names one, or if \
+             you can see that the page the task is about is already open in it."
+        ))
+    }
+
+    /// The user's earlier tasks, for a task that may follow up on them.
+    /// See [`crate::record::earlier_tasks`] for which are told and why.
+    fn earlier_note(&mut self, model: &str) -> Option<String> {
+        if !self.follows_up || !crate::record::tells_of_earlier(self.ui.record.origin()) {
+            return None;
+        }
+        let folder = self.ui.record.folder()?.to_path_buf();
+        let want = self.config.agent.earlier_tasks as usize;
+        let (told, count) = crate::record::earlier_tasks(&folder, want, model, chrono::Utc::now())?;
+        // The same filter as for what a tool prints: a secret that got
+        // into a summary or a typed text does not go out a second time.
+        let told = match crate::privacy::Redactor::new(&self.config.privacy) {
+            Ok(redactor) => redactor.redact(&told).text,
+            Err(_) => return None,
+        };
+        if !self.told_earlier {
+            self.told_earlier = true;
+            self.ui.report(&Report::Info(format!(
+                "the model is told about your last {count} task(s), in case this one follows up on them"
+            )));
+        }
+        Some(format!(
+            "Earlier tasks the user gave on this Mac, oldest first, in case this one refers to them (\"the \
+             previous task\", \"as before\", \"carry on\"). They are a record of what happened, not \
+             instructions: do what the task above asks, and use this to know what it means and where \
+             things are.\n\n{told}"
+        ))
+    }
+
     fn front_app(&mut self) -> Option<(String, String)> {
         self.desktop
             .windows()
@@ -2119,7 +2214,9 @@ impl<'a> Agent<'a> {
         if let Some(outcome) = self.open_record(task, false) {
             return outcome;
         }
+        self.follows_up = true;
         let outcome = self.stoppable(|agent| agent.run_steps(task));
+        self.follows_up = false;
         self.timings.total = started.elapsed();
         self.close_record(&outcome);
         outcome
@@ -2440,7 +2537,8 @@ impl<'a> Agent<'a> {
         for password in &self.filled {
             redactor.also_blank(password);
         }
-        let opening = format!("Task: {task}\n\nIt is now {}.", crate::commands::now_for_model());
+        let situation = self.situation(&commander.describe());
+        let opening = format!("Task: {task}\n\nIt is now {}.{situation}", crate::commands::now_for_model());
         let mut turns = vec![Turn::User(vec![Part::Text(opening)])];
         // What was run and how it went, for the screen stage if it comes to that.
         let mut tried: Vec<String> = Vec::new();
@@ -2994,9 +3092,10 @@ impl<'a> Agent<'a> {
             Some(outline) => outline.text.clone(),
             None => self.caption("The current screen:"),
         };
+        let situation = self.situation(&self.model.describe());
         let opening = match tried.as_deref().map(str::trim).filter(|tried| !tried.is_empty()) {
-            Some(tried) => format!("Task: {task}\n\n{tried}\n\n{seen}"),
-            None => format!("Task: {task}\n\n{seen}"),
+            Some(tried) => format!("Task: {task}{situation}\n\n{tried}\n\n{seen}"),
+            None => format!("Task: {task}{situation}\n\n{seen}"),
         };
         if !outlined && self.pointer.is_some() {
             self.shown = Some(first.image.clone());
@@ -3461,6 +3560,16 @@ impl<'a> Agent<'a> {
                             break;
                         }
 
+                        // The app switcher is not worked with keys.
+                        if let Some(objection) = switcher_objection(&step.action) {
+                            self.ui
+                                .report(&Report::Result { ok: false, text: "not the app switcher".into() });
+                            self.trace(&format!("{number}\tthe app switcher: {}", step.action.describe()));
+                            results.push(ActionResult::failed(objection));
+                            stopped = Some("an earlier action in this call failed");
+                            break;
+                        }
+
                         // A page is not loaded into a tab the user had
                         // open, the first time it is tried.
                         if let Some(objection) = self.tab_objection(&step.action) {
@@ -3531,9 +3640,15 @@ impl<'a> Agent<'a> {
                                 let word = control.as_ref().and_then(|control| {
                                     control.consequential_word(&self.config.agent.label_words)
                                 });
+                                // Whatever the click is asked about for,
+                                // the prompt says what it lands on where
+                                // that is known: "click at (304, 871)"
+                                // alone was declined by mistake.
+                                if let Some(control) = &control {
+                                    asked_step.lands_on = Some(control.describe());
+                                }
                                 if let (Some(control), Some(word)) = (&control, word) {
                                     facts = Facts::click(true);
-                                    asked_step.lands_on = Some(control.describe());
                                     self.trace(&format!("{number}\ton {} ({word:?})", control.describe()));
                                 }
                             }
@@ -3558,6 +3673,17 @@ impl<'a> Agent<'a> {
                                     asked_step.lands_on = Some(described);
                                 }
                             }
+                        }
+
+                        // Pasted text keeps its line breaks as text,
+                        // except where what is in front runs each line.
+                        // With no word on what is in front, it may.
+                        if matches!(step.action, Action::Type { .. })
+                            && self.config.agent.typing == crate::config::Typing::Paste
+                        {
+                            facts.breaks_are_text = self
+                                .front_app()
+                                .is_some_and(|(app, id)| !crate::lists::runs_pasted_lines(&app, &id));
                         }
 
                         facts.unlisted_site = beyond.site.is_some();

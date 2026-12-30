@@ -68,6 +68,100 @@ pub fn is_browser(app: &str) -> bool {
     BROWSERS.contains(&apps::plain(app).as_str())
 }
 
+/// Apps in which pasted text is run line by line: terminals, and editors
+/// that have one built in. By name or bundle identifier, as
+/// [`clawdive_core::apps::plain`] gives them.
+const RUNS_PASTED_LINES: &[&str] = &[
+    "terminal",
+    "com.apple.terminal",
+    "iterm",
+    "iterm2",
+    "com.googlecode.iterm2",
+    "warp",
+    "dev.warp.warp-stable",
+    "kitty",
+    "net.kovidgoyal.kitty",
+    "alacritty",
+    "org.alacritty",
+    "wezterm",
+    "com.github.wez.wezterm",
+    "ghostty",
+    "com.mitchellh.ghostty",
+    "hyper",
+    "co.zeit.hyper",
+    "tabby",
+    "org.tabby",
+    "rio",
+    "com.raphaelamorim.rio",
+    "code",
+    "visual studio code",
+    "com.microsoft.vscode",
+    "cursor",
+    "zed",
+    "dev.zed.zed",
+    "windsurf",
+    "console",
+    "script editor",
+    "com.apple.scripteditor2",
+];
+
+/// Whether a line break in text pasted into this app may run something:
+/// the app is a terminal or has one, or it is an editor from JetBrains,
+/// which all have one. `app` is its name and `id` its bundle identifier,
+/// either of which may be empty.
+pub fn runs_pasted_lines(app: &str, id: &str) -> bool {
+    let known = |text: &str| RUNS_PASTED_LINES.contains(&apps::plain(text).as_str());
+    known(app) || known(id) || id.to_lowercase().starts_with("com.jetbrains.")
+}
+
+/// Which browser a task is to use, and why, where nothing in the task
+/// says. In this order:
+///
+/// 1. the browser in front, which the task is most likely about;
+/// 2. a browser the user put on their list of apps for everything: the
+///    one this Mac opens links in if it is among them, or else the first
+///    of them;
+/// 3. the browser this Mac opens links in.
+///
+/// `front` is the app in front if it is a browser, `listed` the entries of
+/// the list of apps for everything, names or identifiers, and `default`
+/// the identifier of the browser that opens links. `None` where none of
+/// the three is known: the model then picks as it did before.
+///
+/// Without this the model picked for itself and differently from task to
+/// task: Chrome for two tasks and Safari for a third on the same Mac, with
+/// the page it needed open and signed in to in only one of them.
+pub fn browser_to_use(
+    front: Option<&str>,
+    listed: &[String],
+    default: Option<&str>,
+) -> Option<(String, &'static str)> {
+    if let Some(front) = front {
+        return Some((front.to_string(), "it is the app in front"));
+    }
+    // An entry as the user would say it: a name stays, an identifier of a
+    // known browser becomes its name.
+    let shown = |entry: &str| crate::desktop::browser_name(entry).map_or(entry, |name| name).to_string();
+    let same = |entry: &str, id: &str| {
+        let entry = apps::plain(entry);
+        entry == apps::plain(id)
+            || crate::desktop::browser_name(id).is_some_and(|name| entry == apps::plain(name))
+    };
+    let listed: Vec<&String> = listed.iter().filter(|entry| is_browser(entry)).collect();
+    if let Some(default) = default {
+        if let Some(entry) = listed.iter().find(|entry| same(entry, default)) {
+            return Some((
+                shown(entry),
+                "your list of apps allows it for everything, and it is the browser this Mac opens links in",
+            ));
+        }
+    }
+    if let Some(entry) = listed.first() {
+        return Some((shown(entry), "your list of apps allows it for everything"));
+    }
+    default.map(|default| (shown(default), "it is the browser this Mac opens links in"))
+}
+
 use clawdive_core::sites::within;
 
 /// The lists and this task's answers.
@@ -387,6 +481,59 @@ pub fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_browser_a_task_uses_is_the_same_from_task_to_task() {
+        let listed = |entries: &[&str]| entries.iter().map(|entry| entry.to_string()).collect::<Vec<_>>();
+        let chosen = |front: Option<&str>, entries: &[&str], default: Option<&str>| {
+            browser_to_use(front, &listed(entries), default)
+        };
+        // The browser in front is the one the task is about.
+        let (browser, why) = chosen(Some("Arc"), &["Safari"], Some("com.google.chrome")).unwrap();
+        assert_eq!((browser.as_str(), why), ("Arc", "it is the app in front"));
+        // A browser the user listed for everything comes before the one
+        // that opens links, and a listed app that is no browser is passed
+        // over.
+        let (browser, why) = chosen(None, &["Notes", "Safari"], Some("com.google.chrome")).unwrap();
+        assert_eq!((browser.as_str(), why), ("Safari", "your list of apps allows it for everything"));
+        // Of several listed, the one that opens links, however it is listed.
+        for entries in [["Safari", "Google Chrome"], ["Safari", "com.google.Chrome"]] {
+            let (browser, why) = chosen(None, &entries, Some("com.google.chrome")).unwrap();
+            assert_eq!(browser, "Google Chrome", "{entries:?}");
+            assert!(why.contains("allows it for everything") && why.contains("opens links"), "{why}");
+        }
+        // The Mac this was written for: both listed, links open in Safari.
+        assert_eq!(
+            chosen(None, &["Safari", "com.google.Chrome"], Some("com.apple.safari")).unwrap().0,
+            "Safari"
+        );
+        // Nothing listed: the browser that opens links, by its name.
+        let (browser, why) = chosen(None, &[], Some("org.mozilla.firefox")).unwrap();
+        assert_eq!((browser.as_str(), why), ("Firefox", "it is the browser this Mac opens links in"));
+        // A browser not known by name is given as it is.
+        assert_eq!(chosen(None, &[], Some("com.example.browser")).unwrap().0, "com.example.browser");
+        // Nothing known: nothing is said, and the model picks as before.
+        assert_eq!(chosen(None, &["Notes"], None), None);
+    }
+
+    #[test]
+    fn a_terminal_runs_what_is_pasted_and_a_document_does_not() {
+        for (app, id) in [
+            ("Terminal", "com.apple.Terminal"),
+            ("iTerm2", ""),
+            ("", "com.googlecode.iterm2"),
+            ("Code", "com.microsoft.VSCode"),
+            ("PyCharm", "com.jetbrains.pycharm"),
+            ("Ghostty", ""),
+        ] {
+            assert!(runs_pasted_lines(app, id), "{app} {id}");
+        }
+        for (app, id) in
+            [("TextEdit", "com.apple.TextEdit"), ("Google Chrome", "com.google.Chrome"), ("Notes", "")]
+        {
+            assert!(!runs_pasted_lines(app, id), "{app} {id}");
+        }
+    }
 
     fn place(address: &str) -> Place {
         sites::place(address).expect("an address")

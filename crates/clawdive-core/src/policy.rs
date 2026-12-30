@@ -146,6 +146,11 @@ pub struct Facts {
     /// For filling in a credential: the user assigned this credential to
     /// the saved task that is running.
     pub credential_assigned: bool,
+    /// For typed text: it is put in by pasting, into an app that takes a
+    /// pasted line break as part of the text. A line break inside the text
+    /// then presses nothing; only one at its very end is a press of
+    /// Return, as for a single line.
+    pub breaks_are_text: bool,
 }
 
 impl Facts {
@@ -295,7 +300,7 @@ fn classify_by_action(step: &Step, facts: Facts) -> Risk {
             // An unparseable combination never executes; nothing to gate.
             Err(_) => Risk::Routine,
         },
-        Action::Type { text } => key_risk(classify_text(text), pressed),
+        Action::Type { text } => key_risk(classify_text(text, facts.breaks_are_text), pressed),
         _ => Risk::Routine,
     }
 }
@@ -325,16 +330,22 @@ fn classify_combo(combo: &KeyCombo) -> Risk {
 /// Allow. In a chat field the text is sent, which is the cost of this; a
 /// press of Return was never held back there either.
 ///
-/// A line break inside the text still asks: typed into a chat, each line
-/// would be sent as a message of its own.
+/// A line break inside the text still asks where each one is a press of
+/// Return: typed key by key into a chat, each line would be sent as a
+/// message of its own, and pasted into a terminal, each line is run.
+/// Where the text is pasted into an app that takes a line break as text
+/// (`breaks_are_text`), several lines are one piece of text like a single
+/// line, and are asked about no more than that is: a query in an editor,
+/// a paragraph in a document. Asking there was noise of the same kind.
 fn is_one_line_and_return(text: &str) -> bool {
     let line =
         text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).or_else(|| text.strip_suffix('\r'));
     line.is_some_and(|line| !line.contains('\n') && !line.contains('\r'))
 }
 
-fn classify_text(text: &str) -> Risk {
-    if (text.contains('\n') || text.contains('\r')) && !is_one_line_and_return(text) {
+fn classify_text(text: &str, breaks_are_text: bool) -> Risk {
+    let breaks_inside = (text.contains('\n') || text.contains('\r')) && !is_one_line_and_return(text);
+    if breaks_inside && !breaks_are_text {
         return Risk::Consequential(Reason::LineBreak);
     }
     let lower = text.to_lowercase();
@@ -535,6 +546,17 @@ mod tests {
         ] {
             assert_eq!(risk(confirmed), Risk::Routine, "{confirmed:?}");
         }
+        // Pasted where a line break is text, several lines are no more
+        // than one: a query in an editor, a separator in a document. What
+        // reads like a shell command is asked about all the same.
+        let pasted = |text: &str| {
+            classify_in(&step(typed(text), false), Facts { breaks_are_text: true, ..Facts::default() })
+        };
+        for lines in ["sum by (scope) (\n  count_over_time({app=\"web\"} [5m])\n) > 0", "\n---\n", "a\nb\n"] {
+            assert_eq!(pasted(lines), Risk::Routine, "{lines:?}");
+            assert_eq!(risk(lines), Risk::Consequential(Reason::LineBreak), "{lines:?}");
+        }
+        assert_eq!(pasted("cd /tmp\nsudo rm -rf x\n"), Risk::Consequential(Reason::ShellCommand));
         // A line break inside the text still asks.
         for several in [
             "https://example.com\nand more",

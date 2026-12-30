@@ -62,6 +62,7 @@ A desktop agent has to look at your screen to work on it, and what it looks at g
 | An approval prompt on your phone | The action and the reason; with `detail = "minimal"` only the kind of action | The ntfy server, then your phone | |
 | A task another agent started | The state, the latest action in words, and the summary | That agent | Screenshots, always |
 | A credential you stored | Its name and what it is for | The model | The password, always |
+| A task that follows on your earlier ones | How each of your last few tasks was worded and how it ended, and what the most recent one did, step by step | The model of the new task, if it also took part in those | Tasks another agent started, tasks older than 12 hours, tasks done with another model. Secrets. Nothing is told to a task another agent starts |
 | Checking a finished task nobody watched | What the model that did the work was sent: the task, its steps, and the last screenshot or outline | That same model, or a checker you name | Whatever was kept back from the working model. A checker elsewhere is not used for a task whose model runs on the Mac |
 
 Where the model named in a row runs on the Mac, that row sends nothing off the machine. And with a guard model set up, the first three rows are read on the Mac before they are sent; see [A model on your Mac reads the rest](#a-model-on-your-mac-reads-the-rest).
@@ -381,6 +382,7 @@ The log and the task records are readable by your account only. Screenshots are 
 | `audit_log` | `[approval]` | Where the approval log is kept; `"off"` for none | `~/Library/Logs/ClawDive` |
 | `updates` | `[app]` | Whether the app asks GitHub for a newer release by itself | `"off"` |
 | `screen_frame` | `[app]` | A glowing frame around the screen for as long as a task looks at it or acts on it. Drawn by the app, and for `clawdive run` and `clawdive mcp` in a terminal where `clawdive` is the engine inside ClawDive.app | `true` |
+| `earlier_tasks` | `[agent]` | How many of your own earlier tasks a new one is told about, so that it can follow up on them; 0 for none | `3` |
 | `enabled`, `detail` | `[record]` | Whether a record of each task is kept, and whether it holds what models were told and answered or only that they were | `true`, `"actions"` |
 | `in_app` | `[mcp]` | Have the Mac app serve other agents itself while it runs. Off by default. |
 | `allow_lan`, `agent_may_approve` | `[mcp]` | Whether other machines reach the MCP server, and whether a calling agent may answer prompts | `false` |

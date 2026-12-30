@@ -145,6 +145,7 @@ fn check_token(action: Action) {
         unlisted_site: kani::any(),
         unlisted_app: kani::any(),
         credential_assigned: kani::any(),
+        breaks_are_text: kani::any(),
     };
     let off_list = facts.unlisted_site || facts.unlisted_app;
     let on_control = matches!(action, Action::Click { .. }) && facts.on_consequential_control;

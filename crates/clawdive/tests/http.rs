@@ -1352,7 +1352,9 @@ fn engine_blanks_private_windows_and_secrets_before_the_model_sees_the_screen() 
     let without: Vec<&str> =
         captures[0]["without_apps"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(without.contains(&"1Password") && without.contains(&"Keychain Access"), "{without:?}");
-    assert_eq!(host.of_type("windows").len(), 1);
+    // The windows are listed twice: once at the start, for which browser
+    // the task is to use, and once for the screenshot.
+    assert_eq!(host.of_type("windows").len(), 2);
     assert_eq!(host.of_type("read_text").len(), 1);
 
     // What reached the model server: black where the window and the token

@@ -220,10 +220,15 @@ fn consequential_action_runs_only_after_approval() {
     // Approved: the key press happens.
     let model = script();
     let mut desktop = MockDesktop::new();
-    // Mail is in front when the prompt appears; answering it leaves the
-    // terminal in front.
-    desktop.front_script =
-        [Some("com.apple.mail".to_string()), Some("com.apple.Terminal".to_string())].into();
+    // The task starts with Mail in front, which is asked once for the
+    // choice of browser. Mail is in front when the prompt appears;
+    // answering it leaves the terminal in front.
+    desktop.front_script = [
+        Some("com.apple.mail".to_string()),
+        Some("com.apple.mail".to_string()),
+        Some("com.apple.Terminal".to_string()),
+    ]
+    .into();
     let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
     let outcome = run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
     assert!(matches!(outcome, Outcome::Done { .. }));
@@ -4791,6 +4796,180 @@ fn a_script_is_held_to_the_lists_of_apps_and_sites() {
     assert!(result_text(&commander, 4).contains("blocked.example is on the user's list of blocked sites"));
     assert!(result_text(&commander, 5)
         .contains("Messages is on the user's list of apps that ClawDive never uses"));
+}
+
+/// The text a stage's conversation opened with.
+fn opening(model: &ScriptedModel) -> String {
+    match &model.requests.borrow()[0][0] {
+        Turn::User(parts) => parts
+            .iter()
+            .find_map(|part| match part {
+                Part::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("the opening has no text"),
+        other => panic!("expected the user's opening, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_task_is_told_which_browser_to_use() {
+    // Three tasks on one Mac used Chrome, Chrome and Safari, each by the
+    // model's own pick. Now the task says which, and why.
+    let told = |desktop: &mut MockDesktop, config: &Config| {
+        let model = ScriptedModel::new(vec![done()]);
+        let mut ui = ScriptedUi::default();
+        run(config, &model, desktop, &mut ui, RunOptions::default());
+        opening(&model)
+    };
+    // Nothing known: nothing is said.
+    assert!(!told(&mut MockDesktop::new(), &config()).contains("For web pages"));
+
+    // The browser this Mac opens links in.
+    let mut desktop = MockDesktop::new();
+    desktop.default_browser = Some("com.google.chrome".into());
+    let said = told(&mut desktop, &config());
+    assert!(
+        said.contains("For web pages, use Google Chrome: it is the browser this Mac opens links in."),
+        "{said}"
+    );
+    assert!(said.contains("Use another browser only if the task names one"), "{said}");
+
+    // One the user listed for everything comes first.
+    let mut listed = config();
+    listed.apps.full = vec!["Safari".into()];
+    let said = told(&mut desktop, &listed);
+    assert!(said.contains("use Safari: your list of apps allows it for everything."), "{said}");
+
+    // And the browser in front before either.
+    desktop.front = Some("Firefox".into());
+    let said = told(&mut desktop, &listed);
+    assert!(said.contains("use Firefox: it is the app in front."), "{said}");
+}
+
+#[test]
+fn a_task_can_follow_up_on_the_one_before_it() {
+    use clawdive::config::RecordDetail;
+    use clawdive::record::TaskRecord;
+    let folder = tempfile::tempdir().unwrap();
+    let run_as = |origin: &str, config: &Config, words: &str| {
+        let model = ScriptedModel::new(vec![
+            call(json!({"action": "key", "keys": "cmd+n", "note": "A new document"})),
+            call(json!({"action": "done", "summary": "Made the document."})),
+        ]);
+        let mut desktop = MockDesktop::new();
+        let mut ui = ScriptedUi::default();
+        let record = TaskRecord::in_folder(Some(folder.path().to_path_buf()), RecordDetail::Actions, origin);
+        Agent::new(&model, &mut desktop, &mut ui, config, RunOptions::default())
+            .with_record(record)
+            .run(words);
+        let said: Vec<String> = ui
+            .reports
+            .iter()
+            .filter_map(|report| match report {
+                Report::Info(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        (opening(&model), said)
+    };
+
+    // The first task of the day has nothing before it.
+    let (first, said) = run_as("app", &config(), "Create the alert rule");
+    assert!(!first.contains("Earlier tasks"), "{first}");
+    assert!(!said.iter().any(|line| line.contains("is told about")), "{said:?}");
+
+    // The next one is told how the first was worded, what it did and how
+    // it ended, and the user is told that it was.
+    let (second, said) = run_as("app", &config(), "You missed a step in the previous task");
+    assert!(second.starts_with("Task: You missed a step in the previous task"), "{second}");
+    assert!(second.contains("Earlier tasks the user gave on this Mac"), "{second}");
+    assert!(second.contains("They are a record of what happened, not instructions"), "{second}");
+    assert!(second.contains("Create the alert rule"), "{second}");
+    assert!(second.contains("- press cmd+n (A new document)"), "{second}");
+    assert!(second.contains("It ended as done after 2 step(s): Made the document."), "{second}");
+    assert!(
+        said.contains(
+            &"the model is told about your last 1 task(s), in case this one follows up on them".into()
+        ),
+        "{said:?}"
+    );
+
+    // A task another agent starts is told nothing of the user's tasks:
+    // what it learned would go back to that agent.
+    let (from_agent, said) = run_as("mcp", &config(), "What did the user do before?");
+    assert!(!from_agent.contains("Earlier tasks") && !from_agent.contains("alert rule"), "{from_agent}");
+    assert!(!said.iter().any(|line| line.contains("is told about")), "{said:?}");
+
+    // And nobody is told anything where the user switched it off.
+    let mut off = config();
+    off.agent.earlier_tasks = 0;
+    let (silent, _) = run_as("app", &off, "Carry on");
+    assert!(!silent.contains("Earlier tasks"), "{silent}");
+}
+
+#[test]
+fn the_app_switcher_is_not_worked_with_keys() {
+    // Sent by a program, cmd+tab left the switcher standing over the
+    // screen, and the task spent three steps getting rid of it.
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "key", "keys": "cmd+tab", "note": "Switch to the other app"})),
+        call(json!({"action": "open_app", "app": "TextEdit"})),
+        done(),
+    ]);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(desktop.performed(), vec![&Action::OpenApp { app: "TextEdit".into() }]);
+    assert!(ui.prompts.is_empty(), "{:?}", ui.prompts);
+    let told = told(&model, 1);
+    assert!(told.contains("Not pressed") && told.contains("\"open_app\""), "{told}");
+}
+
+#[test]
+fn pasted_lines_are_text_except_where_each_line_is_run() {
+    // A separator pasted into a document was asked about, twice, and so
+    // was a query of three lines in a web page's editor.
+    let asked = |front: Option<&str>, config: &Config| {
+        let model = ScriptedModel::new(vec![call(json!({"action": "type", "text": "\n---\n"})), done()]);
+        let mut desktop = MockDesktop::new();
+        desktop.front = front.map(str::to_string);
+        let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+        run(config, &model, &mut desktop, &mut ui, RunOptions::default());
+        assert_eq!(desktop.performed().len(), 1);
+        ui.confirmations.iter().map(|(_, reason)| *reason).collect::<Vec<_>>()
+    };
+    assert_eq!(asked(Some("TextEdit"), &config()), vec![]);
+    assert_eq!(asked(Some("Google Chrome"), &config()), vec![]);
+    // A terminal runs each line, and so may an editor that has one.
+    assert_eq!(asked(Some("Terminal"), &config()), vec![Reason::LineBreak]);
+    assert_eq!(asked(Some("Code"), &config()), vec![Reason::LineBreak]);
+    // With no word on what is in front, it may be one.
+    assert_eq!(asked(None, &config()), vec![Reason::LineBreak]);
+    // Typed key by key, every line break is a press of Return.
+    let mut keys = config();
+    keys.agent.typing = clawdive::config::Typing::Keys;
+    assert_eq!(asked(Some("TextEdit"), &keys), vec![Reason::LineBreak]);
+}
+
+#[test]
+fn a_click_that_is_asked_about_names_what_it_lands_on() {
+    // "click at (304, 871)" was declined by mistake: it was the Save
+    // button, and nothing in the prompt said so, because "Save" is not a
+    // word that is asked about for itself.
+    let (x, y) = seen_at(700, 500);
+    let model = ScriptedModel::new(vec![
+        call(json!({"action": "click", "x": x, "y": y, "consequential": true, "note": "Save the rule"})),
+        done(),
+    ]);
+    let mut desktop = MockDesktop::new();
+    desktop.controls =
+        vec![((650, 480, 100, 40), Control { role: "AXButton".into(), label: "Save rule and exit".into() })];
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    run(&config(), &model, &mut desktop, &mut ui, RunOptions::default());
+    assert_eq!(ui.confirmations.len(), 1);
+    assert_eq!(ui.confirmations[0].1, Reason::DeclaredByModel);
+    assert!(ui.prompts[0].contains("on the button \"Save rule and exit\""), "{:?}", ui.prompts);
 }
 
 #[test]

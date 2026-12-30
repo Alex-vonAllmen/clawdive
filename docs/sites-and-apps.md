@@ -118,6 +118,14 @@ An app under `never` is not used at all: not opened, not clicked into, not typed
 
 A yes to typing in a `read` app holds for the rest of the task. A no also holds: the same use is then refused without a further question, while looking around stays allowed.
 
+**Which browser a task uses.** Unless the task names one, the task is told which, and every task on the same Mac is told the same:
+
+1. the browser in front when the task starts, which the task is most likely about;
+2. a browser you listed under `full`: the one this Mac opens links in if it is among them, or else the first of them;
+3. the browser this Mac opens links in, as set in System Settings.
+
+The model may still use another where it can see that the page the task is about is already open there. Before 30 December 2026 the model picked for itself, and three tasks in a row on one Mac used Chrome, Chrome and Safari.
+
 In a browser you listed under `full`, a site that is on neither list of sites is used without a question: "everything" in a browser includes going to pages. A site under `block` is still refused there, and `fetch` and `download`, which use no browser, still ask about a new site.
 
 An app on none of the lists is asked about once, as a whole. A yes covers everything in it for the rest of the task, and Always Allow puts it on the list for everything; a no keeps the agent out of it for the task. Looking and changing are told apart only for an app you listed under `read`.

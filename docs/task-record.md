@@ -111,6 +111,30 @@ AgentTrace has logging failures never block execution. For a record meant to hol
 
 A task you start yourself at the Mac runs without its record by default, and tells you so: you are there to see what it does.
 
+## A task can follow up on the one before it
+
+A task you start is told about the tasks you gave before it, from this record. "You missed a step in the previous task" or "carry on" then means something, and a follow-up starts from where the last one was: the same browser, the page it found, the folder it wrote to.
+
+What it is told:
+
+- For each of your last three tasks: how you worded it, and how it ended, with the model's own summary.
+- For the most recent one also what it did, step by step: each action with the model's note, what failed, and what you said no to. Sixty steps at most.
+
+What it is not told, and who is not told:
+
+- **Only your own tasks.** A task you typed or spoke at the Mac or ran in a terminal. Never one another agent started.
+- **Only to your own tasks.** A task another agent starts is told nothing of yours: what it learned would go back to that agent in its result.
+- **Only tasks the same model took part in.** What a task did with a model on this Mac is not handed to a model elsewhere because a later task uses one. So everything told was already sent to that model, or written by it.
+- **Only the last 12 hours,** and only tasks that ended. Yesterday's task is not "the previous task".
+- **Not for a saved task,** whose steps are its own.
+- Text that looks like a secret is blanked, as in what a tool prints.
+
+It is told as a record of what happened, not as instructions: the model is to do what the new task asks. The app and the terminal say when a task was told about earlier ones. Nothing more is kept for this than the record already holds at its default detail.
+
+`earlier_tasks` under `[agent]` is how many tasks are told, 3 unless you change it and 10 at most. `earlier_tasks = 0` tells nothing.
+
+Not run on a real Mac yet. It was built after a follow-up task on 30 December 2026 began by asking where the alerts were, opened another browser than the task before it had used, and ran out of steps finding its way back.
+
 ## Where it is, and how it grows
 
 One file per task in `~/Library/Logs/ClawDive/record`, named by start time and id, plus `index.jsonl`. `CLAWDIVE_RECORD` names another folder, or `off`.

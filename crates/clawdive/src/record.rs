@@ -247,6 +247,16 @@ impl TaskRecord {
         self.broken.as_deref()
     }
 
+    /// The folder the record is kept in, if one is kept.
+    pub fn folder(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// How the task was started: `terminal`, `app`, `mcp`.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
     /// Starts the task's file, lists the task in the index, and writes the
     /// first event with `body`. An error means that there is no record.
     pub fn begin(&mut self, body: Value) -> Result<()> {
@@ -828,6 +838,143 @@ pub fn task_words(dir: &Path, task: &Listed) -> String {
         .unwrap_or_default()
 }
 
+/// A field of an event that is text, or nothing.
+fn text_of(value: &Value, key: &str) -> String {
+    value.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+fn is_set(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn count_of(value: &Value, key: &str) -> u64 {
+    value.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// How far back a task may lie to be told to the one that follows it.
+pub const EARLIER_WITHIN_HOURS: i64 = 12;
+/// Most of the last task's steps that are told.
+const EARLIER_STEPS: usize = 60;
+/// Most of one step, and of how a task ended, that is told.
+const EARLIER_STEP_CHARS: usize = 220;
+const EARLIER_END_CHARS: usize = 1500;
+
+/// Whose earlier tasks a task is told about. A task the user starts, at
+/// the Mac or in a terminal, is told about the user's own. A task another
+/// agent starts is told about none: what it learned of them would go back
+/// to that agent in its result.
+pub fn tells_of_earlier(origin: &str) -> bool {
+    matches!(origin, "app" | "terminal")
+}
+
+/// What a task is told of the tasks before it, so that "the previous
+/// task" means something: for each of the last `want`, how it was worded
+/// and how it ended, and for the most recent one also what it did, step
+/// by step. `None` if there is nothing to tell.
+///
+/// Only tasks are told that the user started themselves, that ended, that
+/// began within the last [`EARLIER_WITHIN_HOURS`] hours before `now`, and
+/// that `model` took part in, as the main model or the one that decides
+/// on command-line tools: what a task did with a model on this Mac is not
+/// handed to a model elsewhere because a later task uses one. Everything
+/// told was already sent to that model or written by it. It comes from
+/// the record as it is kept by default; nothing more is kept for this.
+///
+/// Returns the text and how many tasks it tells of.
+pub fn earlier_tasks(
+    dir: &Path,
+    want: usize,
+    model: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(String, usize)> {
+    if want == 0 {
+        return None;
+    }
+    let since = now - chrono::Duration::hours(EARLIER_WITHIN_HOURS);
+    let mut told: Vec<String> = Vec::new();
+    let listed = tasks(dir).ok()?;
+    for task in listed.iter().rev() {
+        if told.len() >= want {
+            break;
+        }
+        if !tells_of_earlier(&task.origin) || task.outcome.is_none() {
+            continue;
+        }
+        let Ok(at) = chrono::DateTime::parse_from_rfc3339(&task.at) else { continue };
+        let at = at.with_timezone(&chrono::Utc);
+        if at < since || at > now {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(dir.join(&task.file)) else { continue };
+        let events: Vec<Value> = text.lines().filter_map(entry).collect();
+        let Some(first) = events.first().map(|event| &event["body"]) else { continue };
+        let took_part = ["main", "commander"].iter().any(|role| text_of(&first["models"], role) == model);
+        if !took_part || is_set(first, "dry_run") {
+            continue;
+        }
+        let ended = events.iter().rev().find(|event| text_of(event, "event") == "task_finished");
+        let Some(ended) = ended.map(|event| &event["body"]) else { continue };
+        let minutes = (now - at).num_minutes();
+        let ago = match minutes {
+            0 => "just now".to_string(),
+            1..=89 => format!("{minutes} min ago"),
+            _ => format!("{} h ago", (minutes + 30) / 60),
+        };
+        let mut lines = vec![
+            format!("Task ({ago}): {}", cut(text_of(first, "task").trim(), EARLIER_END_CHARS)),
+            format!(
+                "It ended as {} after {} step(s){}",
+                text_of(ended, "outcome"),
+                count_of(ended, "steps"),
+                match cut(text_of(ended, "text").trim(), EARLIER_END_CHARS) {
+                    text if text.is_empty() => ".".to_string(),
+                    text => format!(": {text}"),
+                }
+            ),
+        ];
+        // What the most recent one did. Model calls, screenshots and the
+        // like say nothing a later task can use.
+        if told.is_empty() {
+            let mut steps: Vec<String> = Vec::new();
+            for event in &events {
+                let body = &event["body"];
+                // What an action led to stands under it, set in.
+                let (lead, said) = match text_of(event, "event").as_str() {
+                    "action" => {
+                        let note = text_of(body, "note");
+                        let note = if note.is_empty() { String::new() } else { format!(" ({note})") };
+                        ("- ", format!("{}{note}", text_of(body, "action")))
+                    }
+                    "result" if !is_set(body, "ok") => {
+                        ("  ", format!("did not work: {}", text_of(body, "text")))
+                    }
+                    "skipped" => ("  ", format!("not run: {}", text_of(body, "action"))),
+                    "approval" if !is_set(body, "allowed") => ("  ", "the user said no to it".to_string()),
+                    "question" => ("  ", format!("it asked the user: {}", text_of(body, "question"))),
+                    _ => continue,
+                };
+                steps.push(format!("{lead}{}", cut(&said, EARLIER_STEP_CHARS)));
+            }
+            if !steps.is_empty() {
+                let left_out = steps.len().saturating_sub(EARLIER_STEPS);
+                lines.push("What it did:".to_string());
+                if left_out > 0 {
+                    lines.push(format!("  ({left_out} earlier steps left out)"));
+                }
+                lines.extend(steps.into_iter().skip(left_out));
+            }
+        }
+        told.push(lines.join("\n"));
+    }
+    if told.is_empty() {
+        return None;
+    }
+    // Oldest first, so that the last one read is the previous task.
+    told.reverse();
+    let count = told.len();
+    Some((told.join("\n\n"), count))
+}
+
 /// The index's head as `keychain` has it, if it has one.
 pub fn anchor_in(keychain: &Keychain) -> Option<Head> {
     Head::parse(&keychain.get(ANCHOR_NAME).ok()??)
@@ -839,6 +986,103 @@ mod tests {
 
     fn record(dir: &Path, detail: RecordDetail) -> TaskRecord {
         TaskRecord::in_folder(Some(dir.to_path_buf()), detail, "terminal")
+    }
+
+    /// Writes a finished task as the agent does: how it was worded, what
+    /// it did, how it ended.
+    fn finished_task(dir: &Path, origin: &str, model: &str, words: &str, ending: (&str, &str)) {
+        let mut record = TaskRecord::in_folder(Some(dir.to_path_buf()), RecordDetail::Actions, origin);
+        record
+            .begin(json!({"task": words, "dry_run": false, "models": {"main": model, "commander": "small"}}))
+            .unwrap();
+        record.step();
+        record.note(Surface::Cognitive, "model_call", "info", json!({"model": model, "ms": 12}));
+        record.note(
+            Surface::Operational,
+            "action",
+            "info",
+            json!({"action": "open app \"Google Chrome\"", "note": "Open the browser", "step": 1}),
+        );
+        record.note(Surface::Operational, "result", "info", json!({"ok": true, "text": "Done."}));
+        record.note(
+            Surface::Operational,
+            "action",
+            "info",
+            json!({"action": "click at (304, 871)", "step": 2}),
+        );
+        record.note(Surface::Operational, "approval", "info", json!({"allowed": false, "action": "click"}));
+        record.note(
+            Surface::Operational,
+            "result",
+            "warn",
+            json!({"ok": false, "text": "declined by the user"}),
+        );
+        record.finish(ending.0, json!({"outcome": ending.0, "steps": 2, "text": ending.1}));
+    }
+
+    #[test]
+    fn a_task_is_told_about_the_users_tasks_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let soon = || chrono::Utc::now() + chrono::Duration::seconds(5);
+        // Nothing recorded, nothing told.
+        assert_eq!(earlier_tasks(dir.path(), 3, "big", soon()), None);
+
+        finished_task(
+            dir.path(),
+            "app",
+            "big",
+            "Create the alert rule",
+            ("not_achieved", "Not saved: declined."),
+        );
+        finished_task(dir.path(), "mcp", "big", "An agent's task", ("done", "Done for the agent."));
+        finished_task(dir.path(), "terminal", "other", "With another model", ("done", "Done elsewhere."));
+        finished_task(dir.path(), "app", "big", "Export the five rules", ("done", "Wrote five files."));
+        // One that is still running, as the task that asks is.
+        let mut running = record(dir.path(), RecordDetail::Actions);
+        running.begin(json!({"task": "the one that asks", "models": {"main": "big"}})).unwrap();
+
+        let (told, count) = earlier_tasks(dir.path(), 3, "big", soon()).unwrap();
+        assert_eq!(count, 2, "{told}");
+        // Oldest first, each with how it was worded and how it ended.
+        let first = told.find("Create the alert rule").unwrap();
+        let second = told.find("Export the five rules").unwrap();
+        assert!(first < second, "{told}");
+        assert!(told.contains("It ended as not_achieved after 2 step(s): Not saved: declined."), "{told}");
+        assert!(told.contains("It ended as done after 2 step(s): Wrote five files."), "{told}");
+        // Only the most recent one with what it did, and of that what a
+        // later task can use: the actions, what failed, what was refused.
+        assert_eq!(told.matches("What it did:").count(), 1, "{told}");
+        let did = &told[told.find("What it did:").unwrap()..];
+        assert!(did.contains("- open app \"Google Chrome\" (Open the browser)"), "{told}");
+        assert!(
+            did.contains(
+                "- click at (304, 871)\n  the user said no to it\n  did not work: declined by the user"
+            ),
+            "{told}"
+        );
+        assert!(!told.contains("answered in"), "{told}");
+        // Not another agent's task, not one of another model, not the one
+        // that is running.
+        for kept_back in ["An agent's task", "With another model", "the one that asks"] {
+            assert!(!told.contains(kept_back), "{told}");
+        }
+
+        // The model that decides on commands took part in those tasks too.
+        assert_eq!(earlier_tasks(dir.path(), 3, "small", soon()).unwrap().1, 3);
+        // A model that took part in none is told of none.
+        assert_eq!(earlier_tasks(dir.path(), 3, "new", soon()), None);
+        // As many as asked for, the latest ones; none when none are wanted.
+        let (one, count) = earlier_tasks(dir.path(), 1, "big", soon()).unwrap();
+        assert!(
+            count == 1 && one.contains("Export the five rules") && !one.contains("Create the alert"),
+            "{one}"
+        );
+        assert_eq!(earlier_tasks(dir.path(), 0, "big", soon()), None);
+        // Yesterday's tasks are not what "the previous task" means.
+        let tomorrow = chrono::Utc::now() + chrono::Duration::hours(EARLIER_WITHIN_HOURS + 1);
+        assert_eq!(earlier_tasks(dir.path(), 3, "big", tomorrow), None);
+        // Only a task the user starts is told about earlier ones.
+        assert!(tells_of_earlier("app") && tells_of_earlier("terminal") && !tells_of_earlier("mcp"));
     }
 
     /// Runs a small task into the record.

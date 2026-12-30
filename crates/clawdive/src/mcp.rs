@@ -287,6 +287,10 @@ impl Desktop for Cancellable {
         self.inner.in_use();
     }
 
+    fn default_browser(&mut self) -> Option<String> {
+        self.inner.default_browser()
+    }
+
     fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {
         // The caller's stop, and whatever the desktop underneath hears.
         let cancel = self.cancel.clone();

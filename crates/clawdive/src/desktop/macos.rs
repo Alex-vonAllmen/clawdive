@@ -1017,6 +1017,19 @@ fn layout_map() -> HashMap<char, (u16, bool)> {
     map
 }
 
+/// The browser macOS opens web links in, by bundle identifier. Read from
+/// the user's own settings; nothing is asked of any app.
+pub fn default_browser() -> Option<String> {
+    let output = Command::new("/usr/bin/defaults")
+        .args(["read", "com.apple.LaunchServices/com.apple.launchservices.secure", "LSHandlers"])
+        .output()
+        .ok()?;
+    // No such setting at all: nothing was ever changed, and links open in
+    // Safari.
+    let handlers = if output.status.success() { String::from_utf8_lossy(&output.stdout) } else { "".into() };
+    Some(super::default_browser_in(&handlers))
+}
+
 /// The Mac this process runs on.
 pub struct MacDesktop {
     layout: HashMap<char, (u16, bool)>,
@@ -1463,6 +1476,10 @@ impl Desktop for MacDesktop {
 
     fn in_use(&mut self) {
         self.frame.working();
+    }
+
+    fn default_browser(&mut self) -> Option<String> {
+        default_browser()
     }
 
     fn windows(&mut self) -> Option<Vec<Window>> {

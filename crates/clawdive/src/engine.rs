@@ -619,6 +619,19 @@ impl Desktop for RemoteDesktop {
         host.stop_requested || host.closed
     }
 
+    fn default_browser(&mut self) -> Option<String> {
+        // The engine runs on the same Mac as its host, and this is in the
+        // user's settings, not something only the app can see.
+        #[cfg(target_os = "macos")]
+        {
+            crate::desktop::macos::default_browser()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {
         // The host's `stop` waits in the inbox until somebody looks, and
         // while the model is waited for nobody else does.
