@@ -460,6 +460,11 @@ impl Desktop for RemoteDesktop {
         self.keep_out = apps.to_vec();
     }
 
+    fn private_left_out(&mut self) -> bool {
+        // The app takes its screenshots without them.
+        true
+    }
+
     fn password_field_focused(&mut self) -> Option<bool> {
         let mut host = self.host.borrow_mut();
         host.drain();

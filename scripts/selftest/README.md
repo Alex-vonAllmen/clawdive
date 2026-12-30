@@ -74,6 +74,8 @@ Every task is a real run with your models. For scale: a mail task of seven steps
 
 The runner asks the engine how much of the screen is blanked for the windows of apps you keep private (`clawdive doctor --blanked`). If that is most of it, nothing is started: the model would be shown black rectangles, and the tests would come out unverified. Quit or hide the app it names and start again, or pass `--anyway`.
 
+It also says how a private app's window is kept out of the pictures. With the `clawdive` that comes inside the app, its windows are left out of the screenshot, and one that lies behind your other windows costs nothing. With an engine that cannot do that, such a window is blacked out whole, also where another window lies over it.
+
 ## Trying another model
 
 The run uses the models in your config. To see how another one does on the same five tasks, name it for the run; your config file is not changed.

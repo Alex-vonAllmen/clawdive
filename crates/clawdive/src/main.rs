@@ -2506,14 +2506,19 @@ fn command_blanked(settings: &Settings) -> Result<ExitCode> {
     let config = settings.resolve()?;
     let guard = clawdive::screenguard::ScreenGuard::new(&config.privacy)?;
     let mut desktop = open_desktop(config.agent.typing)?;
-    // Without a list of windows nothing can be said, and nothing is.
-    let now = match (guard.wants_windows(), desktop.windows()) {
-        (true, Some(windows)) => {
-            let screen = desktop.capture().context("looking at the screen for its size")?.screen;
-            guard.blanked(&windows, screen)
-        }
-        _ => clawdive::screenguard::Blanked { apps: Vec::new(), share: 0.0, mostly: false },
+    // As a task does it: the private apps are named, the picture is
+    // taken, and then the windows are listed. Without a list of windows
+    // nothing can be said, and nothing is.
+    desktop.keep_out(guard.private_apps());
+    let mut through_app = false;
+    let now = if guard.wants_windows() {
+        let screen = desktop.capture().context("looking at the screen")?.screen;
+        through_app = desktop.private_left_out();
+        desktop.windows().map(|windows| guard.blanked(&windows, screen))
+    } else {
+        None
     };
+    let now = now.unwrap_or(clawdive::screenguard::Blanked { apps: Vec::new(), share: 0.0, mostly: false });
     let (apps, share, mostly) = (now.apps, now.share, now.mostly);
     println!(
         "{}",
@@ -2521,6 +2526,9 @@ fn command_blanked(settings: &Settings) -> Result<ExitCode> {
             "apps": apps,
             "share": (share * 100.0).round() / 100.0,
             "mostly": mostly,
+            // How a private app's window is kept out of the picture: left
+            // out of it, or blacked out whole where it stands.
+            "private_windows": if through_app { "left_out" } else { "blacked_out" },
         })
     );
     if apps.is_empty() {
@@ -2531,6 +2539,19 @@ fn command_blanked(settings: &Settings) -> Result<ExitCode> {
             format_args!("{:.0}%", share * 100.0),
             apps.join(", "),
             if mostly { " Hide or quit it before a task that needs the screen." } else { "" }
+        );
+    }
+    if guard.wants_windows() {
+        eprintln!(
+            "{}",
+            if through_app {
+                "Screenshots are taken through the app, without the windows of private apps: what lies over \
+                 such a window is shown as it is."
+            } else {
+                "Screenshots are taken with screencapture: a private app's window is blacked out whole, also \
+                 where another window lies over it. The engine inside ClawDive.app, with Screen Recording \
+                 granted, leaves such windows out of the picture instead."
+            }
         );
     }
     Ok(ExitCode::SUCCESS)

@@ -6,6 +6,7 @@ pub mod lock;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod mock;
+pub mod shots;
 
 use crate::config::{ScreenConfig, Typing};
 use crate::llm::Image;
@@ -355,6 +356,15 @@ pub trait Desktop {
     /// screen is taken, shows it from here on. Looking at the screen and
     /// acting on it through the desktop need no such word.
     fn in_use(&mut self) {}
+
+    /// Whether the last screenshot was taken without the windows of the
+    /// apps given to [`Desktop::keep_out`], so that what lies over such a
+    /// window is shown as it is. Where it was not, such a window is
+    /// blacked out whole. For telling the user which it is; nothing is
+    /// decided by it.
+    fn private_left_out(&mut self) -> bool {
+        false
+    }
 
     /// The same question as [`Desktop::stop_requested`], in a form that can
     /// be put while this desktop is not at hand: by a request that waits

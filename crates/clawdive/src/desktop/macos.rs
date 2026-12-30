@@ -499,10 +499,13 @@ fn bundle_id_of_process(pid: i32) -> Option<String> {
 /// found for each process, empty where there is none, so that each is
 /// looked up once.
 ///
-/// No window is said to cover what is behind it: `screencapture` shows
-/// whatever is on the screen, and nothing here can vouch that a window in
-/// front of a private one is not see-through.
-fn window_list(ids: &mut HashMap<i32, String>) -> Option<Vec<Window>> {
+/// Without `vouch`, no window is said to cover what is behind it:
+/// `screencapture` shows whatever is on the screen, and nothing here can
+/// tell that a window in front of a private one is not see-through. With
+/// it, an ordinary window that is not see-through as a whole is said to,
+/// as the Mac app says of it: the caller knows that the private windows
+/// are not in the picture, so nothing of them can show through.
+fn window_list(ids: &mut HashMap<i32, String>, vouch: bool) -> Option<Vec<Window>> {
     let list = copy_window_info(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID,
@@ -531,9 +534,9 @@ fn window_list(ids: &mut HashMap<i32, String>) -> Option<Vec<Window>> {
                 value(kCGWindowOwnerPID),
             )
         };
+        let alpha = alpha.and_then(|alpha| alpha.downcast::<CFNumber>()).and_then(|alpha| alpha.to_f64());
         // A window that is fully transparent shows nothing.
-        if alpha.and_then(|alpha| alpha.downcast::<CFNumber>()).and_then(|alpha| alpha.to_f64()) == Some(0.0)
-        {
+        if alpha == Some(0.0) {
             continue;
         }
         let Some(app) = owner.and_then(|owner| owner.downcast::<CFString>()).map(|owner| owner.to_string())
@@ -565,7 +568,7 @@ fn window_list(ids: &mut HashMap<i32, String>) -> Option<Vec<Window>> {
             app,
             id,
             area: Area { x: left as i64, y: top as i64, w: (right - left) as u32, h: (bottom - top) as u32 },
-            covers: false,
+            covers: vouch && layer == Some(0) && alpha.is_some_and(|alpha| alpha >= 1.0),
             ordinary: layer == Some(0),
         });
     }
@@ -1043,6 +1046,14 @@ pub struct MacDesktop {
     _lock: Option<super::lock::DesktopLock>,
     /// The frame around the screen while a task has it.
     frame: super::frame::ScreenFrame,
+    /// Screenshots without the windows of private apps, where the app's
+    /// program is beside this engine to take them.
+    shots: super::shots::AppShots,
+    /// The apps whose windows are to be left out of screenshots.
+    keep_out: Vec<String>,
+    /// The apps whose windows were left out of the last screenshot. `None`
+    /// if it was `screencapture`'s, which leaves nothing out.
+    left_out: Option<Vec<String>>,
 }
 
 /// The locale for `pbcopy` and `pbpaste`. Without a UTF-8 locale they treat
@@ -1099,6 +1110,9 @@ impl MacDesktop {
             woken: HashSet::new(),
             _lock: None,
             frame: super::frame::ScreenFrame::off(),
+            shots: super::shots::AppShots::for_this_engine(),
+            keep_out: Vec::new(),
+            left_out: None,
         })
     }
 
@@ -1378,6 +1392,17 @@ impl Desktop for MacDesktop {
         // The app in front is asked to describe its windows as soon as it
         // is seen, so that it has done so by the time something is clicked.
         ax_wake(&mut self.woken);
+        // With apps to keep private, the app's program takes the picture
+        // without their windows, if it is beside this engine. If it cannot,
+        // `screencapture` does as before, and `left_out` says so to
+        // `windows`, which then vouches for no window.
+        self.left_out = None;
+        if !self.keep_out.is_empty() {
+            if let Some((bytes, screen)) = self.shots.take(&self.keep_out) {
+                self.left_out = Some(self.keep_out.clone());
+                return Ok(RawCapture { bytes, screen });
+            }
+        }
         let bounds = CGDisplay::main().bounds();
         let screen = Size { w: bounds.size.width.round() as u32, h: bounds.size.height.round() as u32 };
         let directory = tempfile::tempdir().context("creating a temporary directory")?;
@@ -1488,7 +1513,21 @@ impl Desktop for MacDesktop {
     }
 
     fn windows(&mut self) -> Option<Vec<Window>> {
-        window_list(&mut self.app_ids)
+        // A window in front is said to hide what is behind it only when
+        // the last screenshot left out the windows of exactly the apps
+        // that are private now. Then a private window is not in the
+        // picture at all, and a see-through window in front shows nothing
+        // of it.
+        let vouch = super::shots::vouches(self.left_out.as_deref(), &self.keep_out);
+        window_list(&mut self.app_ids, vouch)
+    }
+
+    fn keep_out(&mut self, apps: &[String]) {
+        self.keep_out = apps.to_vec();
+    }
+
+    fn private_left_out(&mut self) -> bool {
+        self.left_out.is_some()
     }
 
     fn app_id(&mut self, app: &str) -> Option<String> {
@@ -1548,7 +1587,7 @@ mod tests {
 
     #[test]
     fn the_window_server_gives_a_list_of_windows() {
-        let windows = window_list(&mut HashMap::new());
+        let windows = window_list(&mut HashMap::new(), false);
         assert!(windows.is_some(), "no window list");
         for window in windows.unwrap() {
             assert!(window.area.w > 0 && window.area.h > 0, "{window:?}");

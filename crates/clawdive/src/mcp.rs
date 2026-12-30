@@ -259,6 +259,10 @@ impl Desktop for Cancellable {
         self.inner.keep_out(apps);
     }
 
+    fn private_left_out(&mut self) -> bool {
+        self.inner.private_left_out()
+    }
+
     fn password_field_focused(&mut self) -> Option<bool> {
         self.inner.password_field_focused()
     }

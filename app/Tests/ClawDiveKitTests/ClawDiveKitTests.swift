@@ -1344,6 +1344,32 @@ final class InstalledAppsTests: XCTestCase {
     }
 }
 
+final class CaptureWireTests: XCTestCase {
+    func testAnEngineInATerminalAsksForAScreenshotByLine() {
+        XCTAssertEqual(CaptureWire.argument, "--capture")
+        XCTAssertEqual(CaptureWire.names(fromRequest: #"capture ["Passwords","1Password"]"#), ["Passwords", "1Password"])
+        XCTAssertEqual(CaptureWire.names(fromRequest: "capture []\n"), [])
+        XCTAssertEqual(CaptureWire.names(fromRequest: "capture"), [])
+        // A name with a quote and a line break in it, as the engine writes it.
+        XCTAssertEqual(
+            CaptureWire.names(fromRequest: #"capture ["Odd \"name\"\nwith a break"]"#), ["Odd \"name\"\nwith a break"])
+        // Anything else is no request: it gets no screenshot, least of all
+        // one that leaves out nothing.
+        for line in ["", "captured []", "capture Passwords", #"capture {"a":1}"#, "capture [1,2]", #"capture ["a""#, "frame"] {
+            XCTAssertNil(CaptureWire.names(fromRequest: line), line)
+        }
+    }
+
+    func testTheAnswerIsOneLineBeforeTheBytes() {
+        XCTAssertEqual(CaptureWire.header(screenWidth: 1512, screenHeight: 982, bytes: 4096), "ok 1512 982 4096")
+        XCTAssertEqual(CaptureWire.failure("no display\nto capture"), "error no display to capture")
+        XCTAssertEqual(CaptureWire.failure(""), "error unknown")
+        // The engine takes only "ready" as a yes.
+        XCTAssertEqual(CaptureWire.ready, "ready")
+        XCTAssertNotEqual(CaptureWire.unpermitted, CaptureWire.ready)
+    }
+}
+
 final class TakeoverSignalTests: XCTestCase {
     func testAnEngineInATerminalAsksForTheFrameByWord() {
         XCTAssertEqual(TakeoverSignal.use(named: "working"), .working)

@@ -1020,6 +1020,26 @@ def blind_start(code, answer):
     )
 
 
+def way_of_private_windows(code, answer):
+    """A line on how private apps' windows are kept out of the pictures,
+    from the same answer; None where the engine does not say."""
+    if code != 0:
+        return None
+    try:
+        told = json.loads(answer.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+    how = told.get("private_windows") if isinstance(told, dict) else None
+    if how == "left_out":
+        return "Private apps: their windows are left out of the screenshots."
+    if how == "blacked_out":
+        return (
+            "Private apps: their windows are blacked out whole in the screenshots, also where another "
+            "window lies over them. Hide such an app before the run."
+        )
+    return None
+
+
 def first_line_of(message):
     """What a prompt asks, on one line: its text up to the first empty line,
     which is where what a yes would do begins."""
@@ -1148,8 +1168,7 @@ def run_case(case, options, folder, environment):
         elif failed and run.blanked():
             findings.void = True
             findings.unsure(
-                "the windows of %s were blanked in the screenshots, as your privacy settings ask. An engine "
-                "in a terminal blanks such a window whole, also where another window lies over it, so the "
+                "the windows of %s were blanked in the screenshots, as your privacy settings ask, so the "
                 "model may have worked blind. Quit or hide %s and run it again" % (run.blanked(), run.blanked())
             )
     except Exception as error:  # noqa: BLE001 - every failure belongs in the report
@@ -1304,6 +1323,9 @@ def main(arguments=None, cases=None, environment=None):
         if objection:
             print(objection)
             return 2
+        way = way_of_private_windows(code, answer)
+        if way:
+            print(way)
     started = datetime.datetime.now(datetime.timezone.utc)
     out = os.path.join(options.out, started.strftime("%Y%m%dT%H%M%SZ"))
     os.makedirs(out, exist_ok=True)

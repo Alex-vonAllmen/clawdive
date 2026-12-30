@@ -242,6 +242,15 @@ def check_blind_start(engine, config, home, environment):
         if selftest.blind_start(code, answer) is not None:
             problems.append("the run would not start after %r" % ((code, answer),))
 
+    # How private windows are kept out is said in a line, where known.
+    left_out = selftest.way_of_private_windows(0, '{"apps":[],"mostly":false,"private_windows":"left_out"}')
+    blacked = selftest.way_of_private_windows(0, '{"apps":[],"mostly":false,"private_windows":"blacked_out"}')
+    if not left_out or "left out" not in left_out or not blacked or "blacked out whole" not in blacked:
+        problems.append("how private windows are kept out is not said: %r, %r" % (left_out, blacked))
+    for code, answer in [(0, '{"apps":[],"mostly":false}'), (1, covered), (0, "x"), (0, '{"private_windows":"?"}')]:
+        if selftest.way_of_private_windows(code, answer) is not None:
+            problems.append("something is said of private windows after %r" % ((code, answer),))
+
     # With an engine that says the screen is covered: nothing is run and
     # nothing is made; with --anyway the run goes ahead.
     stand_in = os.path.join(home, "covered-engine")

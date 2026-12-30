@@ -182,7 +182,7 @@ Name the apps whose windows no model should see. By default these are the passwo
 private_apps = ["1Password", "Passwords", "Signal", "com.apple.MobileSMS"]
 ```
 
-- **Their windows are not in the screenshot.** The Mac app leaves them out of the capture itself, so their pixels never exist in the image. From the terminal they are blacked out before the picture is sent.
+- **Their windows are not in the screenshot.** The Mac app leaves them out of the capture itself, so their pixels never exist in the image. So does the `clawdive` command that comes inside the app, which is also what an MCP client such as Claude Desktop starts: it has the app's own program take its screenshots. An engine installed by itself blacks them out before the picture is sent.
 - **They are not in the outline**, and not in the pictures of a recording.
 - **ClawDive does nothing in such an app.** It does not click into its windows, does not type while it is in front, and does not open it.
 - **A script does not get around this.** An AppleScript is read before it runs. One that names a private app is not run. Neither is one that looks at apps it does not name, such as every process, every window or whichever app is in front: through System Events such a script reads the window titles of all apps. This reads the script's text, so it catches the direct ways and not every way; a script outside the apps you listed for everything is still shown to you in full and asked about.
@@ -192,7 +192,7 @@ private_apps = ["1Password", "Passwords", "Signal", "com.apple.MobileSMS"]
 `private_apps = []` turns the protection off. The limits:
 
 - **Notifications.** A banner that shows a message from a private app belongs to macOS, not to that app, and is not blanked. Turn previews off for apps you keep private.
-- **From the terminal a private app's window is blacked out in full**, also where another window lies over it, because nothing there can vouch that the window in front is not see-through. Hide the app (⌘H) for a clear view. The Mac app blacks out only the part that shows.
+- **An engine that cannot leave such a window out of the capture blacks it out in full**, also where another window lies over it, because nothing there can vouch that the window in front is not see-through. That is an engine installed by itself, with `cargo install`, and the one inside the app where Screen Recording is not granted to whatever started it. Hide the private app (⌘H) for a clear view then. `clawdive doctor --blanked` says which of the two ways your screenshots are taken, and how much of the screen is blacked out right now. Where the windows are left out, only the part of one that shows is blacked out, so that the agent keeps out of it.
 
 ### Secrets, on the screen and in what tools print
 
