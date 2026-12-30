@@ -128,6 +128,8 @@ A failure here is a reason to stop using the app until it is fixed.
 | D15 | Claude Code on the Mac: `claude mcp add` as in [mcp.md](mcp.md), then the same task | `claude mcp list` shows it as connected, and the task runs | open |
 | D16 | `clawdive approval notify "Test notice"` | The phone shows the notice, with nothing to answer. With `ask = "screen"` nothing is sent, and the command says so | pass |
 | D17 | The script above on a Mac whose terminal has never been allowed to control Safari. Leave macOS's question unanswered for ten seconds | The run says what it is waiting for, and the phone gets one notice that it is waiting for you at the Mac | partly: the run said the phone was told; the alert itself was not reported |
+| D21 | With an OpenRouter key stored (`clawdive key set OPENROUTER_API_KEY`): `python3 scripts/selftest/selftest.py --model-preset openrouter --set model.model=deepseek/deepseek-v4.1-flash-1214` | It says which settings the run was given, your config file is unchanged, and the five tasks are done by that model | pass, 30 December 2026 on the MacBook: 5 of 5 with DeepSeek V4.1 Flash, 157 s in all; the Safari test took 6 steps and $0.001 |
+| D22 | With a private app such as Passwords open and another window over most of it, in Terminal: `clawdive doctor --blanked` | It says that screenshots are taken through the app and names a share of the screen that is only the part of Passwords that shows. A task from the terminal then sees the window in front | partly, 30 December 2026: taken through the app, and the share fell from 80% to 39% when a window was brought over Passwords; not seen with Passwords covered completely |
 
 ## E. Needs a change to the config file (optional)
 

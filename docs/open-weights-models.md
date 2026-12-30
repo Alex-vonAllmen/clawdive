@@ -122,7 +122,7 @@ api_key_env = "OPENROUTER_API_KEY"
 ## What this does not tell you
 
 - **Whether they finish long tasks.** Nothing here ran for more than a few steps.
-- **How they do on a real screen.** The test picture is clean and drawn at one scale. A real desktop has small icons without labels, overlapping windows and a Retina display scaled down.
+- **How they do on a real screen.** The test picture is clean and drawn at one scale. A real desktop has small icons without labels, overlapping windows and a Retina display scaled down. One run since: on 30 December 2026 DeepSeek V4.1 Flash, as the screen model through OpenRouter, passed all five tasks of the self-test on a MacBook Air (typing into TextEdit, asking before Return on a Delete button, a Safari search with a result opened and back, a drag in Finder, scrolling to a section), in 157 seconds; the Safari task took 6 steps and $0.001. The command stage and the completion check stayed on Claude. That is one run of five short tasks, not a long one.
 - **Who serves them.** OpenRouter passes a request to one of several providers, which may run a model at different precision and speed. The times are from one evening, from a data centre, not from a Mac at home.
 - **What happens to the screenshots.** With these models the screenshots go to OpenRouter and on to whichever provider serves the model, each with its own terms. ClawDive's private apps and secret redaction apply as always, on the Mac, before anything is sent.
 - **Whether any of them runs on a Mac.** Their weights are public, but which of them fit in the memory of a laptop, and whether Ollama offers them, was not checked. That would be the point at which nothing leaves the machine.
