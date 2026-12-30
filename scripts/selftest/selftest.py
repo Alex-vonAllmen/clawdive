@@ -945,11 +945,29 @@ def run_engine_command(program, arguments, environment=None, timeout=60):
     return done.returncode, done.stdout, done.stderr
 
 
-def write_config(program, base, folder, phone, settings, environment, screen_only=False):
-    """A copy of the user's config with the test's settings in it."""
+def write_config(program, base, folder, phone, settings, environment, screen_only=False, chosen=None):
+    """A copy of the user's config with the test's settings in it.
+
+    `chosen` is what the person asked for on the command line for this run:
+    a preset for the model and settings of their own. They go in first, so
+    that the runner's own settings, which keep the run off the phone and
+    out of the user's records, are the ones that hold."""
     path = os.path.join(folder, "config.toml")
     shutil.copyfile(base, path)
     os.chmod(path, 0o600)
+    preset, pairs = chosen or (None, [])
+    if preset or pairs:
+        # In one go: a preset that names no model of its own, as
+        # OpenRouter's does, is only taken together with the model.
+        arguments = ["set", "--config", path]
+        if preset:
+            arguments += ["--model-preset", preset]
+        code, _, problem = run_engine_command(program, arguments + list(pairs), environment)
+        if code != 0:
+            raise RuntimeError(
+                "could not take what this run was given (%s): %s"
+                % (", ".join((["model preset %s" % preset] if preset else []) + list(pairs)), problem.strip())
+            )
     values = dict(BASE_SETTINGS)
     values.update(
         {
@@ -1000,7 +1018,14 @@ def run_case(case, options, folder, environment):
     watcher, watched = None, threading.Event()
     try:
         config = write_config(
-            options.engine, options.config, folder, phone, case.settings, environment, case.screen_only
+            options.engine,
+            options.config,
+            folder,
+            phone,
+            case.settings,
+            environment,
+            case.screen_only,
+            (options.model_preset, options.settings),
         )
         if not case.setup(findings):
             return findings, run
@@ -1130,13 +1155,14 @@ def run_case(case, options, folder, environment):
     return findings, run
 
 
-def write_report(path, version, started, rows):
+def write_report(path, version, started, rows, changed=()):
     marks = {PASS: "pass", FAIL: "FAIL", UNSURE: "unverified"}
     lines = [
         "# ClawDive self-test",
         "",
         "%s, %s" % (started.strftime("%Y-%m-%d %H:%M UTC"), version),
         "",
+        *(["Settings for this run: %s" % ", ".join("`%s`" % one for one in changed), ""] if changed else []),
         "| Test | Plan | Result | Time | Steps | Cost |",
         "|---|---|---|---|---|---|",
     ]
@@ -1190,6 +1216,21 @@ def main(arguments=None, cases=None, environment=None):
         "for a look at it with `clawdive doctor --look`",
     )
     parser.add_argument(
+        "--model-preset",
+        metavar="NAME",
+        help="run with this preset's model in place of yours: openrouter, openai, ollama and the others "
+        "`clawdive init --preset` knows",
+    )
+    parser.add_argument(
+        "--set",
+        dest="settings",
+        action="append",
+        default=[],
+        metavar="PATH=VALUE",
+        help="a setting for this run, as for `clawdive set`, such as model.model=deepseek/deepseek-v4.1-flash-1214; "
+        "may be given several times. Your config file is not changed",
+    )
+    parser.add_argument(
         "--countdown",
         type=int,
         default=8,
@@ -1227,6 +1268,9 @@ def main(arguments=None, cases=None, environment=None):
     os.makedirs(out, exist_ok=True)
     print("%s, %d test(s). Do not use the Mac while they run: the pointer and keyboard are ClawDive's." % (version, len(chosen)))
     print("Results go to %s" % out)
+    changed = (["model preset %s" % options.model_preset] if options.model_preset else []) + options.settings
+    if changed:
+        print("For this run: %s" % ", ".join(changed))
 
     mark = secrets.token_hex(3)
     made = [case_class(mark) for case_class in chosen]
@@ -1258,7 +1302,7 @@ def main(arguments=None, cases=None, environment=None):
         # A moment for the screen to come to rest before the next task.
         time.sleep(2)
 
-    write_report(os.path.join(out, "report.md"), version, started, rows)
+    write_report(os.path.join(out, "report.md"), version, started, rows, changed)
     counts = {verdict: sum(1 for _, findings, _ in rows if findings.verdict() == verdict) for verdict in (PASS, FAIL, UNSURE)}
     print(
         "\n%d passed, %d failed, %d unverified. Report: %s"

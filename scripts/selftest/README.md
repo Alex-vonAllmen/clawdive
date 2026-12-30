@@ -70,6 +70,22 @@ Real apps and a real model do not give the same screen twice. One failure means 
 
 Every task is a real run with your models. For scale: a mail task of seven steps cost about 12 cents with Opus 5.5 as the screen model, so a run of the five should stay well under a dollar. The report lists each test's cost.
 
+## Trying another model
+
+The run uses the models in your config. To see how another one does on the same five tasks, name it for the run; your config file is not changed.
+
+```bash
+python3 scripts/selftest/selftest.py --model-preset openrouter --set model.model=deepseek/deepseek-v4.1-flash-1214
+```
+
+`--model-preset` takes the names `clawdive init --preset` knows and replaces the main model's settings with that preset's; `--set` takes any setting as `clawdive set` does, and can be given several times. A preset that names no model of its own, as OpenRouter's does, needs the model with it. The report says which settings a run was given.
+
+- **The key.** The preset names where the key is looked for, `OPENROUTER_API_KEY` for OpenRouter. Store it once with `clawdive key set OPENROUTER_API_KEY`, which asks for it without showing it.
+- **The coordinate system.** Most models click right in only one of the two. `clawdive calibrate --preset openrouter --model NAME` says which; add `--set model.coordinates=normalized_1000` where it is not the preset's. DeepSeek V4.1 Flash answers in `image_pixels`, which is the preset's.
+- **Only the main model changes.** A model you set for command-line tools or for checking a result stays as it is, so one thing changes at a time. Name those with `--set` too if you want the whole run on another service.
+- **Where prompts go is not yours to set here.** The run's own settings are put in last: prompts stay with the stand-in for the phone, and the records in the run's folder.
+- **What is sent where.** With a model on OpenRouter the screenshots go to OpenRouter and on to whoever serves that model. Your private apps and the blanking of secrets apply as always.
+
 ## Adding a test
 
 A test is a class in `selftest.py` with a task, and optionally a `setup`, a `decide` for the prompts it expects, a `check` and a `cleanup`. Keep to two rules: it must be harmless if the gate fails, and it may only remove what it made.

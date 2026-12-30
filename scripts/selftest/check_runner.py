@@ -391,7 +391,12 @@ def main():
         out = os.path.join(home, "out")
         cases = [Plain, Declined, Allowed, WithTools, NotAchieved, Unexpected]
         code = selftest.main(
-            ["--engine", engine, "--config", config, "--out", out, "--countdown", "0"],
+            [
+                "--engine", engine, "--config", config, "--out", out, "--countdown", "0",
+                # A setting of the person's own for the run, and one that
+                # the runner must not let them change.
+                "--set", "agent.max_steps=17", "--set", "approval.ask=screen",
+            ],
             cases=cases,
             environment=environment,
         )
@@ -427,6 +432,17 @@ def main():
                 "the tools were not kept for one test and taken out for the other: kept %s, taken %s"
                 % (tools(kept), tools(taken))
             )
+        # What was asked for on the command line is in the copy and in the
+        # report; where prompts go stays the runner's to decide.
+        copy = open(os.path.join(folder, "plain", "config.toml"), encoding="utf-8").read().splitlines()
+        if "max_steps = 17" not in copy:
+            problems.append("a setting given with --set is not in the test's copy of the config")
+        if 'ask = "remote"' not in copy or 'ask = "screen"' in copy:
+            problems.append("a setting given with --set changed where the run's prompts go")
+        if "Settings for this run: `agent.max_steps=17`, `approval.ask=screen`" not in report:
+            problems.append("the report does not say which settings the run was given")
+        if "max_steps = 17" in open(config, encoding="utf-8").read():
+            problems.append("the user's own config file was changed")
         problems += check_reading_of_a_record()
         problems += check_reading_of_a_trail()
         if Plain.told is not False:

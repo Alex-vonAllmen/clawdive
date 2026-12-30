@@ -20,6 +20,8 @@ From three long tasks on a real Mac on 30 December 2026, none of which got to it
 
 **Fewer turns lost.** With six turns left a task is told so, and to put what it is sure of into one turn. After the user used the Mac during a task, the model carries on from what it sees, and does not ask whether to. The user's answer to a question macOS itself puts when the clipboard is read does not count as taking the Mac over. And the model that decides on command-line tools knows that the screen can save what it copies, so it hands over for that and does not ask how to save.
 
+**The self-test with another model.** `--model-preset` and `--set` run the five tasks with a model or a setting named for that run, in the copy of the config the run makes; the report says which. For seeing how a model other than the one you use does on a real Mac.
+
 **What was asked for, got the way it was asked.** The model is told not to hand in something made another way when the way the task names is not where it looked: a task that was to export five rules wrote five files of its own from other data, and called it done.
 
 ## 0.2.0
