@@ -483,6 +483,10 @@ impl Ui for Tracker<'_> {
         self.inner.stopped()
     }
 
+    fn unanswered(&mut self) -> bool {
+        self.inner.unanswered()
+    }
+
     fn context(&mut self, context: &crate::ui::Context) {
         self.inner.context(context);
     }

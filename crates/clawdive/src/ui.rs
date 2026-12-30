@@ -106,6 +106,12 @@ pub trait Ui {
     fn stopped(&mut self) -> Option<String> {
         None
     }
+    /// Whether the last question put with [`Ui::confirm`] came back as a
+    /// no because nobody answered it in time, and not because somebody
+    /// said no. Asked once after a no; asking takes the note away.
+    fn unanswered(&mut self) -> bool {
+        false
+    }
     /// Shows progress.
     fn report(&mut self, report: &Report);
     /// Starts asking whether an action may run, without waiting for the

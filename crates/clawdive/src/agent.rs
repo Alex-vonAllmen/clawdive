@@ -1163,6 +1163,34 @@ impl<'a> Agent<'a> {
     /// identifier, which is empty where the desktop cannot tell it: the
     /// app of the frontmost ordinary window, or what the desktop names as
     /// the app in front.
+    /// The words for an action that did not get its yes: for the user, for
+    /// the model, and for the log. Asks the interface, once, whether
+    /// somebody said no or nobody answered.
+    ///
+    /// The two are not the same, and were worded as one. A question that
+    /// ran out of time on a real Mac was told to the model as "the user
+    /// declined", and a later task opened by saying that it could not go
+    /// on "without getting around that decision". Nobody had decided.
+    fn declined(&mut self) -> (&'static str, &'static str, &'static str) {
+        if self.ui.unanswered() {
+            (
+                "nobody answered in time",
+                "Nobody answered the question about this action within the time allowed, so it was not \
+                 run. That is not a refusal. Do not send the action again straight away, and do not reach \
+                 the same result another way meanwhile: if the task cannot go on without it, use \"ask\" \
+                 to say what is waiting for the user, and send the action again once they have answered.",
+                "nobody answered in time",
+            )
+        } else {
+            (
+                "declined by the user",
+                "The user declined this action. Do not try to reach the same result another way; continue \
+                 with the rest of the task or finish.",
+                "the user declined it",
+            )
+        }
+    }
+
     /// What a stage's model is told beside the task itself: which browser
     /// to use, and what the tasks before this one were. Empty, or text
     /// that begins with a blank line. `model` is the model it goes to.
@@ -2875,17 +2903,12 @@ impl<'a> Agent<'a> {
                         runner.use_lists(&self.lists);
                         let approved = match authorization {
                             Authorization::Declined(_) => {
-                                self.ui.report(&Report::Result {
-                                    ok: false,
-                                    text: "declined by the user".into(),
-                                });
+                                let (shown, told, short) = self.declined();
+                                self.ui.report(&Report::Result { ok: false, text: shown.into() });
                                 self.setback = true;
-                                self.trace(&format!("{number}\tdeclined"));
-                                tried.push(format!("{}: the user declined it", step.action.describe()));
-                                results.push(ActionResult::failed(
-                                    "The user declined this command. Do not try to reach the same result \
-                                     another way; continue with the rest of the task or finish.",
-                                ));
+                                self.trace(&format!("{number}\t{short}"));
+                                tried.push(format!("{}: {short}", step.action.describe()));
+                                results.push(ActionResult::failed(told));
                                 stopped = Some("an earlier action in this call was declined");
                                 break;
                             }
@@ -3461,14 +3484,11 @@ impl<'a> Agent<'a> {
                             screen_may_have_changed = true;
                         }
                         if let Authorization::Declined(_) = authorization {
-                            self.ui
-                                .report(&Report::Result { ok: false, text: "declined by the user".into() });
+                            let (shown, told, short) = self.declined();
+                            self.ui.report(&Report::Result { ok: false, text: shown.into() });
                             self.setback = true;
-                            self.trace(&format!("{number}\tdeclined"));
-                            results.push(ActionResult::failed(
-                                "The user declined this action. Do not try to reach the same result another \
-                                 way; continue with the rest of the task or finish.",
-                            ));
+                            self.trace(&format!("{number}\t{short}"));
+                            results.push(ActionResult::failed(told));
                             stopped = Some("an earlier action in this call was declined");
                             break;
                         }
@@ -3521,6 +3541,12 @@ impl<'a> Agent<'a> {
                                     }),
                             }
                         };
+                        // Reading the clipboard can make macOS ask the user
+                        // whether this program may. Their answer to that,
+                        // like their answer to the prompt, is not a
+                        // takeover of the task.
+                        last_pointer = None;
+                        self.desktop.user_input_seen();
                         match outcome {
                             Ok(told) => {
                                 self.setback = false;
@@ -3614,7 +3640,9 @@ impl<'a> Agent<'a> {
                                 results.push(ActionResult::failed(
                                     "Not run: the user used the mouse or keyboard themselves meanwhile, so \
                                      the screen may no longer be what you saw. Look at the new screenshot \
-                                     and decide again; do not repeat your last actions blindly.",
+                                     and decide again; do not repeat your last actions blindly. Carry on \
+                                     with the task from what you see: this is no reason to ask the user \
+                                     whether to go on.",
                                 ));
                                 stopped = Some(
                                     "the user used the Mac meanwhile; look at what you are shown next first",
@@ -3875,16 +3903,11 @@ impl<'a> Agent<'a> {
                                 // The prompt has come and gone since the
                                 // last look at the screen.
                                 self.settled = None;
-                                self.ui.report(&Report::Result {
-                                    ok: false,
-                                    text: "declined by the user".into(),
-                                });
+                                let (shown, told, short) = self.declined();
+                                self.ui.report(&Report::Result { ok: false, text: shown.into() });
                                 self.setback = true;
-                                self.trace(&format!("{number}\tdeclined"));
-                                results.push(ActionResult::failed(
-                                    "The user declined this action. Do not try to reach the same result \
-                                     another way; continue with the rest of the task or finish.",
-                                ));
+                                self.trace(&format!("{number}\t{short}"));
+                                results.push(ActionResult::failed(told));
                                 stopped = Some("an earlier action in this call was declined");
                                 break;
                             }
@@ -4067,6 +4090,17 @@ impl<'a> Agent<'a> {
                 }
             }
             _ => self.idle_steps = 0,
+        }
+        // Near the limit a task has to make each turn count. On a real Mac
+        // one ended a single turn short, having spent several on a wait
+        // or one click each.
+        let left = self.config.agent.max_steps.saturating_sub(number);
+        if (1..=6).contains(&left) {
+            text.push_str(&format!(
+                "\n\nNote: {left} of the {} turns this task may take are left. Put every action you are \
+                 sure of into one turn, and leave out waits and looks you can do without.",
+                self.config.agent.max_steps
+            ));
         }
         if self.idle_steps >= 2 {
             text.push_str(&format!(

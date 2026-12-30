@@ -1187,6 +1187,8 @@ pub struct ApprovalUi<'a> {
     number: Option<(u32, u32)>,
     /// Set when the user ended the task with a button on the phone.
     stopped: Option<String>,
+    /// The last prompt ran out of time with no answer on any channel.
+    unanswered: bool,
 }
 
 impl<'a> ApprovalUi<'a> {
@@ -1208,6 +1210,7 @@ impl<'a> ApprovalUi<'a> {
             stretch: None,
             number: None,
             stopped: None,
+            unanswered: false,
         })
     }
 
@@ -1344,6 +1347,7 @@ impl<'a> ApprovalUi<'a> {
                 resolution
             }
             Winner::Nobody => {
+                self.unanswered = true;
                 self.inner.report(&Report::Info("no answer in time; the action is declined".into()));
                 Resolution::unanswered("timed_out")
             }
@@ -1556,6 +1560,12 @@ impl Ui for ApprovalUi<'_> {
 
     fn stopped(&mut self) -> Option<String> {
         self.stopped.take().or_else(|| self.inner.stopped())
+    }
+
+    fn unanswered(&mut self) -> bool {
+        // Both are asked, so that neither keeps a note for a later prompt.
+        let here = std::mem::take(&mut self.unanswered);
+        self.inner.unanswered() || here
     }
 
     fn report(&mut self, report: &Report) {

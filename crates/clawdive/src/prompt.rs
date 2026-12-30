@@ -394,6 +394,7 @@ The tools you may run, and no others:
 How to work:
 
 - Decide at once. If none of the tools fits the task, send "use_screen" as your first and only action. Do not try tools that are plainly unrelated.
+- What only shows in an app or on a page you cannot fetch, and is to end up in a file, is work for the screen: there the text can be copied and saved as a file in one action, with no editor or terminal in between. Send "use_screen" for it; do not ask the user how to save.
 - Reading something on the web, finding a page or saving a file from it is work for `fetch` and `download` where they are listed: one command each, where the screen takes a step per click. Asking an app for something, or having it do something it supports, is work for `applescript` where it is listed. Use the screen for what these cannot reach: pages that need a login or build themselves in the browser, and apps that cannot be scripted.
 - A command is a list: the program's name, then one argument per element. It is started directly, with no shell: no pipes, no redirection, no wildcards, no variables, no `&&` or `;`. Put a value that contains spaces in one element; do not add quotes around it.
 - If you do not know how a tool is used, read its help first: ["tool", "--help"] or ["tool", "subcommand", "--help"]. Help never needs the user's approval.
@@ -491,6 +492,14 @@ mod tests {
         assert!(prompt.contains("- `echo`: Prints its arguments.\n    echo WORD...\n    echo -n WORD\n"));
         assert!(prompt.contains("`terminal` tool"));
         assert!(prompt.contains("You cannot see the screen"));
+        // It knows that the screen can save what it copies, and hands
+        // over for that; it once asked the user how to save.
+        assert!(prompt.contains("can be copied and saved as a file in one action"), "{prompt}");
+        assert!(prompt.contains("do not ask the user how to save"), "{prompt}");
+        // And the screen's own prompt says how.
+        let screen = system_prompt(ToolMode::Json, CoordSpace::ImagePixels, Size { w: 10, h: 20 }, 40);
+        assert!(screen.contains(r#"{"action": "save", "path": "~/Downloads/notes.txt"}"#), "{screen}");
+        assert!(screen.contains("Do not paste into TextEdit or another editor to save from there"));
         let json_prompt = commander_prompt(ToolMode::Json, tools.tools());
         assert!(json_prompt.contains("exactly one JSON object"));
 

@@ -4426,6 +4426,9 @@ fn a_screen_prompt_nobody_answers_is_recorded_as_timed_out_not_as_a_no() {
     let mut screen = ScreenUi::new(Screen::NobodyThere);
     let mut ui = ApprovalUi::new(&mut screen, &config, "answer Sam").unwrap();
     assert!(!ui.confirm(&send_step(), Reason::DeclaredByModel));
+    // Whoever asked can tell this no from one that somebody gave, once.
+    assert!(ui.unanswered());
+    assert!(!ui.unanswered());
     // The prompt is taken down when the time is up.
     assert!(*screen.cancelled.lock().unwrap());
     assert!(screen.infos.iter().any(|info| info == "no answer in time; the action is declined"));
@@ -4650,7 +4653,7 @@ fn a_command_that_changes_something_waits_for_approval_and_the_screen_takes_over
     assert_eq!(requests.len(), 3);
     // Without a commander of its own, the main model does both jobs.
     assert!(requests.iter().all(|request| request.body["model"] == "one-model"));
-    assert!(requests[1].body.to_string().contains("The user declined this command."));
+    assert!(requests[1].body.to_string().contains("The user declined this action."));
     assert!(!requests[1].body.to_string().contains("gog was run with"));
     // The screen stage starts with a screenshot and what was tried.
     let third = requests[2].body.to_string();

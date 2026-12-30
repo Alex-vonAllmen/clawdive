@@ -63,6 +63,8 @@ impl Model for ScriptedModel {
 #[derive(Default)]
 struct ScriptedUi {
     confirm_answers: VecDeque<bool>,
+    /// The next no is one nobody gave: the question ran out of time.
+    nobody_answers: bool,
     ask_answers: VecDeque<Option<String>>,
     confirmations: Vec<(String, Reason)>,
     /// The action as each prompt showed it.
@@ -81,6 +83,10 @@ impl Ui for ScriptedUi {
     fn ask(&mut self, question: &str) -> Option<String> {
         self.questions.push(question.to_string());
         self.ask_answers.pop_front().expect("unexpected question")
+    }
+
+    fn unanswered(&mut self) -> bool {
+        std::mem::take(&mut self.nobody_answers)
     }
 
     fn report(&mut self, report: &Report) {
@@ -1185,7 +1191,7 @@ fn a_command_the_user_did_not_mark_safe_is_asked_about_and_a_no_means_it_does_no
     assert_eq!(outcome, Outcome::Done { summary: "Not achieved: Not sent.".into(), steps: 2 });
     assert_eq!(ui.confirmations, vec![("run echo send \"the mail\"".to_string(), Reason::Command)]);
     let told = result_text(&commander, 1);
-    assert!(told.contains("1. run echo send \"the mail\": The user declined this command."), "{told}");
+    assert!(told.contains("1. run echo send \"the mail\": The user declined this action."), "{told}");
     // The command after the declined one was not run either.
     assert!(
         told.contains("2. run echo hello: Not run: an earlier action in this call was declined."),
@@ -2530,7 +2536,7 @@ fn a_site_the_user_declined_is_not_asked_about_again() {
     let mut ui = ScriptedUi { confirm_answers: [false].into(), ..ScriptedUi::default() };
     run_commands(&asking(), &commander, &mut ui, &mut web_tools());
     assert_eq!(ui.confirmations.len(), 1);
-    assert!(told(&commander, 1).contains("The user declined this command"), "{}", told(&commander, 1));
+    assert!(told(&commander, 1).contains("The user declined this action"), "{}", told(&commander, 1));
     let second = told(&commander, 2);
     assert!(second.contains("The user declined the use of 127.0.0.1 for this task"), "{second}");
 }
@@ -4970,6 +4976,80 @@ fn a_click_that_is_asked_about_names_what_it_lands_on() {
     assert_eq!(ui.confirmations.len(), 1);
     assert_eq!(ui.confirmations[0].1, Reason::DeclaredByModel);
     assert!(ui.prompts[0].contains("on the button \"Save rule and exit\""), "{:?}", ui.prompts);
+}
+
+#[test]
+fn a_question_nobody_answered_is_not_told_as_a_refusal() {
+    use clawdive::config::RecordDetail;
+    use clawdive::record::TaskRecord;
+    // An approval prompt ran out of time on a real Mac. The model was told
+    // "the user declined", and the task after it began by saying it could
+    // not go on without getting around that decision. Nobody had decided.
+    let folder = tempfile::tempdir().unwrap();
+    let run_once = |nobody_answers: bool, words: &str| {
+        let model = ScriptedModel::new(vec![
+            call(json!({"action": "open_app", "app": "TextEdit", "consequential": true})),
+            call(json!({"action": "done", "summary": "Stopped there."})),
+        ]);
+        let mut desktop = MockDesktop::new();
+        let mut ui = ScriptedUi { confirm_answers: [false].into(), nobody_answers, ..ScriptedUi::default() };
+        let record =
+            TaskRecord::in_folder(Some(folder.path().to_path_buf()), RecordDetail::Actions, "terminal");
+        Agent::new(&model, &mut desktop, &mut ui, &config(), RunOptions::default())
+            .with_record(record)
+            .run(words);
+        assert!(desktop.performed().is_empty());
+        let shown: Vec<String> = ui
+            .reports
+            .iter()
+            .filter_map(|report| match report {
+                Report::Result { ok: false, text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        (told(&model, 1), shown, opening(&model))
+    };
+
+    let (said, shown, _) = run_once(true, "first");
+    assert!(
+        said.starts_with("Nobody answered the question about this action within the time allowed"),
+        "{said}"
+    );
+    assert!(said.contains("That is not a refusal") && said.contains("use \"ask\""), "{said}");
+    assert_eq!(shown, vec!["nobody answered in time".to_string()]);
+
+    // The task after it reads it the same way in what it is told of the
+    // one before, and a real no still reads as a no.
+    let (said, shown, earlier) = run_once(false, "second");
+    assert!(said.starts_with("The user declined this action."), "{said}");
+    assert_eq!(shown, vec!["declined by the user".to_string()]);
+    assert!(
+        earlier.contains("nobody answered the question about it in time, so it was not run"),
+        "{earlier}"
+    );
+    assert!(!earlier.contains("the user said no to it"), "{earlier}");
+    let (_, _, earlier) = run_once(false, "third");
+    assert!(earlier.contains("the user said no to it"), "{earlier}");
+}
+
+#[test]
+fn a_task_is_told_when_its_turns_run_short() {
+    // One task ended a single turn short of its last file, having spent
+    // several turns on one wait or one click each.
+    let mut short = config();
+    short.agent.max_steps = 8;
+    let mut replies: Vec<_> = (0..4).map(|_| call(json!({"action": "key", "keys": "down"}))).collect();
+    replies.push(done());
+    let model = ScriptedModel::new(replies);
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi::default();
+    run(&short, &model, &mut desktop, &mut ui, RunOptions::default());
+    // With seven and six turns left... nothing is said until six remain.
+    assert!(!told(&model, 1).contains("turns this task may take"), "{}", told(&model, 1));
+    let second = told(&model, 2);
+    assert!(second.contains("Note: 6 of the 8 turns this task may take are left."), "{second}");
+    assert!(second.contains("Put every action you are sure of into one turn"), "{second}");
+    assert!(told(&model, 4).contains("Note: 4 of the 8 turns"), "{}", told(&model, 4));
 }
 
 #[test]

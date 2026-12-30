@@ -428,13 +428,15 @@ pub struct Recorder<'a> {
     inner: &'a mut dyn Ui,
     /// The record of the task that is running.
     pub record: TaskRecord,
+    /// The last prompt came back as a no because nobody answered it.
+    unanswered: bool,
 }
 
 impl<'a> Recorder<'a> {
     /// Passes everything on to `inner` and records nothing, until a
     /// record is put in.
     pub fn new(inner: &'a mut dyn Ui) -> Recorder<'a> {
-        Recorder { inner, record: TaskRecord::off() }
+        Recorder { inner, record: TaskRecord::off(), unanswered: false }
     }
 }
 
@@ -446,6 +448,8 @@ impl Ui for Recorder<'_> {
     fn confirm(&mut self, step: &Step, reason: Reason) -> bool {
         let asked = std::time::Instant::now();
         let allowed = self.inner.confirm(step, reason);
+        // A no that nobody gave: the question ran out of time.
+        self.unanswered = !allowed && self.inner.unanswered();
         let action = if self.record.full() {
             step.describe_for_approval(crate::ui::PROMPT_TEXT_CHARS)
         } else {
@@ -459,6 +463,7 @@ impl Ui for Recorder<'_> {
                 "action": action,
                 "reason": reason.to_string(),
                 "allowed": allowed,
+                "unanswered": self.unanswered,
                 "waited_ms": asked.elapsed().as_millis() as u64,
             }),
         );
@@ -481,6 +486,10 @@ impl Ui for Recorder<'_> {
 
     fn stopped(&mut self) -> Option<String> {
         self.inner.stopped()
+    }
+
+    fn unanswered(&mut self) -> bool {
+        std::mem::take(&mut self.unanswered)
     }
 
     fn report(&mut self, report: &Report) {
@@ -949,6 +958,11 @@ pub fn earlier_tasks(
                         ("  ", format!("did not work: {}", text_of(body, "text")))
                     }
                     "skipped" => ("  ", format!("not run: {}", text_of(body, "action"))),
+                    // A question that ran out of time was not refused,
+                    // and a later task must not read it as a refusal.
+                    "approval" if !is_set(body, "allowed") && is_set(body, "unanswered") => {
+                        ("  ", "nobody answered the question about it in time, so it was not run".to_string())
+                    }
                     "approval" if !is_set(body, "allowed") => ("  ", "the user said no to it".to_string()),
                     "question" => ("  ", format!("it asked the user: {}", text_of(body, "question"))),
                     _ => continue,
