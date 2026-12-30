@@ -931,6 +931,7 @@ fn run_for_agent(
         }
     }
     host.borrow_mut().stop_requested = false;
+    host.borrow_mut().send(models_message(model, config));
     let desktop = RemoteDesktop { host: host.clone(), typing: config.agent.typing, keep_out: Vec::new() };
     let mut screen = RemoteUi { host: host.clone() };
     let message = match job.run(config, options.clone(), model, Box::new(desktop), &mut screen) {
@@ -946,6 +947,48 @@ fn run_for_agent(
     host.borrow_mut().send(message);
 }
 
+/// Sees to it that the model for the next task is the one the settings
+/// name now. `started_with` are the settings of the model the engine was
+/// started with, and `rebuilt` holds a model built since, with its
+/// settings; it is emptied when the file names the first one again.
+/// Returns what to tell the user if the model named now cannot be built;
+/// the one in use stays then.
+fn model_for_task(
+    now: &crate::config::ModelConfig,
+    started_with: &crate::config::ModelConfig,
+    rebuilt: &mut Option<(crate::config::ModelConfig, Box<dyn Model>)>,
+) -> Option<String> {
+    let same = |a: &crate::config::ModelConfig, b: &crate::config::ModelConfig| {
+        serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+    };
+    let in_use = rebuilt.as_ref().map_or(started_with, |(settings, _)| settings);
+    if same(now, in_use) {
+        return None;
+    }
+    if same(now, started_with) {
+        *rebuilt = None;
+        return None;
+    }
+    match crate::llm::build(now) {
+        Ok(model) => {
+            *rebuilt = Some((now.clone(), model));
+            None
+        }
+        Err(error) => Some(format!(
+            "the model the settings name now, {}, cannot be used ({error:#}); this task is worked by {}",
+            crate::llm::describe(now),
+            crate::llm::describe(in_use)
+        )),
+    }
+}
+
+/// What the host is told at the start of a task about the models that
+/// work it: the main one, for it to show, and a line for the task's log.
+fn models_message(model: &dyn Model, config: &Config) -> Value {
+    let main = model.describe();
+    json!({"type": "models", "text": crate::llm::jobs_line(&main, &config.models), "model": main})
+}
+
 /// Serves a host until it closes its end. `input` is read on its own thread.
 ///
 /// `reload` reads the configuration afresh, and is asked before every
@@ -953,8 +996,11 @@ fn run_for_agent(
 /// what a task goes by are then the ones in the file now, not the ones
 /// from when the engine was started. A site blocked from a terminal while
 /// the app was running was otherwise not blocked until the app restarted.
-/// The model stays the one the engine was started with. `None` from
-/// `reload`, for a file that cannot be used, keeps the last good one.
+/// So is the model: if the file names another one than the one in use,
+/// that one is built for the task, and the host is told which models the
+/// task is worked by. A model that cannot be built leaves the one in use,
+/// and the host is told why. `None` from `reload`, for a file that cannot
+/// be used, keeps the last good one.
 pub fn serve(
     config: &Config,
     reload: &dyn Fn() -> Option<Config>,
@@ -967,6 +1013,9 @@ pub fn serve(
     let host = Rc::new(RefCell::new(Host::new(input, output)));
     // The settings read again for the latest task, once there are any.
     let mut fresh: Option<Config> = None;
+    // The model built since, where the file came to name another one than
+    // the engine was started with, and the settings it was built from.
+    let mut rebuilt: Option<(crate::config::ModelConfig, Box<dyn Model>)> = None;
     host.borrow_mut().send(json!({
         "type": "ready",
         "protocol": PROTOCOL_VERSION,
@@ -1027,7 +1076,12 @@ pub fn serve(
                 if let Some(now) = reload() {
                     fresh = Some(now);
                 }
+                let started_with = &config.model;
                 let config = fresh.as_ref().unwrap_or(config);
+                if let Some(problem) = model_for_task(&config.model, started_with, &mut rebuilt) {
+                    host.borrow_mut().send(json!({"type": "info", "text": problem}));
+                }
+                let model = rebuilt.as_ref().map_or(model, |(_, model)| model.as_ref());
                 run_for_agent(job, &host, config, model, &options, lock.as_deref());
                 continue;
             }
@@ -1048,7 +1102,13 @@ pub fn serve(
                 if let Some(now) = reload() {
                     fresh = Some(now);
                 }
+                let started_with = &config.model;
                 let config = fresh.as_ref().unwrap_or(config);
+                if let Some(problem) = model_for_task(&config.model, started_with, &mut rebuilt) {
+                    host.borrow_mut().send(json!({"type": "info", "text": problem}));
+                }
+                let model = rebuilt.as_ref().map_or(model, |(_, model)| model.as_ref());
+                host.borrow_mut().send(models_message(model, config));
                 let mut desktop =
                     RemoteDesktop { host: host.clone(), typing: config.agent.typing, keep_out: Vec::new() };
                 let mut screen = RemoteUi { host: host.clone() };
@@ -1146,6 +1206,47 @@ mod tests {
 
     fn wire(action: Action) -> Value {
         wire_action(&action, &frame(), Typing::Paste).unwrap()
+    }
+
+    #[test]
+    fn the_model_for_a_task_is_the_one_the_settings_name_now() {
+        use crate::config::{ModelConfig, Provider};
+        let named = |model: &str| ModelConfig {
+            provider: Provider::Openai,
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: model.into(),
+            ..ModelConfig::default()
+        };
+        let started_with = named("first");
+        let mut rebuilt = None;
+        // Unchanged: nothing is built.
+        assert_eq!(model_for_task(&named("first"), &started_with, &mut rebuilt), None);
+        assert!(rebuilt.is_none());
+        // Another model is built, once.
+        assert_eq!(model_for_task(&named("second"), &started_with, &mut rebuilt), None);
+        let (settings, model) = rebuilt.as_ref().unwrap();
+        assert_eq!(settings.model, "second");
+        assert_eq!(model.describe(), "openai-compatible:second at http://127.0.0.1:9/v1");
+        let first_build = std::ptr::from_ref(model.as_ref()).cast::<()>();
+        assert_eq!(model_for_task(&named("second"), &started_with, &mut rebuilt), None);
+        assert_eq!(std::ptr::from_ref(rebuilt.as_ref().unwrap().1.as_ref()).cast::<()>(), first_build);
+        // One that cannot be built leaves the one in use, and says so.
+        let broken =
+            ModelConfig { api_key_env: "CLAWDIVE_TEST_KEY_THAT_IS_NOT_SET".into(), ..named("third") };
+        if crate::llm::build(&broken).is_err() {
+            let problem = model_for_task(&broken, &started_with, &mut rebuilt).unwrap();
+            assert!(
+                problem.contains("openai-compatible:third") && problem.contains("cannot be used"),
+                "{problem}"
+            );
+            assert!(
+                problem.ends_with("this task is worked by openai-compatible:second at http://127.0.0.1:9/v1")
+            );
+            assert_eq!(rebuilt.as_ref().unwrap().0.model, "second");
+        }
+        // The first one again: the engine's own, and nothing is kept.
+        assert_eq!(model_for_task(&named("first"), &started_with, &mut rebuilt), None);
+        assert!(rebuilt.is_none());
     }
 
     #[test]

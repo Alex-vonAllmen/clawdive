@@ -1439,7 +1439,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 taskRunning = true
                 taskLog.begin(task: task)
                 taskLog.note("from another agent")
-                taskLog.note("model: \(modelName)")
                 setMood(.working)
                 stopItem.isEnabled = true
                 overlay.show("A task from another agent", detail: task, kind: .working)
@@ -1456,6 +1455,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "result":
             if message["ok"] as? Bool == false {
                 overlay.show("That did not work", detail: message["text"] as? String ?? "", kind: .problem)
+            }
+
+        case "models":
+            // Which model does which job in the task that is starting, as
+            // the engine has just read it from the settings. The log used
+            // to name the model the engine was started with, which could
+            // be another one by now, and was not always the one that did
+            // the work.
+            if let model = message["model"] as? String, !model.isEmpty {
+                modelName = model
+            }
+            if let text = message["text"] as? String, !text.isEmpty {
+                taskLog.note(text)
             }
 
         case "info":
@@ -1643,7 +1655,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         taskRunning = true
         taskLog.begin(task: task)
-        taskLog.note("model: \(modelName)")
         setMood(.working)
         stopItem.isEnabled = true
         overlay.show("Starting…", kind: .working)

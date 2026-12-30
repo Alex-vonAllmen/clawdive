@@ -1030,6 +1030,56 @@ fn engine_goes_by_the_lists_as_they_are_when_a_task_starts() {
     assert!(finished["text"].as_str().unwrap().starts_with("Not achieved:"), "{finished}");
 }
 
+#[test]
+fn engine_works_the_next_task_with_the_model_the_settings_name_by_then() {
+    // The app's engine kept the model it was started with. A model changed
+    // from a terminal was in the settings and not in use, and the task's
+    // log named the old one. It also named the main model alone, when
+    // another did the work.
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    let (address, seen) = serve(vec![
+        (200, openai_batch(json!([{"action": "done", "summary": "One."}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Two."}]))),
+        (200, openai_batch(json!([{"action": "done", "summary": "Three."}]))),
+    ]);
+    let settings = |model: &str, rest: &str| {
+        format!("[model]\nprovider = \"openai\"\nbase_url = \"{address}\"\nmodel = \"{model}\"\n{rest}")
+    };
+    std::fs::write(&config, settings("first", "")).unwrap();
+    let mut host = EngineHost::start(&["--config", config.to_str().unwrap()]);
+    assert_eq!(host.recv()["type"], "ready");
+    host.run("say one", cooperative(true));
+    assert_eq!(seen.recv().unwrap().body["model"], "first");
+    let told = host.of_type("models");
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["model"], format!("openai-compatible:first at {address}"));
+    assert_eq!(told[0]["text"], format!("model: openai-compatible:first at {address}"));
+
+    // Another model, and one of its own for finding positions.
+    let pointer =
+        format!("\n[models.pointer]\nprovider = \"openai\"\nbase_url = \"{address}\"\nmodel = \"finder\"\n");
+    std::fs::write(&config, settings("second", &pointer)).unwrap();
+    host.run("say two", cooperative(true));
+    assert_eq!(seen.recv().unwrap().body["model"], "second");
+    let told = host.of_type("models");
+    assert_eq!(told.len(), 2);
+    assert_eq!(told[1]["model"], format!("openai-compatible:second at {address}"));
+    assert_eq!(
+        told[1]["text"],
+        format!(
+            "models: screen openai-compatible:second at {address}; commands and window outlines \
+             openai-compatible:second at {address}; positions openai-compatible:finder at {address}"
+        )
+    );
+
+    // And the first one again, which is still there.
+    std::fs::write(&config, settings("first", "")).unwrap();
+    host.run("say three", cooperative(true));
+    assert_eq!(seen.recv().unwrap().body["model"], "first");
+    assert_eq!(host.of_type("models").len(), 3);
+}
+
 /// Calls a tool of the server for other agents at `url`, as an agent
 /// would, and returns the result.
 fn agent_call(url: &str, tool: &str, arguments: Value) -> Value {

@@ -196,6 +196,32 @@ pub fn build(config: &ModelConfig) -> Result<Box<dyn Model>> {
     })
 }
 
+/// What [`Model::describe`] says of the model these settings name, without
+/// building it: building looks the key up, and this is only for naming.
+pub fn describe(config: &ModelConfig) -> String {
+    match config.provider {
+        Provider::Openai => format!("openai-compatible:{} at {}", config.model, config.base_url),
+        Provider::Anthropic => format!("anthropic:{}", config.model),
+    }
+}
+
+/// Which model does which job in a task, on one line, for the top of its
+/// log. `main` is the model the task was started with; the other two are
+/// named in the settings, and fall to `main` where they are not.
+///
+/// The line named the main model alone. A task that was worked from the
+/// outline of a window was done by the model for commands from start to
+/// finish, and its log named a model that was never called.
+pub fn jobs_line(main: &str, models: &crate::config::ModelsConfig) -> String {
+    let commands = models.commander.as_ref().map(describe).unwrap_or_else(|| main.to_string());
+    let positions = models.pointer.as_ref().map(describe).unwrap_or_else(|| main.to_string());
+    if commands == main && positions == main {
+        format!("model: {main}")
+    } else {
+        format!("models: screen {main}; commands and window outlines {commands}; positions {positions}")
+    }
+}
+
 /// Text that stands in for a screenshot dropped by `keep_images`.
 pub const OMITTED_IMAGE: &str = "[earlier screenshot omitted]";
 
@@ -277,5 +303,50 @@ pub(crate) mod test_support {
         assert_eq!(images_to_skip(&turns, Some(5)), 0);
         assert_eq!(images_to_skip(&turns, Some(2)), 1);
         assert_eq!(images_to_skip(&turns, Some(1)), 2);
+    }
+
+    #[test]
+    fn a_model_is_named_from_its_settings_as_it_names_itself() {
+        for (provider, base_url) in
+            [(Provider::Openai, "http://127.0.0.1:9/v1"), (Provider::Anthropic, "http://127.0.0.1:9")]
+        {
+            let config = ModelConfig {
+                provider,
+                base_url: base_url.into(),
+                model: "some-model".into(),
+                api_key_env: String::new(),
+                ..ModelConfig::default()
+            };
+            let built = build(&config).expect("a model with no key to look up is built");
+            assert_eq!(describe(&config), built.describe());
+        }
+    }
+
+    #[test]
+    fn the_top_of_a_log_names_the_model_of_each_job() {
+        use crate::config::ModelsConfig;
+        let named = |model: &str| ModelConfig {
+            provider: Provider::Anthropic,
+            model: model.into(),
+            ..ModelConfig::default()
+        };
+        // One model for everything, named or not.
+        let none = ModelsConfig::default();
+        assert_eq!(jobs_line("anthropic:opus", &none), "model: anthropic:opus");
+        let same = ModelsConfig {
+            commander: Some(named("opus")),
+            pointer: Some(named("opus")),
+            ..ModelsConfig::default()
+        };
+        assert_eq!(jobs_line("anthropic:opus", &same), "model: anthropic:opus");
+        // A task worked from a window's outline is done by the model for
+        // commands; its log named the main model alone, which was never
+        // called.
+        let split = ModelsConfig { commander: Some(named("haiku")), ..ModelsConfig::default() };
+        assert_eq!(
+            jobs_line("anthropic:opus", &split),
+            "models: screen anthropic:opus; commands and window outlines anthropic:haiku; positions \
+             anthropic:opus"
+        );
     }
 }

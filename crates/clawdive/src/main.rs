@@ -863,7 +863,7 @@ fn run_task(config: &Config, flags: &RunFlags, task: &str, countdown: bool) -> R
         open_task_desktop(config.agent.typing, "a task from the command line", config.app.screen_frame)?;
     let mut ui = TerminalUi { verbose: flags.verbose, dialogs: config.agent.confirm_ui == ConfirmUi::Dialog };
 
-    ui.report(&Report::Info(format!("model: {}", model.describe())));
+    ui.report(&Report::Info(llm::jobs_line(&model.describe(), &config.models)));
     if flags.dry_run {
         ui.report(&Report::Info("dry run: actions are shown but not executed".into()));
     }

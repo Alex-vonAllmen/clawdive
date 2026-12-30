@@ -39,6 +39,12 @@ cp "$APP_BINARY" "$APP/Contents/MacOS/ClawDive"
 # would collide with the app's own executable.
 cp "$ENGINE" "$APP/Contents/MacOS/clawdive-engine"
 
+# The app's icon, for Spotlight, the Finder and the prompts macOS shows in
+# the app's name. It is drawn by scripts/make-icon.py and kept in the
+# repository. Without it the app showed as a blank sheet.
+mkdir -p "$APP/Contents/Resources"
+cp app/Resources/ClawDive.icns "$APP/Contents/Resources/ClawDive.icns"
+
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -48,6 +54,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>ClawDive</string>
     <key>CFBundleDisplayName</key><string>ClawDive</string>
     <key>CFBundleExecutable</key><string>ClawDive</string>
+    <key>CFBundleIconFile</key><string>ClawDive</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>__VERSION__</string>
     <key>CFBundleVersion</key><string>1</string>
