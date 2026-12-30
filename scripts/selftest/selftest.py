@@ -993,6 +993,33 @@ def write_config(program, base, folder, phone, settings, environment, screen_onl
     return path
 
 
+def blind_start(code, answer):
+    """What stands in the way of starting, from the engine's answer to
+    `doctor --blanked`: a sentence when the windows of private apps take
+    most of the screen, and None when they do not or the engine could not
+    say (an older one, or a Mac that gives no list of windows).
+
+    Three runs on a real Mac went blind for a whole evening's worth of
+    tests before this was asked first."""
+    if code != 0:
+        return None
+    try:
+        told = json.loads(answer.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+    if not isinstance(told, dict) or told.get("mostly") is not True:
+        return None
+    apps = [str(app) for app in told.get("apps") or []] or ["an app you keep private"]
+    share = told.get("share")
+    much = "%d%% of the screen" % round(share * 100) if isinstance(share, (int, float)) else "most of the screen"
+    return (
+        "Not started: the windows of %s take %s. They are blanked in what the model is shown, as your "
+        "privacy settings ask, so the tests would run blind and say nothing. Quit or hide %s and start "
+        "again. To run all the same, pass --anyway."
+        % (", ".join(apps), much, apps[0] if len(apps) == 1 else "them")
+    )
+
+
 def first_line_of(message):
     """What a prompt asks, on one line: its text up to the first empty line,
     which is where what a yes would do begins."""
@@ -1231,6 +1258,11 @@ def main(arguments=None, cases=None, environment=None):
         "may be given several times. Your config file is not changed",
     )
     parser.add_argument(
+        "--anyway",
+        action="store_true",
+        help="start even when the windows of apps you keep private take most of the screen",
+    )
+    parser.add_argument(
         "--countdown",
         type=int,
         default=8,
@@ -1263,6 +1295,15 @@ def main(arguments=None, cases=None, environment=None):
         print("could not run %s: %s" % (options.engine, problem.strip()), file=sys.stderr)
         return 2
     version = version.strip()
+    # Asked before anything is made or anybody is kept waiting.
+    if not options.anyway:
+        code, answer, _ = run_engine_command(
+            options.engine, ["doctor", "--blanked", "--config", options.config], environment
+        )
+        objection = blind_start(code, answer)
+        if objection:
+            print(objection)
+            return 2
     started = datetime.datetime.now(datetime.timezone.utc)
     out = os.path.join(options.out, started.strftime("%Y%m%dT%H%M%SZ"))
     os.makedirs(out, exist_ok=True)

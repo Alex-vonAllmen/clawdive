@@ -102,6 +102,12 @@ enum Command {
         /// button's name or a page is not seen. Nothing is clicked.
         #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "5")]
         look: Option<u64>,
+        /// In place of the checks: say how much of the screen is blanked
+        /// right now because apps you keep private have windows on it. As
+        /// one line of JSON, with a sentence for a person beside it. A
+        /// task started from this terminal would see the rest.
+        #[arg(long, conflicts_with = "look")]
+        blanked: bool,
     },
     /// Find out which coordinate system the model answers in: it is asked
     /// to click a few things on a picture of a screen, in each system.
@@ -2492,6 +2498,44 @@ fn command_calibrate(settings: &Settings, set: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Says how much of the screen is blanked now for a task from this
+/// terminal: which private apps have windows on it, and what share of the
+/// screen those take. The answer is one line of JSON on standard output,
+/// for a script, and a sentence beside it for a person.
+fn command_blanked(settings: &Settings) -> Result<ExitCode> {
+    let config = settings.resolve()?;
+    let guard = clawdive::screenguard::ScreenGuard::new(&config.privacy)?;
+    let mut desktop = open_desktop(config.agent.typing)?;
+    // Without a list of windows nothing can be said, and nothing is.
+    let now = match (guard.wants_windows(), desktop.windows()) {
+        (true, Some(windows)) => {
+            let screen = desktop.capture().context("looking at the screen for its size")?.screen;
+            guard.blanked(&windows, screen)
+        }
+        _ => clawdive::screenguard::Blanked { apps: Vec::new(), share: 0.0, mostly: false },
+    };
+    let (apps, share, mostly) = (now.apps, now.share, now.mostly);
+    println!(
+        "{}",
+        serde_json::json!({
+            "apps": apps,
+            "share": (share * 100.0).round() / 100.0,
+            "mostly": mostly,
+        })
+    );
+    if apps.is_empty() {
+        eprintln!("No app you keep private has a window on the screen.");
+    } else {
+        eprintln!(
+            "{} of the screen is blanked for a task from this terminal: the windows of {}.{}",
+            format_args!("{:.0}%", share * 100.0),
+            apps.join(", "),
+            if mostly { " Hide or quit it before a task that needs the screen." } else { "" }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn command_doctor(settings: &Settings) -> Result<ExitCode> {
     let mut failures = 0u32;
     let mut check = |name: &str, result: Result<String>| match result {
@@ -2752,7 +2796,8 @@ fn main() -> ExitCode {
             clawdive::desktop::look(Duration::from_secs((*seconds).min(60)), &mut |line| println!("{line}"));
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor { settings, look: None } => command_doctor(settings),
+        Command::Doctor { settings, look: None, blanked: true } => command_blanked(settings),
+        Command::Doctor { settings, look: None, blanked: false } => command_doctor(settings),
         Command::Calibrate { settings, set } => command_calibrate(settings, *set),
         Command::Init { preset, path, force } => command_init(*preset, path.clone(), *force),
         Command::Config { settings, json: false } => command_config(settings),

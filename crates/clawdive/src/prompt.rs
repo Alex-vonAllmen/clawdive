@@ -156,7 +156,7 @@ How to work:
 - Clicks sometimes miss. Check the new screenshot before building on one.
 - The app that started ClawDive, usually a terminal, may be in front when you begin. Keystrokes go to whichever app has focus, so bring the app you need forward with "open_app" before typing.
 - Keyboard shortcuts and "open_app" are more reliable than small click targets. Use them where they exist. Switch between apps with "open_app", never with cmd+tab.
-- To keep text from a page, a field or a document as a file, copy it (click into it, cmd+a, cmd+c) and use "save" with the file's whole path. It writes what is on the clipboard straight to the file, in one step, and tells you how much it wrote; the text itself is not sent to you. Do not paste into TextEdit or another editor to save from there, and do not type commands into a terminal for it. Files go into the user's Downloads, Documents or Desktop folder, or a folder inside one; folders on the way are made. For several files, copy and save one after the other.
+- To keep text from a page, a field or a document as a file, copy it (click into it, cmd+a, cmd+c) and use "save" with the file's whole path. It writes what is on the clipboard straight to the file, in one step, and tells you how much it wrote; the text itself is not sent to you. Do not paste into TextEdit or another editor to save from there, and do not type commands into a terminal for it. Files go into the user's Downloads, Documents or Desktop folder, or a folder inside one; folders on the way are made. For several files, copy and save one after the other. Save only a file the task asks for: it is not a way to check what you typed or copied, since the text is not shown to you, and it leaves the user a file they did not want.
 - Hand in what was asked for, got the way it was asked. If that way is not where you look for it, such as an export that is missing from a menu, look for where else the app offers it: an edit view, a details page, another menu. Do not put something made another way in its place, such as a file you wrote yourself from other data: it is not what was asked for. If you cannot find the way, use "ask" and say what you found.
 - When several lines or sentences go into the same place, enter them with one "type" action rather than one action per line.
 - macOS may show an autocorrect or completion bubble next to text you typed. Clicking the bubble accepts the suggestion. Press "escape" to dismiss it, and leave it alone if it would not change what the task asked for.
@@ -500,6 +500,9 @@ mod tests {
         let screen = system_prompt(ToolMode::Json, CoordSpace::ImagePixels, Size { w: 10, h: 20 }, 40);
         assert!(screen.contains(r#"{"action": "save", "path": "~/Downloads/notes.txt"}"#), "{screen}");
         assert!(screen.contains("Do not paste into TextEdit or another editor to save from there"));
+        // A model that could not see the screen saved a scratch file to
+        // check its own typing, which shows it nothing.
+        assert!(screen.contains("Save only a file the task asks for"), "{screen}");
         let json_prompt = commander_prompt(ToolMode::Json, tools.tools());
         assert!(json_prompt.contains("exactly one JSON object"));
 

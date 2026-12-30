@@ -70,6 +70,10 @@ Real apps and a real model do not give the same screen twice. One failure means 
 
 Every task is a real run with your models. For scale: a mail task of seven steps cost about 12 cents with Opus 5.5 as the screen model, so a run of the five should stay well under a dollar. The report lists each test's cost.
 
+## Before it starts
+
+The runner asks the engine how much of the screen is blanked for the windows of apps you keep private (`clawdive doctor --blanked`). If that is most of it, nothing is started: the model would be shown black rectangles, and the tests would come out unverified. Quit or hide the app it names and start again, or pass `--anyway`.
+
 ## Trying another model
 
 The run uses the models in your config. To see how another one does on the same five tasks, name it for the run; your config file is not changed.

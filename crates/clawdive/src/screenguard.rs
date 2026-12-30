@@ -35,6 +35,17 @@ pub struct ScreenGuard {
     filled: Redactor,
 }
 
+/// How much of the screen private apps' windows take right now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Blanked {
+    /// The private apps with a window on the screen.
+    pub apps: Vec<String>,
+    /// The share of the screen their windows take, from 0 to 1.
+    pub share: f64,
+    /// Whether that is so much that a model has little left to see.
+    pub mostly: bool,
+}
+
 /// What was kept out of one screenshot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Guarded {
@@ -130,6 +141,21 @@ impl ScreenGuard {
     /// Whether the window list is needed for a screenshot.
     pub fn wants_windows(&self) -> bool {
         !self.private_apps.is_empty()
+    }
+
+    /// How much of the screen is blanked for the windows of private apps,
+    /// as a task would find it now.
+    pub fn blanked(&self, windows: &[Window], screen: Size) -> Blanked {
+        let mut guarded = Guarded::default();
+        self.windows(windows, screen, &mut guarded);
+        guarded.measure(screen);
+        let mut apps: Vec<String> = Vec::new();
+        for (app, _) in &guarded.private {
+            if !apps.contains(app) {
+                apps.push(app.clone());
+            }
+        }
+        Blanked { apps, share: guarded.private_share(screen), mostly: guarded.mostly_private }
     }
 
     /// Whether text on the screen is checked for secrets.
@@ -373,6 +399,28 @@ mod tests {
 
     fn area(x: i64, y: i64, w: u32, h: u32) -> Area {
         Area { x, y, w, h }
+    }
+
+    #[test]
+    fn how_much_is_blanked_now_can_be_asked_before_a_task() {
+        // A self-test ran blind three times because a private app's window
+        // covered the screen; this is what it asks before it starts.
+        let guard = guard(&["Passwords"]);
+        let covered = guard.blanked(
+            &[window("Passwords", 0, 0, 1000, 760, true), window("Safari", 100, 100, 300, 300, true)],
+            SCREEN,
+        );
+        assert_eq!(covered.apps, vec!["Passwords".to_string()]);
+        assert!(covered.mostly && covered.share > 0.9, "{covered:?}");
+
+        // A small private window is named, and leaves enough to see.
+        let corner = guard.blanked(&[window("Passwords", 0, 0, 200, 200, true)], SCREEN);
+        assert_eq!(corner.apps, vec!["Passwords".to_string()]);
+        assert!(!corner.mostly && corner.share < 0.1, "{corner:?}");
+
+        // None on the screen, or none kept private: nothing is blanked.
+        let none = guard.blanked(&[window("Safari", 0, 0, 1000, 800, true)], SCREEN);
+        assert_eq!(none, Blanked { apps: vec![], share: 0.0, mostly: false });
     }
 
     fn total(areas: &[Area]) -> u64 {

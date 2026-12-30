@@ -218,6 +218,64 @@ class Unexpected(Declined):
         pass
 
 
+def check_blind_start(engine, config, home, environment):
+    """A run is not started while private windows take most of the screen,
+    unless the person says so; and anything short of a clear answer from
+    the engine does not stand in the way."""
+    import contextlib
+    import io
+    import stat
+
+    problems = []
+    covered = '{"apps":["Passwords"],"mostly":true,"share":0.97}'
+    said = selftest.blind_start(0, "something first\n" + covered + "\n")
+    if not said or "Passwords take 97% of the screen" not in said or "--anyway" not in said:
+        problems.append("a mostly blanked screen is not named as a reason not to start: %r" % said)
+    for code, answer in [
+        (0, '{"apps":["Passwords"],"mostly":false,"share":0.2}'),
+        (0, '{"apps":[],"mostly":false,"share":0.0}'),
+        (2, covered),  # an engine that does not know the question
+        (0, ""),
+        (0, "not json"),
+        (0, '["mostly"]'),
+    ]:
+        if selftest.blind_start(code, answer) is not None:
+            problems.append("the run would not start after %r" % ((code, answer),))
+
+    # With an engine that says the screen is covered: nothing is run and
+    # nothing is made; with --anyway the run goes ahead.
+    stand_in = os.path.join(home, "covered-engine")
+    with open(stand_in, "w", encoding="utf-8") as file:
+        file.write(
+            "#!/bin/sh\n"
+            'if [ "$1" = doctor ]; then echo \'%s\'; exit 0; fi\n'
+            'exec "%s" "$@"\n' % (covered, engine)
+        )
+    os.chmod(stand_in, os.stat(stand_in).st_mode | stat.S_IXUSR)
+    out = os.path.join(home, "out-covered")
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        code = selftest.main(
+            ["--engine", stand_in, "--config", config, "--out", out, "--countdown", "0"],
+            cases=[Plain],
+            environment=environment,
+        )
+    if code != 2 or "Not started: the windows of Passwords" not in printed.getvalue():
+        problems.append("a run on a covered screen was started (exit %s): %s" % (code, printed.getvalue()[:200]))
+    if os.path.exists(out):
+        problems.append("a run that was not started left a results folder")
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        code = selftest.main(
+            ["--engine", stand_in, "--config", config, "--out", out, "--countdown", "0", "--anyway"],
+            cases=[Plain],
+            environment=environment,
+        )
+    if code != 0 or "1 passed" not in printed.getvalue():
+        problems.append("--anyway did not run the tests (exit %s): %s" % (code, printed.getvalue()[-200:]))
+    return problems
+
+
 def check_reading_of_a_record():
     """The runner's reading of a record, on one as a real Mac wrote it: a
     click that went through, then Return held back because the mouse or
@@ -444,6 +502,7 @@ def main():
         if "max_steps = 17" in open(config, encoding="utf-8").read():
             problems.append("the user's own config file was changed")
         problems += check_reading_of_a_record()
+        problems += check_blind_start(engine, config, home, environment)
         problems += check_reading_of_a_trail()
         if Plain.told is not False:
             problems.append("a notice to a phone that is not set up came back as %r, expected False" % Plain.told)
