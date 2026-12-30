@@ -291,6 +291,10 @@ impl Desktop for Cancellable {
         self.inner.default_browser()
     }
 
+    fn clipboard_text(&mut self) -> Option<Vec<u8>> {
+        self.inner.clipboard_text()
+    }
+
     fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {
         // The caller's stop, and whatever the desktop underneath hears.
         let cancel = self.cancel.clone();

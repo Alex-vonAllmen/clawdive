@@ -66,10 +66,10 @@ fn action_schema() -> serde_json::Value {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["click", "move", "drag", "scroll", "type", "key", "open_app", "fill", "wait", "ask", "done"],
+                    "enum": ["click", "move", "drag", "scroll", "type", "key", "open_app", "fill", "save", "wait", "ask", "done"],
                     "description": "What to do. click, move, scroll: need x and y. drag: x, y, to_x, to_y. \
-                                    type: text. key: keys. open_app: app. fill: credential and part. wait: ms. \
-                                    ask: question. done: summary."
+                                    type: text. key: keys. open_app: app. fill: credential and part. save: path. \
+                                    wait: ms. ask: question. done: summary."
                 },
                 "x": {"type": "integer", "description": "Horizontal position of the target."},
                 "y": {"type": "integer", "description": "Vertical position of the target."},
@@ -84,6 +84,7 @@ fn action_schema() -> serde_json::Value {
                 "app": {"type": "string", "description": "open_app: application name, such as \"Safari\"."},
                 "credential": {"type": "string", "description": "fill: the name of a stored credential, as listed for you. ClawDive types it into the focused field; you never see it."},
                 "part": {"type": "string", "enum": ["username", "password"], "description": "fill: which part of the credential."},
+                "path": {"type": "string", "description": "save: the file to write the clipboard's text to, as a whole path such as \"~/Downloads/alerts/rule.yaml\"."},
                 "ms": {"type": "integer", "description": "wait: milliseconds to pause."},
                 "question": {"type": "string", "description": "ask: the question for the user."},
                 "summary": {"type": "string", "description": "done: what you did and anything left undone."},
@@ -120,6 +121,7 @@ const JSON_FORMAT: &str = r#"Reply with exactly one JSON object and nothing afte
 - {"action": "key", "keys": "cmd+c"}  one key or combination, such as "return" or "cmd+shift+4"
 - {"action": "open_app", "app": "Safari"}
 - {"action": "fill", "credential": "name", "part": "password"}  has a stored credential typed into the focused field; "part" is "username" or "password". Only where stored credentials are listed for you
+- {"action": "save", "path": "~/Downloads/notes.txt"}  writes the text on the clipboard to that file; copy first
 - {"action": "wait", "ms": 1000}
 - {"action": "ask", "question": "..."}
 - {"action": "done", "summary": "..."}  add "achieved": false if the task was not fully achieved
@@ -154,6 +156,7 @@ How to work:
 - Clicks sometimes miss. Check the new screenshot before building on one.
 - The app that started ClawDive, usually a terminal, may be in front when you begin. Keystrokes go to whichever app has focus, so bring the app you need forward with "open_app" before typing.
 - Keyboard shortcuts and "open_app" are more reliable than small click targets. Use them where they exist. Switch between apps with "open_app", never with cmd+tab.
+- To keep text from a page, a field or a document as a file, copy it (click into it, cmd+a, cmd+c) and use "save" with the file's whole path. It writes what is on the clipboard straight to the file, in one step, and tells you how much it wrote; the text itself is not sent to you. Do not paste into TextEdit or another editor to save from there, and do not type commands into a terminal for it. Files go into the user's Downloads, Documents or Desktop folder, or a folder inside one; folders on the way are made. For several files, copy and save one after the other.
 - Hand in what was asked for, got the way it was asked. If that way is not where you look for it, such as an export that is missing from a menu, look for where else the app offers it: an edit view, a details page, another menu. Do not put something made another way in its place, such as a file you wrote yourself from other data: it is not what was asked for. If you cannot find the way, use "ask" and say what you found.
 - When several lines or sentences go into the same place, enter them with one "type" action rather than one action per line.
 - macOS may show an autocorrect or completion bubble next to text you typed. Clicking the bubble accepts the suggestion. Press "escape" to dismiss it, and leave it alone if it would not change what the task asked for.
@@ -198,10 +201,10 @@ pub fn outline_tool_spec() -> ToolSpec {
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["click", "scroll", "type", "key", "open_app", "fill", "wait", "ask", "done", "use_screen"],
+                                "enum": ["click", "scroll", "type", "key", "open_app", "fill", "save", "wait", "ask", "done", "use_screen"],
                                 "description": "click, scroll: need ref. type: text. key: keys. open_app: app. \
-                                                fill: credential and part. wait: ms. ask: question. done: \
-                                                summary. use_screen: reason."
+                                                fill: credential and part. save: path. wait: ms. ask: \
+                                                question. done: summary. use_screen: reason."
                             },
                             "ref": {"type": "string", "description": "click, scroll: the name of the element in the latest outline, such as \"e12\"."},
                             "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "click: mouse button. Default left."},
@@ -212,6 +215,7 @@ pub fn outline_tool_spec() -> ToolSpec {
                             "app": {"type": "string", "description": "open_app: application name, such as \"Safari\"."},
                             "credential": {"type": "string", "description": "fill: the name of a stored credential, as listed for you."},
                             "part": {"type": "string", "enum": ["username", "password"], "description": "fill: which part of the credential."},
+                            "path": {"type": "string", "description": "save: the file to write the clipboard's text to, as a whole path such as \"~/Downloads/notes.txt\"."},
                             "ms": {"type": "integer", "description": "wait: milliseconds to pause."},
                             "question": {"type": "string", "description": "ask: the question for the user."},
                             "summary": {"type": "string", "description": "done: what you did and anything left undone."},
@@ -237,6 +241,7 @@ const OUTLINE_JSON_FORMAT: &str = r#"Reply with exactly one JSON object and noth
 - {"action": "key", "keys": "cmd+c"}  one key or combination, such as "return" or "cmd+shift+4"
 - {"action": "open_app", "app": "Safari"}
 - {"action": "fill", "credential": "name", "part": "password"}  has a stored credential typed into the focused field; only where stored credentials are listed for you
+- {"action": "save", "path": "~/Downloads/notes.txt"}  writes the text on the clipboard to that file; copy first
 - {"action": "wait", "ms": 1000}
 - {"action": "ask", "question": "..."}
 - {"action": "done", "summary": "..."}  add "achieved": false if the task was not fully achieved
@@ -456,13 +461,13 @@ mod tests {
         assert_eq!(spec.parameters["properties"]["actions"]["maxItems"], MAX_BATCH);
         let item = &spec.parameters["properties"]["actions"]["items"];
         let actions = item["properties"]["action"]["enum"].as_array().unwrap();
-        assert_eq!(actions.len(), 11);
+        assert_eq!(actions.len(), 12);
         for action in actions {
             let name = action.as_str().unwrap();
             let sample = json!({
                 "action": name, "x": 1, "y": 2, "to_x": 3, "to_y": 4, "dy": 1,
                 "text": "t", "keys": "return", "app": "Safari", "question": "q", "summary": "s",
-                "credential": "github", "part": "password"
+                "credential": "github", "part": "password", "path": "~/Downloads/notes.txt"
             });
             Step::from_json(&sample).unwrap_or_else(|e| panic!("{name}: {e}"));
         }

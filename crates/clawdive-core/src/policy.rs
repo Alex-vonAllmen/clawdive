@@ -57,6 +57,8 @@ pub enum Reason {
     /// A stored credential is to be filled in, outside a saved task the
     /// user assigned it to.
     Credential,
+    /// A file is written that the user has not said yes to in this task.
+    WritesFile,
     /// Something is about to be sent to a model that the privacy check on
     /// this machine did not clear.
     Private,
@@ -76,6 +78,7 @@ impl fmt::Display for Reason {
             Reason::Control => "the button or link this presses sends, pays, deletes or publishes",
             Reason::Site => "this web site is not on your list of sites",
             Reason::App => "your list of apps does not cover this use of the app",
+            Reason::WritesFile => "this writes a file on your Mac",
             Reason::Credential => {
                 "a stored credential is filled in unasked only by a saved task you gave it to"
             }
@@ -146,6 +149,9 @@ pub struct Facts {
     /// For filling in a credential: the user assigned this credential to
     /// the saved task that is running.
     pub credential_assigned: bool,
+    /// For saving a file: the user said yes, in this task, to saving into
+    /// this folder, and the file is new or one this task wrote itself.
+    pub file_covered: bool,
     /// For typed text: it is put in by pasting, into an app that takes a
     /// pasted line break as part of the text. A line break inside the text
     /// then presses nothing; only one at its very end is a press of
@@ -238,6 +244,22 @@ pub fn command_risk(declared: bool, marked_safe: bool) -> Risk {
     }
 }
 
+/// How risky writing a file is, from the two facts that decide it:
+/// whether the model declared it consequential, and whether the user has
+/// already said yes, in this task, to files saved into that folder, this
+/// one being new or the task's own. A file that is there already and that
+/// the task did not write is never covered: replacing it is asked about
+/// each time.
+pub fn file_risk(declared: bool, covered: bool) -> Risk {
+    if declared {
+        Risk::Consequential(Reason::DeclaredByModel)
+    } else if covered {
+        Risk::Routine
+    } else {
+        Risk::Consequential(Reason::WritesFile)
+    }
+}
+
 /// How risky filling in a stored credential is, from the two facts that
 /// decide it: whether the model declared it consequential, and whether the
 /// user assigned the credential to the saved task that is running. Without
@@ -287,6 +309,9 @@ fn classify_by_action(step: &Step, facts: Facts) -> Risk {
     }
     if let Action::Fill { .. } = step.action {
         return credential_risk(step.declared_consequential, facts.credential_assigned);
+    }
+    if let Action::Save { .. } = step.action {
+        return file_risk(step.declared_consequential, facts.file_covered);
     }
     if step.declared_consequential {
         return Risk::Consequential(Reason::DeclaredByModel);
@@ -529,6 +554,21 @@ mod tests {
         for text in ["hello world", "Dear Sam, see you on Friday.", "ls -la", "form submission"] {
             assert_eq!(classify(&step(typed(text), false)), Risk::Routine, "{text}");
         }
+    }
+
+    #[test]
+    fn a_file_is_asked_about_until_its_folder_was_said_yes_to() {
+        let save = || Action::Save { path: "~/Downloads/alerts/a.yaml".into() };
+        assert_eq!(classify(&step(save(), false)), Risk::Consequential(Reason::WritesFile));
+        let covered = Facts { file_covered: true, ..Facts::default() };
+        assert_eq!(classify_in(&step(save(), false), covered), Risk::Routine);
+        // The model's own flag still asks, and other facts say nothing
+        // about a file.
+        assert_eq!(classify_in(&step(save(), true), covered), Risk::Consequential(Reason::DeclaredByModel));
+        let unrelated = Facts { marked_safe: true, credential_assigned: true, ..Facts::default() };
+        assert_eq!(classify_in(&step(save(), false), unrelated), Risk::Consequential(Reason::WritesFile));
+        assert!(save().touches_desktop());
+        assert_eq!(save().describe(), "save the clipboard as \"~/Downloads/alerts/a.yaml\"");
     }
 
     #[test]

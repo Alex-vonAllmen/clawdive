@@ -1060,7 +1060,7 @@ const APP_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 const PASTE_GRACE: Duration = Duration::from_millis(400);
 
 /// The clipboard's contents as plain text, if it could be read.
-fn clipboard_text() -> Option<Vec<u8>> {
+pub fn clipboard_text() -> Option<Vec<u8>> {
     let output = Command::new("/usr/bin/pbpaste").env("LC_ALL", PASTEBOARD_LOCALE).output().ok()?;
     output.status.success().then_some(output.stdout)
 }
@@ -1433,6 +1433,7 @@ impl Desktop for MacDesktop {
             Action::Wait { .. }
             | Action::Ask { .. }
             | Action::Done { .. }
+            | Action::Save { .. }
             | Action::UseScreen { .. }
             | Action::Send { .. } => Ok(()),
             // Commands are run by the command runner, never from here.
@@ -1480,6 +1481,10 @@ impl Desktop for MacDesktop {
 
     fn default_browser(&mut self) -> Option<String> {
         default_browser()
+    }
+
+    fn clipboard_text(&mut self) -> Option<Vec<u8>> {
+        clipboard_text()
     }
 
     fn windows(&mut self) -> Option<Vec<Window>> {

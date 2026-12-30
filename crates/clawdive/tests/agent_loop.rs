@@ -4973,6 +4973,119 @@ fn a_click_that_is_asked_about_names_what_it_lands_on() {
 }
 
 #[test]
+fn what_was_copied_is_saved_as_a_file_in_one_step() {
+    // Asked to keep five rules as five files, the model pasted into
+    // TextEdit and set out to save from there. Now it copies and saves.
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("Downloads/alerts")).unwrap();
+    // One file is there already, written by hand.
+    let by_hand = home.path().join("Downloads/alerts/Old.yaml");
+    std::fs::write(&by_hand, "alert: Old\nfor: 5m\n").unwrap();
+
+    let save = |path: &str| call(json!({"action": "save", "path": path, "note": "Keep the rule"}));
+    let model = ScriptedModel::new(vec![
+        save("~/Downloads/alerts/DatabasePoolError.yaml"),
+        save("~/Downloads/alerts/FirstSeenErrorName.yaml"),
+        save("~/Downloads/alerts/DatabasePoolError.yaml"),
+        save("~/Downloads/alerts/Old.yaml"),
+        save("~/.ssh/authorized_keys"),
+        done(),
+    ]);
+    let mut desktop = MockDesktop::new();
+    desktop.clipboard = Some(b"alert: DatabasePoolError\nfor: 1m\nexpr: up == 0\n".to_vec());
+    // Asked about the first file of the folder, and about the one that
+    // was there before; the second is declined.
+    let mut ui = ScriptedUi { confirm_answers: [true, false].into(), ..ScriptedUi::default() };
+    Agent::new(&model, &mut desktop, &mut ui, &config(), RunOptions::default())
+        .with_home(home.path().to_path_buf())
+        .run("save the rules");
+
+    let reasons: Vec<Reason> = ui.confirmations.iter().map(|(_, reason)| *reason).collect();
+    assert_eq!(reasons, vec![Reason::WritesFile, Reason::WritesFile], "{:?}", ui.prompts);
+    assert_eq!(ui.prompts[0], "save the clipboard as \"~/Downloads/alerts/DatabasePoolError.yaml\"");
+    // Replacing a file the task did not write says what is replaced.
+    assert!(
+        ui.prompts[1].starts_with("save the clipboard as \"~/Downloads/alerts/Old.yaml\""),
+        "{:?}",
+        ui.prompts
+    );
+    assert!(
+        ui.prompts[1].contains("Note: this replaces the file that is there now, of 19 bytes"),
+        "{:?}",
+        ui.prompts
+    );
+
+    let written =
+        |name: &str| std::fs::read_to_string(home.path().join("Downloads/alerts").join(name)).unwrap();
+    assert_eq!(written("DatabasePoolError.yaml"), "alert: DatabasePoolError\nfor: 1m\nexpr: up == 0\n");
+    assert_eq!(written("FirstSeenErrorName.yaml"), written("DatabasePoolError.yaml"));
+    // Declined: the file that was there is as it was.
+    assert_eq!(written("Old.yaml"), "alert: Old\nfor: 5m\n");
+    assert!(!home.path().join(".ssh").exists());
+
+    // The model is told how much was written, never what.
+    let first = told(&model, 1);
+    assert!(
+        first.starts_with("Saved 3 line(s), 47 bytes, to ~/Downloads/alerts/DatabasePoolError.yaml."),
+        "{first}"
+    );
+    assert!(!first.contains("up == 0") && first.contains("is not shown to you"), "{first}");
+    // The same text under another name: most likely the copy did not take.
+    let second = told(&model, 2);
+    assert!(
+        second.contains(
+            "the very text that was saved to ~/Downloads/alerts/DatabasePoolError.yaml just before"
+        ),
+        "{second}"
+    );
+    // Its own file again: written, unasked. The clipboard still holds
+    // what went into the file before it, and that is said here too.
+    let third = told(&model, 3);
+    assert!(third.starts_with("Saved 3 line(s)"), "{third}");
+    assert!(
+        third.contains("the very text that was saved to ~/Downloads/alerts/FirstSeenErrorName.yaml"),
+        "{third}"
+    );
+    assert!(told(&model, 4).contains("declined"), "{}", told(&model, 4));
+    // Outside the folders: refused, and nobody is asked.
+    let refused = told(&model, 5);
+    assert!(refused.starts_with("Not saved:") && refused.contains("outside the folders"), "{refused}");
+    // Nothing of this touched the screen.
+    assert!(desktop.performed().is_empty());
+}
+
+#[test]
+fn nothing_is_saved_from_an_empty_clipboard_or_in_a_dry_run() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("Downloads")).unwrap();
+    let script =
+        || ScriptedModel::new(vec![call(json!({"action": "save", "path": "~/Downloads/notes.txt"})), done()]);
+    // Nothing was copied.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    Agent::new(&model, &mut desktop, &mut ui, &config(), RunOptions::default())
+        .with_home(home.path().to_path_buf())
+        .run("save it");
+    let said = told(&model, 1);
+    assert!(said.contains("the clipboard holds no text") && said.contains("cmd+a, cmd+c"), "{said}");
+    assert!(!home.path().join("Downloads/notes.txt").exists());
+
+    // A dry run asks the same and writes nothing.
+    let model = script();
+    let mut desktop = MockDesktop::new();
+    desktop.clipboard = Some(b"hello".to_vec());
+    let mut ui = ScriptedUi { confirm_answers: [true].into(), ..ScriptedUi::default() };
+    let options = RunOptions { dry_run: true, ..RunOptions::default() };
+    Agent::new(&model, &mut desktop, &mut ui, &config(), options)
+        .with_home(home.path().to_path_buf())
+        .run("save");
+    assert_eq!(ui.confirmations.len(), 1);
+    assert!(told(&model, 1).contains("Dry run"), "{}", told(&model, 1));
+    assert!(!home.path().join("Downloads/notes.txt").exists());
+}
+
+#[test]
 fn a_yes_to_an_app_covers_the_scripts_that_follow_in_it() {
     // As it went on a Mac: asked to type a word in TextEdit, the model made
     // the document with one script and read it back with two more. All

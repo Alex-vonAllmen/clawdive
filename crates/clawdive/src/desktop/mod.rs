@@ -338,6 +338,12 @@ pub trait Desktop {
         false
     }
 
+    /// The text on the clipboard, as it is. `None` where there is none or
+    /// the desktop cannot read it.
+    fn clipboard_text(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// The browser macOS opens web links in, by bundle identifier in lower
     /// case. `None` where the desktop cannot tell.
     fn default_browser(&mut self) -> Option<String> {

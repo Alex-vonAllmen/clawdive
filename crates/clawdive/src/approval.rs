@@ -70,6 +70,7 @@ fn kind_of(action: &Action) -> &'static str {
         Action::Ask { .. } => "a question",
         Action::Done { .. } => "finishing",
         Action::Run { .. } => "running a command",
+        Action::Save { .. } => "saving a file",
         Action::UseScreen { .. } => "moving to the screen",
         Action::Send { .. } => "sending something the privacy check did not clear",
     }
@@ -188,6 +189,11 @@ pub fn consequence(step: &Step, reason: Reason, named: bool) -> String {
                 )
             }
         }
+        Reason::WritesFile => "the text on the clipboard is written to that file, and ClawDive may save \
+                               further new files into the same folder for the rest of this task without \
+                               asking again. Replacing a file that is already there is asked about each \
+                               time."
+            .into(),
         Reason::Credential => "the stored sign-in detail is typed into the page in front. The model \
                                does not get to see it."
             .into(),

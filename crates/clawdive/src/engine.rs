@@ -332,6 +332,7 @@ pub fn wire_action(action: &Action, frame: &Frame, typing: Typing) -> Result<Val
         | Action::Ask { .. }
         | Action::Done { .. }
         | Action::Run { .. }
+        | Action::Save { .. }
         | Action::UseScreen { .. }
         | Action::Send { .. } => {
             bail!("this action is handled by the engine and is never sent to the host")
@@ -617,6 +618,19 @@ impl Desktop for RemoteDesktop {
         let mut host = self.host.borrow_mut();
         host.drain();
         host.stop_requested || host.closed
+    }
+
+    fn clipboard_text(&mut self) -> Option<Vec<u8>> {
+        // The clipboard is the Mac's, not the host's: the engine reads it
+        // as it would from a terminal.
+        #[cfg(target_os = "macos")]
+        {
+            crate::desktop::macos::clipboard_text()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
     }
 
     fn default_browser(&mut self) -> Option<String> {

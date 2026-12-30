@@ -49,6 +49,7 @@ pub mod privacycheck;
 pub mod prompt;
 pub mod record;
 pub mod saved;
+pub mod savefile;
 pub mod schedule;
 pub mod screenguard;
 pub mod scripts;

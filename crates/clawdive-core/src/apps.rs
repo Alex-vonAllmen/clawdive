@@ -121,6 +121,7 @@ pub fn needed(action: &Action) -> Option<Right> {
         | Action::Ask { .. }
         | Action::Done { .. }
         | Action::Run { .. }
+        | Action::Save { .. }
         | Action::UseScreen { .. }
         | Action::Send { .. } => None,
     }

@@ -4,7 +4,7 @@ An open-source desktop agent for macOS, built privacy first. You give it a task 
 
 ClawDive is an independent project in the same category as computer-use products such as OpenAI's Skydive, and its name nods to that and to the OpenClaw agent project. It is not affiliated with or endorsed by OpenAI, OpenClaw or Anthropic, and shares no code with any of them.
 
-> **Status: early.** CI builds and tests every change on macOS and Linux: about 550 tests of the engine, 27 machine-checked proofs of its safety rules, and the app's own unit tests. On a real Mac (one MacBook Air, macOS 27) the app's test plan passed on 20 December 2026. Everything built since then has run only in tests: the built-in web tools, the lists of sites and apps, saved tasks and recording, credentials, the scheduler, the check of the approval log, the outline of a window, the privacy check by a local model, the check of a finished task and the record of each task. Each section below says which is which. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
+> **Status: early.** CI builds and tests every change on macOS and Linux: about 600 tests of the engine, 28 machine-checked proofs of its safety rules, and the app's own unit tests. It has run on two real Macs, a MacBook Air and a Mac mini, by hand and through other agents: [docs/test-plan.md](docs/test-plan.md) lists what was seen working and what was not yet, test by test, and a script runs five real tasks unattended. Still seen only in tests, among others: saved tasks and their schedule, the privacy check by a local model, the model that finds positions, and whatever [CHANGELOG.md](CHANGELOG.md) lists as not yet released. Expect bugs. Start with `clawdive doctor` and `--dry-run`.
 
 ## What it does
 
@@ -940,10 +940,11 @@ An agent that controls your mouse and keyboard can do damage. ClawDive's safegua
 
 - the model marked as consequential (the prompt tells it to mark anything that sends, deletes, pays, changes settings or runs a command),
 - is a shortcut that deletes, sends or logs out (⌘⌫, ⌘↩, ⇧⌘Q and similar),
-- types text with a line break inside it, which in a chat would send each line as a message of its own. One line with a line break at its end is let through: that is text confirmed with Return, as for an address, a file name or a search, and a press of Return is not asked about either (whether the site may be used is a separate question, see "Sites and apps"). A line break at the end of the text is entered as the Return key, whether the text is pasted or typed key by key,
+- types text with a line break inside it where each one is a press of Return: typed key by key, or pasted into a terminal or an editor that has one, where each line is run. Pasted anywhere else, several lines are one piece of text and are asked about no more than one line is. One line with a line break at its end is let through: that is text confirmed with Return, as for an address, a file name or a search, and a press of Return is not asked about either (whether the site may be used is a separate question, see "Sites and apps"). A line break at the end of the text is entered as the Return key, whether the text is pasted or typed key by key,
 - types text that looks like a destructive or privileged shell command,
 - clicks a button, link or menu item whose label says that it sends, pays, deletes or publishes, whatever the model said about the click (see below),
 - runs a command-line tool, unless the command matches a pattern you marked as safe for that tool,
+- saves the clipboard as a file, unless you said yes to that folder earlier in the task and the file is new or the task's own. Replacing a file that was there before is asked about every time, with its size and when it was last changed. Files go only into your Downloads, Documents or Desktop folder or a folder inside one, never to a hidden name, and never as a kind of file that is run or installed when it is opened,
 - uses a web site or an app that your lists do not cover (see "Sites and apps"). What the lists block is not asked about: it is refused.
 
 `confirm = "always"` asks before every action. `confirm = "never"` turns approval off.

@@ -200,6 +200,14 @@ pub struct Agent<'a> {
     /// What this task is told about the browser to use, once it has been
     /// worked out. It holds for the whole task.
     browser: Option<Option<String>>,
+    /// The user's home, which files are saved under. From the environment
+    /// unless a test says otherwise.
+    home: Option<std::path::PathBuf>,
+    /// The folders the user said yes to saving into, in this task.
+    save_folders: Vec<std::path::PathBuf>,
+    /// The files this task wrote, with the fingerprint of the last one.
+    saved_files: Vec<std::path::PathBuf>,
+    last_saved: Option<(String, String)>,
     /// A fine print of the screenshot the model is looking at, and of the
     /// one before it: together they say whether a step changed anything.
     seen: Option<Print>,
@@ -626,6 +634,10 @@ impl<'a> Agent<'a> {
             follows_up: false,
             told_earlier: false,
             browser: None,
+            home: std::env::var_os("HOME").filter(|home| !home.is_empty()).map(std::path::PathBuf::from),
+            save_folders: Vec::new(),
+            saved_files: Vec::new(),
+            last_saved: None,
             seen: None,
             seen_before: None,
             idle_steps: 0,
@@ -660,6 +672,13 @@ impl<'a> Agent<'a> {
     }
 
     /// Has what the task does written into `record`.
+    /// Takes `home` as the user's home folder, under which files are
+    /// saved. For tests, which must not write into the real one.
+    pub fn with_home(mut self, home: std::path::PathBuf) -> Agent<'a> {
+        self.home = Some(home);
+        self
+    }
+
     pub fn with_record(mut self, record: TaskRecord) -> Agent<'a> {
         self.ui.record = record;
         self
@@ -3388,6 +3407,138 @@ impl<'a> Agent<'a> {
                                 waited.as_millis()
                             )
                         }));
+                    }
+                    Action::Save { path } => {
+                        // The text on the clipboard, written to a file
+                        // here on the Mac. See `crate::savefile`.
+                        if self.desktop.stop_requested() {
+                            return Outcome::Stopped {
+                                reason: "stopped by the user".into(),
+                                steps: steps_before,
+                            };
+                        }
+                        let target = self
+                            .home
+                            .clone()
+                            .ok_or_else(|| "Not saved: the user's home folder is not known.".to_string())
+                            .and_then(|home| crate::savefile::target(path, &home));
+                        let target = match target {
+                            Ok(target) => target,
+                            Err(why) => {
+                                self.ui.report(&Report::Result { ok: false, text: "not saved there".into() });
+                                self.trace(&format!("{number}\tnot saved: {}", step.action.describe()));
+                                results.push(ActionResult::failed(why));
+                                stopped = Some("an earlier action in this call failed");
+                                break;
+                            }
+                        };
+                        // A yes to the folder covers new files in it and
+                        // the task's own; a file that was there before is
+                        // asked about each time, with what it is.
+                        let own = self.saved_files.contains(&target.path);
+                        let facts = Facts {
+                            file_covered: self.save_folders.contains(&target.folder)
+                                && (target.existing.is_none() || own),
+                            ..Facts::default()
+                        };
+                        let mut asked_step = step.clone();
+                        asked_step.caution = target.caution().filter(|_| !own);
+                        let ui = &mut self.ui;
+                        let mut asked = false;
+                        let mut user_time = Duration::ZERO;
+                        let authorization = authorize_in(mode, asked_step, facts, |step, reason| {
+                            asked = true;
+                            let prompted = Instant::now();
+                            let answer = ui.confirm(step, reason);
+                            user_time += prompted.elapsed();
+                            answer
+                        });
+                        self.timings.user += user_time;
+                        if asked {
+                            self.settled = None;
+                            last_pointer = None;
+                            self.desktop.user_input_seen();
+                            screen_may_have_changed = true;
+                        }
+                        if let Authorization::Declined(_) = authorization {
+                            self.ui
+                                .report(&Report::Result { ok: false, text: "declined by the user".into() });
+                            self.setback = true;
+                            self.trace(&format!("{number}\tdeclined"));
+                            results.push(ActionResult::failed(
+                                "The user declined this action. Do not try to reach the same result another \
+                                 way; continue with the rest of the task or finish.",
+                            ));
+                            stopped = Some("an earlier action in this call was declined");
+                            break;
+                        }
+                        if asked && self.desktop.stop_requested() {
+                            return Outcome::Stopped {
+                                reason: "stopped by the user".into(),
+                                steps: steps_before,
+                            };
+                        }
+                        if !self.save_folders.contains(&target.folder) {
+                            self.save_folders.push(target.folder.clone());
+                        }
+                        let outcome = if self.options.dry_run {
+                            Ok("Dry run: the file was not written.".to_string())
+                        } else {
+                            match self.desktop.clipboard_text().filter(|text| !text.is_empty()) {
+                                None => Err("Not saved: the clipboard holds no text. Select what you want \
+                                             and copy it first (cmd+a, cmd+c), then save."
+                                    .to_string()),
+                                Some(text) => crate::savefile::write(&target, &text)
+                                    .map_err(|why| format!("Not saved: {why}."))
+                                    .map(|()| {
+                                        let print = record::fingerprint(&text);
+                                        // The same text as the file before:
+                                        // most likely the copy did not take.
+                                        let again = match &self.last_saved {
+                                            Some((before, into))
+                                                if *before == print && *into != target.shown =>
+                                            {
+                                                format!(
+                                                    " Note: this is the very text that was saved to {into} \
+                                                     just before. If it should differ, the copy did not \
+                                                     take: copy again and save again."
+                                                )
+                                            }
+                                            _ => String::new(),
+                                        };
+                                        self.last_saved = Some((print, target.shown.clone()));
+                                        if !own {
+                                            self.saved_files.push(target.path.clone());
+                                        }
+                                        let lines = text.split(|byte| *byte == b'\n').count()
+                                            - usize::from(text.ends_with(b"\n"));
+                                        format!(
+                                            "Saved {lines} line(s), {} bytes, to {}. The text went from the \
+                                             clipboard to the file and is not shown to you.{again}",
+                                            text.len(),
+                                            target.shown
+                                        )
+                                    }),
+                            }
+                        };
+                        match outcome {
+                            Ok(told) => {
+                                self.setback = false;
+                                self.ui.report(&Report::Result {
+                                    ok: true,
+                                    text: format!("saved to {}", target.shown),
+                                });
+                                self.trace(&format!("{number}\tsaved {}", target.shown));
+                                results.push(ActionResult::ok(told));
+                            }
+                            Err(why) => {
+                                self.ui.report(&Report::Result { ok: false, text: "not saved".into() });
+                                self.trace(&format!("{number}\tnot saved: {why}"));
+                                results.push(ActionResult::failed(why));
+                                stopped = Some("an earlier action in this call failed");
+                                break;
+                            }
+                        }
                     }
                     Action::UseScreen { reason } if outlined => {
                         // The outline does not show what the task needs.

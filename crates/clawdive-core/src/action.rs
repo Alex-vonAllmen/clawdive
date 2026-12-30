@@ -127,6 +127,12 @@ pub enum Action {
         /// Which part of it.
         part: FillPart,
     },
+    /// Write the text on the clipboard to a file. The text goes from the
+    /// clipboard to the file on the machine; it is not sent to a model.
+    Save {
+        /// Where to, as the model wrote it: `~/Downloads/alerts/a.yaml`.
+        path: String,
+    },
     /// Send to a model what the privacy check on this machine did not
     /// clear. Never part of a model's reply: the engine puts it to the
     /// user, as a question, before anything is sent.
@@ -245,6 +251,7 @@ impl Action {
             Action::Done { summary, .. } => format!("done: {}", truncate(summary, 200)),
             Action::Run { program, args } => format!("run {}", truncate(&command_line(program, args), 160)),
             Action::UseScreen { reason } => format!("continue on the screen: {}", truncate(reason, 200)),
+            Action::Save { path } => format!("save the clipboard as {:?}", truncate(path, 200)),
             Action::Send { what, to } => format!("send {} to {}", truncate(what, 400), truncate(to, 80)),
         }
     }
@@ -565,6 +572,13 @@ impl Step {
                 };
                 Action::Fill { credential, part }
             }
+            "save" => {
+                let path = string(value, "path")?.trim().to_string();
+                if path.is_empty() {
+                    return err("\"path\" must name the file to write, such as ~/Downloads/notes.txt");
+                }
+                Action::Save { path }
+            }
             "use_screen" => Action::UseScreen {
                 reason: match value.get("reason") {
                     Some(Value::String(s)) => s.clone(),
@@ -574,7 +588,7 @@ impl Step {
             other => {
                 return err(format!(
                     "unknown action {other:?}; use one of: click, move, drag, scroll, type, key, \
-                     open_app, fill, wait, ask, done, run, use_screen"
+                     open_app, fill, save, wait, ask, done, run, use_screen"
                 ))
             }
         };

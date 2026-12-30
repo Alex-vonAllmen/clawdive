@@ -14,6 +14,8 @@ From three long tasks on a real Mac on 30 December 2026, none of which got to it
 
 **The app switcher is not worked with keys.** cmd+tab sent by a program left the switcher standing over the screen. It is refused, and the model told to bring an app forward by name.
 
+**What was copied is saved as a file, in one step.** A task on the screen had no way to write a file: to keep the text of five pages as five files, the model pasted into TextEdit and set out to save from there, or typed a script into a terminal. The new action `save` writes the text on the clipboard to a file. The text goes from the clipboard to the file on the Mac and is not sent to a model, which is told only how many lines were written, and when two files in a row got the same text, since then the copy most likely did not take. The first file into a folder is asked about and the yes covers further new files there for the task; replacing a file that was there before is asked about each time, with its size and when it was last changed. Files go into Downloads, Documents or Desktop or a folder inside one, never to a hidden name, through a link that leads out, or as a kind of file that is run when opened. The rule is in the proved core, with a proof of its own (28 in all).
+
 **What was asked for, got the way it was asked.** The model is told not to hand in something made another way when the way the task names is not where it looked: a task that was to export five rules wrote five files of its own from other data, and called it done.
 
 ## 0.2.0

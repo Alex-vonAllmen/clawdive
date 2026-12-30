@@ -16,8 +16,8 @@ use crate::budget::Budget;
 use crate::chain::{against as chain_against, names, number_after, Against, Fault, Follows, Walk};
 use crate::geometry::{in_stop_corner, map_point, CoordSpace, Size};
 use crate::policy::{
-    authorize_in, command_risk, credential_risk, decide, key_risk, listed_risk, Authorization, ConfirmMode,
-    Decision, Facts, Reason, Risk,
+    authorize_in, command_risk, credential_risk, decide, file_risk, key_risk, listed_risk, Authorization,
+    ConfirmMode, Decision, Facts, Reason, Risk,
 };
 use crate::sites::{
     host_covers, labels, path_covers, standing_of as site_standing_of, strongest, verdict as site_verdict,
@@ -33,7 +33,7 @@ fn any_mode() -> ConfirmMode {
 }
 
 fn any_reason() -> Reason {
-    match kani::any::<u8>() % 13 {
+    match kani::any::<u8>() % 14 {
         0 => Reason::DeclaredByModel,
         1 => Reason::DeleteShortcut,
         2 => Reason::SendShortcut,
@@ -46,6 +46,7 @@ fn any_reason() -> Reason {
         9 => Reason::App,
         10 => Reason::Credential,
         11 => Reason::Private,
+        12 => Reason::WritesFile,
         _ => Reason::EveryAction,
     }
 }
@@ -146,6 +147,7 @@ fn check_token(action: Action) {
         unlisted_app: kani::any(),
         credential_assigned: kani::any(),
         breaks_are_text: kani::any(),
+        file_covered: kani::any(),
     };
     let off_list = facts.unlisted_site || facts.unlisted_app;
     let on_control = matches!(action, Action::Click { .. }) && facts.on_consequential_control;
@@ -833,6 +835,32 @@ fn a_command_runs_unasked_only_where_the_user_marked_it_safe() {
     let must_ask = match mode {
         ConfirmMode::Always => true,
         ConfirmMode::Risky => declared || !marked_safe,
+        ConfirmMode::Never => false,
+    };
+    assert!(matches!(decide(mode, risk, true, None), Decision::Ask(_)) == must_ask);
+    if must_ask {
+        assert!(decide(mode, risk, true, Some(true)) == Decision::Execute);
+        assert!(decide(mode, risk, true, Some(false)) == Decision::Decline);
+    } else {
+        assert!(decide(mode, risk, true, None) == Decision::Execute);
+    }
+}
+
+/// The rule for writing a file, for every mode, both facts and every
+/// answer: a file is written unasked only where the user has said yes to
+/// its folder in this task and the file is new or the task's own, and
+/// confirmation being off. Otherwise it is asked about, written after a
+/// yes and never after a no.
+#[kani::proof]
+fn a_file_is_written_unasked_only_where_the_user_said_yes_to_its_folder() {
+    let mode = any_mode();
+    let declared: bool = kani::any();
+    let covered: bool = kani::any();
+    let risk = file_risk(declared, covered);
+
+    let must_ask = match mode {
+        ConfirmMode::Always => true,
+        ConfirmMode::Risky => declared || !covered,
         ConfirmMode::Never => false,
     };
     assert!(matches!(decide(mode, risk, true, None), Decision::Ask(_)) == must_ask);

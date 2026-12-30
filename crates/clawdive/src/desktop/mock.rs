@@ -123,6 +123,8 @@ pub struct MockDesktop {
     pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The browser this desktop says opens web links, by bundle identifier.
     pub default_browser: Option<String>,
+    /// What this desktop says is on the clipboard.
+    pub clipboard: Option<Vec<u8>>,
     /// The generated screenshots, built once per size and content.
     cached: Vec<(Size, Option<Block>, Vec<u8>)>,
 }
@@ -184,6 +186,7 @@ impl MockDesktop {
             since_action: usize::MAX,
             stop: std::sync::Arc::default(),
             default_browser: None,
+            clipboard: None,
             cached: Vec::new(),
         }
     }
@@ -249,6 +252,10 @@ impl Desktop for MockDesktop {
 
     fn default_browser(&mut self) -> Option<String> {
         self.default_browser.clone()
+    }
+
+    fn clipboard_text(&mut self) -> Option<Vec<u8>> {
+        self.clipboard.clone()
     }
 
     fn stop_watch(&mut self) -> Option<crate::llm::interrupt::StopWatch> {

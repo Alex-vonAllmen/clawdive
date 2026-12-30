@@ -60,6 +60,7 @@ impl Action {
             | Action::Key { .. }
             | Action::OpenApp { .. }
             | Action::Fill { .. }
+            | Action::Save { .. }
             | Action::Run { .. } => Kind::Change,
             Action::Wait { .. } => Kind::Pause,
             Action::Ask { .. } | Action::Done { .. } | Action::UseScreen { .. } | Action::Send { .. } => {
